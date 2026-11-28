@@ -737,20 +737,30 @@ mod tests {
         tokio::task::yield_now().await;
         let began = Instant::now();
         let result = panic(&state, None).await.unwrap();
-        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(began.elapsed() < Duration::from_secs(3));
         assert!(state.panic_latched.load(Ordering::SeqCst));
         assert!(result.latched);
+        assert_eq!(result.stopped_runs.len(), 1);
+        assert!(state.active_runs.lock().await.is_empty());
         assert_eq!(std::fs::read_dir(&portal_parent).unwrap().count(), 0);
+        let stopped_id = result.stopped_runs[0].clone();
         db.execute_batch("ROLLBACK").unwrap();
         drop(db);
         task.await.unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !state.active_runs.lock().await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let cleanup_deadline = Instant::now() + Duration::from_secs(3);
+        while !state
+            .panic_cleanup
+            .lock()
+            .expect("panic cleanup memory poisoned")
+            .is_empty()
+        {
+            assert!(Instant::now() < cleanup_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state.runs.get(&stopped_id).unwrap().unwrap().status,
+            TaskStatus::Stopped
+        );
         let parent = state.runs_dir.join("p");
         assert!(!parent.exists() || std::fs::read_dir(parent).unwrap().next().is_none());
         drop(state);

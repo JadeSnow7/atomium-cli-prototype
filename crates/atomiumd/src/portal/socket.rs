@@ -84,6 +84,7 @@ pub(crate) fn cleanup_stale_sockets(runs: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 pub(crate) struct Shim {
     directory: PathBuf,
     executable: PathBuf,
@@ -104,22 +105,31 @@ impl Shim {
         for child in fs::read_dir(&directory)? {
             let child = child?;
             let path = child.path();
+            if !SHIMS.iter().any(|name| child.file_name() == *name)
+                || !child.file_type()?.is_symlink()
+            {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "insecure shim entry",
+                ));
+            }
             let target = fs::read_link(&path)?;
             let valid_target = target == executable
                 || (target.is_absolute()
                     && target
                         .file_name()
                         .is_some_and(|name| name == "atomium-portal")
-                    && fs::metadata(&target).is_ok_and(|meta| {
-                        meta.is_file()
-                            && meta.uid() == unsafe { libc::geteuid() }
-                            && meta.mode() & 0o022 == 0
-                            && meta.mode() & 0o111 != 0
-                    }));
-            if !SHIMS.iter().any(|name| child.file_name() == *name)
-                || !child.file_type()?.is_symlink()
-                || !valid_target
-            {
+                    && match fs::metadata(&target) {
+                        Err(error) if error.kind() == ErrorKind::NotFound => true,
+                        Ok(meta) => {
+                            meta.is_file()
+                                && (meta.uid() == unsafe { libc::geteuid() } || meta.uid() == 0)
+                                && meta.mode() & 0o022 == 0
+                                && meta.mode() & 0o111 != 0
+                        }
+                        Err(_) => false,
+                    });
+            if !valid_target {
                 return Err(io::Error::new(
                     ErrorKind::PermissionDenied,
                     "insecure shim entry",
@@ -240,6 +250,7 @@ mod tests {
             .unwrap();
         }
         Shim::install(root.as_path(), &old.join("atomium-portal")).unwrap();
+        fs::remove_file(old.join("atomium-portal")).unwrap();
         Shim::install(root.as_path(), &current.join("atomium-portal")).unwrap();
         for name in SHIMS {
             assert_eq!(
@@ -250,7 +261,8 @@ mod tests {
         let entry = root.as_path().join("shim/open");
         fs::remove_file(&entry).unwrap();
         fs::write(&entry, b"untrusted").unwrap();
-        assert!(Shim::install(root.as_path(), &current.join("atomium-portal")).is_err());
+        let error = Shim::install(root.as_path(), &current.join("atomium-portal")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
         fs::remove_dir_all(root).unwrap();
     }
 

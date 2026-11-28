@@ -767,41 +767,12 @@ async fn start_after_probes(
         .await;
     }
 
-    #[cfg(test)]
-    if let Some((entered, resume)) = state.after_spawn_hook.lock().await.take() {
-        entered.notify_one();
-        resume.notified().await;
-    }
-
-    // SQLite contention must not block an async worker while panic takes its snapshot.
+    let child_pgid = spawned.pgid;
     record.status = TaskStatus::Running;
     record.updated_at_ms = now_ms();
-    let startup_state = state.clone();
-    let startup_record = record.clone();
-    let child_pgid = spawned.pgid;
-    tokio::task::spawn_blocking(move || {
-        if let Some(pgid) = child_pgid {
-            let proc_start = process_start_time(pgid).unwrap_or(0);
-            let _ = startup_state
-                .runs
-                .set_child_process(&startup_record.run_id, pgid, proc_start);
-        }
-        if startup_state
-            .runs
-            .mark_running(&startup_record)
-            .unwrap_or(false)
-        {
-            let _ = startup_state.emit_event(
-                &startup_record.run_id,
-                &TaskEventPayload::StatusChanged {
-                    status: TaskStatus::Running,
-                    reason: None,
-                },
-            );
-        }
-    })
-    .await
-    .expect("startup persistence worker panicked");
+    let (startup_done_tx, mut startup_done_rx) = watch::channel(false);
+    let mut terminal_rx = active_terminal.subscribe();
+    let startup_terminal_rx = active_terminal.subscribe();
 
     // 7. Spawn background supervisor task (stdout/stderr streaming, lease heartbeat, cancellation,
     //    token refresh atomic write-back, directory cleanup verification, lease release).
@@ -1171,6 +1142,8 @@ async fn start_after_probes(
         sup_record.cleanup_verified = cleanup_verified;
         sup_record.updated_at_ms = now_ms();
 
+        let wait_for_startup = cancelled_reason.is_none() && cancel_rx.borrow().is_none();
+
         if !cleanup_verified {
             sup_record.status = TaskStatus::CleanupUnverified;
             sup_record.reason = Some("run_dir_cleanup_failed".into());
@@ -1183,6 +1156,10 @@ async fn start_after_probes(
         } else {
             sup_record.status = TaskStatus::Stopped;
             sup_record.reason = Some(format!("exited_with_code_{:?}", exit_code));
+        }
+
+        if wait_for_startup {
+            let _ = startup_done_rx.wait_for(|done| *done).await;
         }
 
         let _ = sup_state.runs.upsert(&sup_record);
@@ -1198,6 +1175,65 @@ async fn start_after_probes(
         sup_state.active_runs.lock().await.remove(&sup_run_id);
         done_notify.notify_waiters();
     });
+
+    #[cfg(test)]
+    if let Some((entered, resume)) = state.after_spawn_hook.lock().await.take() {
+        entered.notify_one();
+        resume.notified().await;
+    }
+
+    // SQLite contention must not block an async worker while panic takes its snapshot,
+    // and panic/cancel terminal completion unblocks startup without resurrecting the run.
+    struct SignalDone(watch::Sender<bool>);
+    impl Drop for SignalDone {
+        fn drop(&mut self) {
+            self.0.send_replace(true);
+        }
+    }
+    let startup_state = state.clone();
+    let startup_record = record.clone();
+    let persist = tokio::task::spawn_blocking(move || {
+        let _done = SignalDone(startup_done_tx);
+        if startup_state
+            .panic_latched
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || startup_terminal_rx.borrow().is_some()
+        {
+            return;
+        }
+        if let Some(pgid) = child_pgid {
+            let proc_start = process_start_time(pgid).unwrap_or(0);
+            let _ = startup_state
+                .runs
+                .set_child_process(&startup_record.run_id, pgid, proc_start);
+        }
+        if startup_state
+            .panic_latched
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || startup_terminal_rx.borrow().is_some()
+        {
+            return;
+        }
+        if startup_state
+            .runs
+            .mark_running(&startup_record)
+            .unwrap_or(false)
+        {
+            let _ = startup_state.emit_event(
+                &startup_record.run_id,
+                &TaskEventPayload::StatusChanged {
+                    status: TaskStatus::Running,
+                    reason: None,
+                },
+            );
+        }
+    });
+    tokio::select! {
+        res = persist => {
+            res.expect("startup persistence worker panicked");
+        }
+        _ = terminal_rx.wait_for(Option::is_some) => {}
+    }
 
     Ok(record)
 }

@@ -177,6 +177,7 @@ struct Session {
     credentials: PortalCredentials,
     pending: HashMap<String, Pending>,
     attempts: VecDeque<Instant>,
+    grant_queries: VecDeque<Instant>,
     total: u8,
     rate_limit_reported: bool,
     expired: std::collections::HashSet<String>,
@@ -336,6 +337,22 @@ impl Session {
         self.total += 1;
         Ok(())
     }
+
+    fn admit_read(&mut self) -> RpcResult<()> {
+        let now = Instant::now();
+        while self
+            .grant_queries
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(10))
+        {
+            self.grant_queries.pop_front();
+        }
+        if self.grant_queries.len() >= 20 {
+            return Err(error(-32014, "rate_limited"));
+        }
+        self.grant_queries.push_back(now);
+        Ok(())
+    }
 }
 
 fn result(
@@ -359,6 +376,25 @@ pub(crate) async fn publish(
     credentials: PortalCredentials,
     profile: &IdentityProfile,
 ) {
+    let grants = template_grants(profile, session_id, now_ms(), end_ms);
+    let wrote_grants = if !grants.is_empty() {
+        let store = state.runs().clone();
+        let run_id_owned = run_id.to_owned();
+        let grants_clone = grants.clone();
+        let wrote = matches!(
+            tokio::task::spawn_blocking(move || {
+                store.write_portal_grants(Some(&run_id_owned), &grants_clone)
+            })
+            .await,
+            Ok(Ok(true))
+        );
+        if !wrote {
+            tracing::warn!("portal template publication failed");
+        }
+        wrote
+    } else {
+        false
+    };
     let mut gate = state.portals.gate.lock().await;
     let is_active = state
         .active_runs
@@ -367,6 +403,21 @@ pub(crate) async fn publish(
         .get(run_id)
         .is_some_and(|run| !run.cancel_in_progress);
     if !is_active || state.panic_latched.load(Ordering::SeqCst) {
+        drop(gate);
+        drop(bound);
+        if wrote_grants {
+            let store = state.runs().clone();
+            let run_id_owned = run_id.to_owned();
+            let session_id_owned = session_id.to_owned();
+            if tokio::task::spawn_blocking(move || {
+                store.revoke_portal_sessions(&[(run_id_owned, session_id_owned, vec![])])
+            })
+            .await
+            .is_err()
+            {
+                tracing::warn!("failed to revoke aborted portal template grants");
+            }
+        }
         return;
     }
     let session = Session {
@@ -377,27 +428,32 @@ pub(crate) async fn publish(
         credentials,
         pending: HashMap::new(),
         attempts: VecDeque::new(),
+        grant_queries: VecDeque::new(),
         total: 0,
         rate_limit_reported: false,
         expired: Default::default(),
     };
-    let grants = template_grants(profile, session_id, now_ms(), end_ms);
-    if !grants.is_empty() {
-        match state.runs().write_portal_grants(Some(run_id), &grants) {
-            Ok(true) => {
-                for grant in &grants {
-                    if session
-                        .grant_event(state, grant, GrantChange::Created)
-                        .is_err()
-                    {
-                        tracing::warn!("portal template audit failed");
-                    }
-                }
+    gate.insert(session_id.into(), session);
+    drop(gate);
+    if wrote_grants {
+        for grant in &grants {
+            if let Ok(event) = state.leases().append_session_event(
+                run_id,
+                Some(session_id),
+                &TaskEventPayload::GrantChanged {
+                    grant_id: grant.grant_id.clone(),
+                    session_id: session_id.to_owned(),
+                    change: GrantChange::Created,
+                    uses_left: grant.uses_left,
+                },
+                Duration::from_millis(100),
+            ) {
+                state.broadcast_event(event);
+            } else {
+                tracing::warn!("portal template audit failed");
             }
-            _ => tracing::warn!("portal template publication failed"),
         }
     }
-    gate.insert(session_id.into(), session);
 }
 
 pub(crate) async fn close(
@@ -560,7 +616,7 @@ pub(crate) async fn grants_self(
     let mut gate = state.portals.gate.lock().await;
     gate.get_mut(session_id)
         .ok_or_else(not_found)?
-        .admit(state)?;
+        .admit_read()?;
     drop(gate);
     let now = now_ms();
     let grants = state

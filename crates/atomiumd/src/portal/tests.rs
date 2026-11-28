@@ -1259,3 +1259,28 @@ async fn revoking_ask_or_lone_deny_falls_back_to_ungranted_ask() {
         f.cleanup().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn grants_self_rate_limit_is_isolated_from_url_open_quota() {
+    let f = Fixture::new(None, false).await;
+    f.grant(GrantMode::Allow, 1, &[]).await;
+    for _ in 0..20 {
+        let listed = grants_self(&f.state, SESSION).await.unwrap();
+        assert_eq!(listed.grants.len(), 1);
+    }
+    let err = grants_self(&f.state, SESSION).await.unwrap_err();
+    assert_eq!(err.0, -32014);
+    assert_eq!(err.2.unwrap()["kind"], "rate_limited");
+    let opened = invoke(
+        &f.state,
+        SESSION,
+        request("https://example.com/allowed", None),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(opened.outcome, PortalOutcome::Opened));
+    assert_eq!(f.mock.count.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(grants_self(&f.state, SESSION).await.is_ok());
+    f.cleanup().await;
+}
