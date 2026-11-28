@@ -48,6 +48,7 @@ fn caller_env_key_allowed(key: &str) -> bool {
             | "TMPDIR"
             | "XDG_CACHE_HOME"
             | "PATH"
+            | "BROWSER"
             | "TZ"
             | "LANG"
             | "LC_ALL"
@@ -189,11 +190,23 @@ pub(crate) async fn handle_runs_start(
     {
         return Err(crate::isolation::panic_error());
     }
-    result.map_err(|(code, message)| {
+    result.map_err(|error| error.0)
+}
+
+struct StartError(crate::rpc::RpcErr);
+
+impl From<(i32, String)> for StartError {
+    fn from((code, message): (i32, String)) -> Self {
         let data =
             (code == -32003).then(|| serde_json::json!({"kind":"isolation_policy_unloadable"}));
-        (code, message, data)
-    })
+        Self((code, message, data))
+    }
+}
+
+impl From<crate::rpc::RpcErr> for StartError {
+    fn from(error: crate::rpc::RpcErr) -> Self {
+        Self(error)
+    }
 }
 
 async fn start_after_probes(
@@ -201,8 +214,16 @@ async fn start_after_probes(
     req: RunStartRequest,
     run_id: &str,
     control: crate::state::PendingRunControl,
-) -> std::result::Result<RunRecord, (i32, String)> {
+) -> std::result::Result<RunRecord, StartError> {
     validate_run_request_security(&req)?;
+    crate::portal::portal_parent(&state.runs_dir)?;
+    let policy = state
+        .portals
+        .shim
+        .as_ref()
+        .map(|shim| shim.policy(&state.runs_dir))
+        .transpose()?;
+    let session_id = format!("ses-{}", uuid::Uuid::now_v7());
 
     let _ = state
         .leases
@@ -222,7 +243,8 @@ async fn start_after_probes(
                 "profile {} is not active (state={:?})",
                 profile.id, profile.state
             ),
-        ));
+        )
+            .into());
     }
 
     // Isolation is decided by the daemon, never by the RPC caller.
@@ -277,6 +299,7 @@ async fn start_after_probes(
             program: req.program.clone(),
             args: req.args.clone(),
             extra_env: vec![],
+            portal: policy.clone(),
             allowed_proxy_port: Some(
                 reserved_listener
                     .local_addr()
@@ -311,7 +334,7 @@ async fn start_after_probes(
                 .panic_latched
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
-                return Err((-32002, "panic_latched".into()));
+                return Err((-32002, "panic_latched".into()).into());
             }
             state
                 .preflight_runs
@@ -339,7 +362,7 @@ async fn start_after_probes(
             result = fixture.wait() => result.map_err(|_|(-32003,"isolation_policy_unloadable".into()))?,
             _ = pending_cancel.changed() => {
                 fixture.cancel_and_reap().await.map_err(|e|(-32000,e.to_string()))?;
-                return Err((-32002,"panic_latched".into()));
+                return Err((-32002,"panic_latched".into()).into());
             }
         };
         tracing::debug!(
@@ -355,7 +378,7 @@ async fn start_after_probes(
                 .panic_latched
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
-            return Err((-32002, "panic_latched".into()));
+            return Err((-32002, "panic_latched".into()).into());
         }
         state
             .pending_runs
@@ -363,6 +386,11 @@ async fn start_after_probes(
             .await
             .insert(run_id.clone(), control.clone());
     }
+
+    let bound_portal = policy
+        .as_ref()
+        .map(crate::portal::BoundPortal::bind)
+        .transpose()?;
 
     // 1. Atomically acquire multi-resource leases (Profile OAuth Exclusive / credential Shared).
     let mut lease_reqs = Vec::new();
@@ -405,7 +433,7 @@ async fn start_after_probes(
 
     if *pending_cancel.borrow() {
         let _ = state.leases.release_all(&run_id);
-        return Err((-32002, "daemon panic latched".into()));
+        return Err((-32002, "daemon panic latched".into()).into());
     }
     // From here on, any early failure MUST release leases and clean up run_dir.
     let run_dir = state.runs_dir.join(&run_id);
@@ -511,14 +539,14 @@ async fn start_after_probes(
         Err(e) => {
             let _ = runtime_backend.cleanup_run_env(&run_dir);
             let _ = state.leases.release_all(&run_id);
-            return Err((-32000, format!("failed to prepare run: {e}")));
+            return Err((-32000, format!("failed to prepare run: {e}")).into());
         }
     };
 
     if *pending_cancel.borrow() {
         let _ = runtime_backend.cleanup_run_env(&run_dir);
         let _ = state.leases.release_all(&run_id);
-        return Err((-32002, "daemon panic latched".into()));
+        return Err((-32002, "daemon panic latched".into()).into());
     }
     // 3. Start per-run Fail-Closed Egress Proxy.
     let ephemeral_token = random_ephemeral_token();
@@ -531,7 +559,7 @@ async fn start_after_probes(
             Err(e) => {
                 let _ = runtime_backend.cleanup_run_env(&run_dir);
                 let _ = state.leases.release_all(&run_id);
-                return Err((-32000, format!("failed to start egress proxy: {e}")));
+                return Err((-32000, format!("failed to start egress proxy: {e}")).into());
             }
         };
 
@@ -541,6 +569,7 @@ async fn start_after_probes(
     // 4. Persist Prepared RunRecord & emit Prepared event.
     let created_at_ms = now_ms();
     let mut record = RunRecord {
+        session_id: Some(session_id.clone()),
         run_id: run_id.clone(),
         profile_id: profile.id.clone(),
         agent_kind: profile.agent_kind.clone(),
@@ -560,7 +589,7 @@ async fn start_after_probes(
         drop(proxy_handle.revoke());
         let _ = runtime_backend.cleanup_run_env(&run_dir);
         let _ = state.leases.release_all(&run_id);
-        return Err((-32000, e.to_string()));
+        return Err((-32000, e.to_string()).into());
     }
     let _ = state.emit_event(
         &run_id,
@@ -601,7 +630,12 @@ async fn start_after_probes(
     let canon_ws = canon_env.workspace_dir.clone();
     let run_home = run_env.run_home_dir.clone();
 
+    if let (Some(shim), Some(policy)) = (&state.portals.shim, &policy) {
+        shim.inject(&policy.socket, &mut extra_env);
+    }
+
     let spawn_spec = RuntimeSpawnSpec {
+        portal: policy,
         env: run_env,
         program: req.program.clone(),
         args: req.args.clone(),
@@ -656,7 +690,7 @@ async fn start_after_probes(
         record.updated_at_ms = now_ms();
         let terminal = crate::panic_control::finish_record(state, &record, false).await;
         control.terminal.send_replace(Some(terminal));
-        return Err((-32002, "panic_latched".into()));
+        return Err((-32002, "panic_latched".into()).into());
     }
     state.pending_runs.lock().await.remove(&run_id);
     let (cancel_tx, mut cancel_rx) = watch::channel::<Option<String>>(None);
@@ -685,7 +719,7 @@ async fn start_after_probes(
                     reason: record.reason.clone(),
                 },
             );
-            return Err((-32000, format!("failed to spawn process: {e}")));
+            return Err((-32000, format!("failed to spawn process: {e}")).into());
         }
     };
 
@@ -702,8 +736,6 @@ async fn start_after_probes(
             },
         );
     }
-
-    drop(spawn_guard);
 
     // 6. Persist child process group (for crash recovery) and transition to Running.
     let child_pgid = spawned.pgid;
@@ -731,18 +763,36 @@ async fn start_after_probes(
     let mut sup_record = record.clone();
     let timeout_ms = req.timeout_ms;
 
+    let projected_relative_path = match &projection {
+        CredentialProjection::IsolatedFile {
+            relative_home_path, ..
+        } => Some(relative_home_path.clone()),
+        _ => None,
+    };
+    let log_redactor = Arc::new(std::sync::Mutex::new(RunLogRedactor::new(
+        secret_redactor,
+        matches!(&projection, CredentialProjection::HostKeychainSlot { .. }),
+    )));
+    if let Some(bound) = bound_portal {
+        crate::portal::publish(
+            state,
+            &run_id,
+            &session_id,
+            timeout_ms.map(|ms| now_ms().saturating_add(ms)),
+            bound,
+            crate::portal::PortalCredentials {
+                redactor: log_redactor.clone(),
+                home: run_home.clone(),
+                projection: projected_relative_path.clone(),
+            },
+            &profile,
+        )
+        .await;
+    }
+    drop(spawn_guard);
+
     tokio::spawn(async move {
         let _run_slot_permit = run_slot_permit;
-        let projected_relative_path = match &projection {
-            CredentialProjection::IsolatedFile {
-                relative_home_path, ..
-            } => Some(relative_home_path.clone()),
-            _ => None,
-        };
-        let log_redactor = Arc::new(std::sync::Mutex::new(RunLogRedactor::new(
-            secret_redactor,
-            matches!(&projection, CredentialProjection::HostKeychainSlot { .. }),
-        )));
         let stdout_task = spawned.child.stdout.take().map(|out| {
             let st = sup_state.clone();
             let rid = sup_run_id.clone();
@@ -851,6 +901,7 @@ async fn start_after_probes(
                 // The leader may exit while background descendants keep running. A completed
                 // run must not leave live isolated processes behind, so terminate the rest of
                 // the process group before write-back, cleanup verification, and lease release.
+                crate::portal::close(&sup_state, Some(&sup_run_id), atomium_protocol::PortalDecidedBy::ControlPlane).await;
                 sup_backend.terminate(&mut spawned).await;
             }
             _ = cancel_rx.changed() => {
@@ -863,7 +914,8 @@ async fn start_after_probes(
                 if cancelled_reason.as_deref() == Some("daemon_panic") {
                     processes_verified=atomium_runtime::process::terminate_for_panic(&mut spawned).await;
                 } else {
-                    sup_backend.terminate(&mut spawned).await;
+                    crate::portal::close(&sup_state, Some(&sup_run_id), atomium_protocol::PortalDecidedBy::ControlPlane).await;
+                sup_backend.terminate(&mut spawned).await;
                 }
             }
             _ = &mut timeout_fut => {
@@ -878,6 +930,7 @@ async fn start_after_probes(
                         reason: cancelled_reason.clone(),
                     },
                 );
+                crate::portal::close(&sup_state, Some(&sup_run_id), atomium_protocol::PortalDecidedBy::ControlPlane).await;
                 sup_backend.terminate(&mut spawned).await;
             }
         }
@@ -1150,6 +1203,13 @@ pub(crate) async fn handle_runs_cancel(
         if let Some(handle) = egress_slot.lock().await.take() {
             drop(handle.revoke());
         }
+
+        crate::portal::close(
+            state,
+            Some(&req.run_id),
+            atomium_protocol::PortalDecidedBy::ControlPlane,
+        )
+        .await;
 
         // 2. Mark status as Revoking & emit StatusChanged event.
         if let Ok(Some(mut rec)) = state.runs.get(&req.run_id) {

@@ -103,6 +103,12 @@ export function formatEventDetail(ev: TaskEvent): string {
       return `APPROVAL REQUESTED ${p.request.approval_id} (${p.request.action_kind}) digest=${shortDigest(p.request.candidate_digest)}`;
     case "approval_resolved":
       return `APPROVAL ${p.approved ? "APPROVED" : "REJECTED"} ${p.approval_id}`;
+    case "portal_requested":
+      return `PORTAL ${p.route} ${p.target.host}${p.target.path_redacted} (${p.session_id})`;
+    case "portal_decided":
+      return `PORTAL ${p.opened ? "OPENED" : p.decision} ${p.request_id} (${p.decided_by})`;
+    case "grant_changed":
+      return `GRANT ${p.change} ${p.grant_id} (${p.session_id})`;
     default:
       return "";
   }

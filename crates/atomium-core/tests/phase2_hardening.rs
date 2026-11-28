@@ -248,6 +248,7 @@ fn run_store_and_approval_store_persist_across_reopen() {
         let approvals = ApprovalStore::open(&db_path).unwrap();
 
         runs.upsert(&RunRecord {
+            session_id: None,
             run_id: "run-a".into(),
             profile_id: "acct_a".into(),
             agent_kind: "antigravity".into(),
@@ -266,6 +267,7 @@ fn run_store_and_approval_store_persist_across_reopen() {
         .unwrap();
 
         runs.upsert(&RunRecord {
+            session_id: None,
             run_id: "run-b".into(),
             profile_id: "acct_b".into(),
             agent_kind: "antigravity".into(),

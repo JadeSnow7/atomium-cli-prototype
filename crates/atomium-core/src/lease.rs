@@ -155,10 +155,19 @@ impl LeaseManager {
                 seq               INTEGER PRIMARY KEY AUTOINCREMENT,
                 run_id            TEXT NOT NULL,
                 timestamp_ms      INTEGER NOT NULL,
-                payload_json      TEXT NOT NULL
+                payload_json      TEXT NOT NULL,
+                session_id        TEXT
             );
             "#,
         )?;
+        let has_session_id: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_events') WHERE name='session_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_session_id {
+            conn.execute("ALTER TABLE task_events ADD COLUMN session_id TEXT", [])?;
+        }
         // Forward-compatible migration for existing SQLite databases created before holder_proc_start.
         let has_proc_start: bool = {
             let mut stmt = conn.prepare("PRAGMA table_info(resource_leases)")?;
@@ -415,15 +424,45 @@ impl LeaseManager {
     }
 
     pub fn append_event(&self, run_id: &str, payload: &TaskEventPayload) -> Result<TaskEvent> {
+        self.append_session_event(run_id, None, payload, std::time::Duration::from_secs(5))
+    }
+
+    pub fn append_run_event(&self, run_id: &str, payload: &TaskEventPayload) -> Result<TaskEvent> {
         let conn = SecureSqliteConnection::open(&self.db_path)?;
+        let session_id: Option<String> = conn.query_row(
+            "SELECT (SELECT json_extract(record_json, '$.session_id') FROM task_runs WHERE run_id=?1)",
+            [run_id],
+            |row| row.get(0),
+        )?;
+        Self::insert_event(&conn, run_id, session_id.as_deref(), payload)
+    }
+
+    pub fn append_session_event(
+        &self,
+        run_id: &str,
+        session_id: Option<&str>,
+        payload: &TaskEventPayload,
+        timeout: std::time::Duration,
+    ) -> Result<TaskEvent> {
+        let conn = SecureSqliteConnection::open_with_busy_timeout(&self.db_path, timeout)?;
+        Self::insert_event(&conn, run_id, session_id, payload)
+    }
+
+    pub(crate) fn insert_event(
+        conn: &rusqlite::Connection,
+        run_id: &str,
+        session_id: Option<&str>,
+        payload: &TaskEventPayload,
+    ) -> Result<TaskEvent> {
         let timestamp_ms = Self::now_ms();
         let payload_json = serde_json::to_string(payload)?;
         conn.execute(
-            "INSERT INTO task_events (run_id, timestamp_ms, payload_json) VALUES (?1, ?2, ?3)",
-            params![run_id, timestamp_ms, payload_json],
+            "INSERT INTO task_events (run_id, timestamp_ms, payload_json, session_id) VALUES (?1, ?2, ?3, ?4)",
+            params![run_id, timestamp_ms, payload_json, session_id],
         )?;
         let seq = conn.last_insert_rowid();
         Ok(TaskEvent {
+            session_id: session_id.map(str::to_owned),
             seq,
             run_id: run_id.to_string(),
             timestamp_ms,
@@ -434,7 +473,7 @@ impl LeaseManager {
     pub fn query_events_after(&self, after_seq: i64) -> Result<Vec<TaskEvent>> {
         let conn = SecureSqliteConnection::open(&self.db_path)?;
         let mut stmt = conn.prepare(
-            "SELECT seq, run_id, timestamp_ms, payload_json FROM task_events WHERE seq > ?1 ORDER BY seq ASC",
+            "SELECT seq, run_id, timestamp_ms, payload_json, session_id FROM task_events WHERE seq > ?1 ORDER BY seq ASC",
         )?;
         let events = stmt
             .query_map(params![after_seq], |r| {
@@ -448,6 +487,7 @@ impl LeaseManager {
                         )
                     })?;
                 Ok(TaskEvent {
+                    session_id: r.get(4)?,
                     seq: r.get(0)?,
                     run_id: r.get(1)?,
                     timestamp_ms: r.get(2)?,

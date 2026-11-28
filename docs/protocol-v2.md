@@ -18,7 +18,7 @@
 1. **隔离由守护进程决定**，调用方不能请求降级。没有可用的隔离后端或启动前关键隔离探针未通过时返回 `-32003`。只有守护进程启动方可以设置 `ATOMIUM_DEV_UNSANDBOXED=1` 进入开发模式，此时每次运行都会发出 `stream="atomium"` 的警告 `LogLine` 事件。
 2. **Box 只能访问 Broker 管理的路径或守护进程签发的资源句柄**。请求中不允许出现任意宿主路径；唯一的例外是控制面上的 `workspaces.import.source_dir`，由用户显式选择。
 3. **凭据不出 Vault**：任何响应、事件或日志中都不出现明文凭据（含上游代理认证密钥），只给出 `content_digest`。
-4. **控制面与门户面物理分离**（Phase 1 起）：控制面 `atomiumd.sock` 对隔离环境不可达；隔离环境仅能访问每会话专属门户通道（L1 为 `runs_dir/<session_id>/portal.sock`，L3/L2 为独立 `virtio-vsock` 端点）。门户通道由服务端按监听句柄静态绑定会话身份（忽略请求载荷自报的 `box_id`/`session_id`），且在路由层物理不含创建授权、修改路由策略或裁决审批等控制面方法。
+4. **控制面与门户面物理分离**（Phase 1 起）：控制面 `atomiumd.sock` 对隔离环境不可达；隔离环境仅能访问每会话专属门户通道（L1 为 `<runs_dir>/p/<12hex>.s`，L3/L2 为独立 `virtio-vsock` 端点）。门户通道由服务端按监听句柄静态绑定会话身份（拒绝请求载荷自报的 `box_id`/`session_id`），且在路由层物理不含创建授权、修改路由策略或裁决审批等控制面方法。
 5. **需要本人在场的操作**（Phase 3 / 原 M7 起）：高危请求必须携带 `presence_proof`，否则返回 `-32013`。
 
 ## 3. 调用方认证与通道边界
@@ -109,6 +109,15 @@ PresenceProof {
 - `runs.start` 在熔断锁存期间返回 `-32002`，`data.kind = "panic_latched"`。必选探针失败返回 `-32003`，`data.kind = "isolation_probe_failed"`，并附上 `failed_probe_ids`。本次渲染策略装载失败返回 `-32003`，`data.kind = "isolation_policy_unloadable"`。同时观察到锁存时，优先返回 `panic_latched`。
 - 用户传入的 `program` 路径规范化失败时返回 `-32602`。预检通过后，正式 `RuntimeBackend::spawn` 返回错误时，`runs.start` 返回 `-32000`，运行沿用 `TaskStatus::Blocked`，`reason` 以 `spawn_failed:` 开头。守护进程发出一条相同状态及原因的 `StatusChanged` 事件，释放租约、删除运行目录并撤销本次网关。此变更沿用现有 `TaskStatus` 变体。
 - 事件仍通过 `events.push` 发送。本阶段沿用 `StatusChanged` 记录熔断，`reason = "daemon_panic"`。CLI、TypeScript 客户端和桌面端按 §1 容忍未来的未知事件类型。
+
+#### PR 1.1b
+
+- `runs.start` 分配会话身份。历史 `RunRecord` 与 `TaskEvent` 可省略 `session_id`，`RunStartRequest` 保持 v1.2 参数兼容。
+- 门户通道提供 `portals.grants_self` 与 `portals.invoke`。`url.open` 请求的 `action` 形如 `{"portal":"url.open","params":{"url":"https://example.com/"}}`。门户身份取自监听器，额外字段返回 `-32602`。
+- 控制面新增 `grants.list/create/revoke` 与 `portals.pending/decide`。Grant 授权只作用于正在运行的会话，`portals.decide` 支持 `allow_once` 和 `deny`。待批请求用 `preq-` 前缀，120 秒后过期，重启清空。
+- `daemon.capabilities` 宣告 `url.open` 和已装配方法。路径超限或缺少门户客户端时通过 `backend.notes` 报告原因。建立失败返回 `-32003`，`data.kind` 为 `portal_path_too_long` 或 `portal_dir_insecure`。
+- 门户策略拒绝返回 `-32014`，`data.kind` 为 `policy_denied`、`credential_in_url` 或 `rate_limited`。在同一会话中显式撤销 Allow 后，后续应命中该规则的调用返回 `-32015`（`grant_revoked`）。
+- `events.push` 新增 `portal_requested`、`portal_decided` 和 `grant_changed`。完整 URL 用于内存裁决及已授权 opener，持久审计记录脱敏的 `UrlTarget`。
 
 ## 5. v2 规划类型草案（随 Phase 1–4 验证落地）
 
@@ -252,9 +261,11 @@ struct DeviceRecord { device_id: String, display_name: String, platform: String,
 Box:     Provisioning → Stopped ⇄ Starting → Running → Stopping → Stopped
          任意状态 → Error；Stopped → Destroying → (删除)
 Session: Starting → Running ⇄ Detached；Running|Detached → Stopping → Stopped；任意状态 → Failed
-Grant:   created → (使用次数耗尽 | 到期 | revoke) → 失效；失效后对应在途连接立即关闭
+Grant:   created → (使用次数耗尽 | 到期 | revoke) → 失效
 Run(v1): Prepared → Running → Finalizing → Completed | Stopped | Interrupted | CleanupUnverified | Blocked
 ```
+
+显式撤销仅使目标 Grant 失效，门户长连接仍可用于其他调用。自然到期或用尽后按 Ask 处理。只有被显式撤销的 Allow 留下本会话内的匹配墓碑。会话停止、运行取消或熔断关闭存量门户连接与监听器，删除该会话的 socket 并拒绝未决请求。
 
 ## 9. 演进规则
 

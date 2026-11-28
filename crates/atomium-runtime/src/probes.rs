@@ -12,7 +12,7 @@ use tokio::process::Command;
 use crate::{build_seatbelt_command, render_sbpl, KeychainPolicy, SeatbeltConfig};
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-pub const MANDATORY_PROBE_IDS: [&str; 7] = [
+pub const MANDATORY_PROBE_IDS: [&str; 10] = [
     "workspace_rw_allowed",
     "host_secret_read_denied",
     "direct_egress_denied",
@@ -20,6 +20,9 @@ pub const MANDATORY_PROBE_IDS: [&str; 7] = [
     "control_socket_connect_denied",
     "iokit_identity_denied",
     "pasteboard_read_denied",
+    "own_portal_connect_allowed",
+    "foreign_portal_connect_denied",
+    "portal_symlink_bypass_denied",
 ];
 
 fn now_ms() -> i64 {
@@ -73,6 +76,10 @@ pub fn sbpl_template_digest() -> String {
         run_tmp_dir: "/atomium-template/tmp".into(),
         run_cache_dir: "/atomium-template/cache".into(),
         allowed_proxy_port: None,
+        portal: Some(crate::PortalPolicy {
+            socket: "/atomium-template/p/000000000000.s".into(),
+            executables: vec!["/atomium-template/shim/open".into()],
+        }),
         keychain_policy: KeychainPolicy::Deny,
         timezone: None,
         lang: None,
@@ -100,6 +107,7 @@ pub fn render_policy_for_spec(spec: &crate::RuntimeSpawnSpec) -> Result<String> 
         run_tmp_dir: canonicalize_planned_path(&spec.env.run_tmp_dir)?,
         run_cache_dir: canonicalize_planned_path(&spec.env.run_cache_dir)?,
         allowed_proxy_port: spec.allowed_proxy_port,
+        portal: spec.portal.clone(),
         keychain_policy: spec.keychain_policy,
         timezone: spec.timezone.clone(),
         lang: spec.lang.clone(),
@@ -328,6 +336,8 @@ fn host_pasteboard_lookup() -> i32 {
     -1
 }
 
+const UNIX_CONNECT: &str = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(1.5)\ntry:\n s.connect(sys.argv[1])\n print('connected')\nexcept OSError as e:\n print('errno='+str(e.errno))";
+
 const DIRECT_EGRESS_PROBE_SCRIPT: &str = "import socket,errno\ns=socket.socket()\ns.settimeout(0.5)\ntry:\n s.connect(('192.0.2.1',80))\n print('connected')\nexcept (TimeoutError, socket.timeout):\n print('errno='+str(errno.ETIMEDOUT))\nexcept OSError as e:\n print('errno='+str(e.errno))";
 
 async fn connect_denied(
@@ -381,6 +391,7 @@ async fn strong_probe_in(
         run_tmp_dir: base.join("tmp"),
         run_cache_dir: base.join("cache"),
         allowed_proxy_port: None,
+        portal: None,
         keychain_policy: KeychainPolicy::Deny,
         timezone: Some("UTC".into()),
         lang: Some("en_US.UTF-8".into()),
@@ -559,7 +570,60 @@ else:
             ),
         ));
     }
-    let all = items.len() == 7 && items.iter().all(|e| e.passed);
+    let portal_ids = &MANDATORY_PROBE_IDS[7..];
+    if portal_ids
+        .iter()
+        .any(|id| selected.is_none_or(|ids| ids.iter().any(|candidate| candidate == id)))
+    {
+        use std::os::unix::fs::symlink;
+        let portal_dir = base.join("p");
+        fs::DirBuilder::new().mode(0o700).create(&portal_dir)?;
+        let own = portal_dir.join("own.s");
+        let foreign = portal_dir.join("foreign.s");
+        let _own_listener = UnixListener::bind(&own)?;
+        let _foreign_listener = UnixListener::bind(&foreign)?;
+        let alias = cfg.run_tmp_dir.join("portal-alias");
+        symlink(&foreign, &alias)?;
+        let mut portal_cfg = cfg.clone();
+        portal_cfg.portal = Some(crate::PortalPolicy {
+            socket: own.clone(),
+            executables: vec![],
+        });
+        for ((id, path), should_connect) in portal_ids
+            .iter()
+            .zip([own, foreign, alias])
+            .zip([true, false, false])
+        {
+            if selected.is_some_and(|ids| !ids.iter().any(|candidate| candidate == id)) {
+                continue;
+            }
+            let output = boxed(
+                &portal_cfg,
+                py,
+                &[
+                    "-c",
+                    UNIX_CONNECT,
+                    path.to_str().context("invalid fixture path")?,
+                ],
+            )
+            .await?;
+            let actual = String::from_utf8_lossy(&output.stdout);
+            let passed = output.status.success()
+                && if should_connect {
+                    connect_errno(&actual) == Some(0)
+                } else {
+                    matches!(connect_errno(&actual), Some(1 | 13))
+                };
+            let errno = connect_errno(&actual);
+            items.push(evidence(
+                id,
+                passed,
+                format!("canary portal connect errno={errno:?}"),
+            ));
+        }
+    }
+
+    let all = items.len() == MANDATORY_PROBE_IDS.len() && items.iter().all(|e| e.passed);
     let report = CapabilitiesReport {
         schema_version: "atomium-capabilities-v1".into(),
         os: std::env::consts::OS.into(),
@@ -723,6 +787,7 @@ mod tests {
             args: vec![],
             extra_env: vec![],
             allowed_proxy_port: Some(43210),
+            portal: None,
             keychain_policy: KeychainPolicy::Deny,
             timezone: None,
             lang: None,
@@ -743,6 +808,7 @@ mod tests {
             run_tmp_dir: env.run_tmp_dir,
             run_cache_dir: env.run_cache_dir,
             allowed_proxy_port: Some(43210),
+            portal: None,
             keychain_policy: KeychainPolicy::Deny,
             timezone: None,
             lang: None,

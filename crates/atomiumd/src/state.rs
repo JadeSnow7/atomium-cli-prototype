@@ -64,6 +64,7 @@ pub(crate) struct PolicyRenderInjector {
 }
 
 pub struct DaemonState {
+    pub(crate) portals: crate::portal::Portals,
     pub(crate) isolation: crate::isolation::IsolationState,
     #[cfg(test)]
     pub(crate) probe_outcome_injector: std::sync::Mutex<Option<ProbeOutcomeInjector>>,
@@ -194,6 +195,7 @@ impl DaemonState {
         }
 
         Ok(Self {
+            portals: Default::default(),
             isolation: crate::isolation::IsolationState::default(),
             #[cfg(test)]
             probe_outcome_injector: std::sync::Mutex::new(None),
@@ -254,7 +256,7 @@ impl DaemonState {
     }
 
     pub fn emit_event(&self, run_id: &str, payload: &TaskEventPayload) -> Result<TaskEvent> {
-        let ev = self.leases.append_event(run_id, payload)?;
+        let ev = self.leases.append_run_event(run_id, payload)?;
         let _ = self.event_tx.send(ev.clone());
         Ok(ev)
     }
@@ -460,7 +462,22 @@ pub async fn run_daemon() -> Result<()> {
         if unsandboxed_dev_mode {
             tracing::warn!("ATOMIUM_DEV_UNSANDBOXED=1: runs execute WITHOUT an isolation backend");
         }
-        Arc::new(state.with_unsandboxed_dev_mode(unsandboxed_dev_mode))
+        let mut state = state.with_unsandboxed_dev_mode(unsandboxed_dev_mode);
+        let executable = std::env::current_exe()?.with_file_name("atomium-portal");
+        match crate::portal::portal_parent(&state.runs_dir) {
+            Err(_) => state.portals.unavailable = Some("portal_path_too_long"),
+            Ok(_) => match crate::portal::Shim::install(&state.runs_dir, &executable) {
+                Ok(shim) => {
+                    state.portals.shim = Some(shim);
+                    state.portals.opener = Some(Arc::new(crate::portal::SystemOpener));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    state.portals.unavailable = Some("atomium-portal binary missing");
+                }
+                Err(_) => anyhow::bail!("portal shim could not be installed safely"),
+            },
+        }
+        Arc::new(state)
     };
 
     let listener = bind_socket(&sock_path)?;

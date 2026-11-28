@@ -40,6 +40,11 @@ pub(crate) const CONTROL_METHODS: &[&str] = &[
     "daemon.capabilities",
     "privacy.matrix",
     "privacy.probe",
+    "grants.list",
+    "grants.create",
+    "grants.revoke",
+    "portals.pending",
+    "portals.decide",
 ];
 
 pub(crate) type RpcErr = (i32, String, Option<serde_json::Value>);
@@ -91,6 +96,8 @@ pub async fn dispatch(
     let id = req.id.clone();
 
     match req.method.as_str() {
+        "grants.list" | "grants.create" | "grants.revoke" | "portals.pending"
+        | "portals.decide" => (portals::dispatch_control(req, state).await, vec![]),
         "daemon.panic" => {
             let result = match serde_json::from_value::<atomium_protocol::DaemonPanicRequest>(
                 object_params(&req.params),

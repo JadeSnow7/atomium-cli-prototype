@@ -101,8 +101,17 @@ pub fn harden_sqlite_files(db_path: &Path) -> Result<()> {
                     ));
                 }
                 if meta.file_type().is_file() && (meta.permissions().mode() & 0o777) != 0o600 {
-                    match fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
-                        Ok(()) => {}
+                    match fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&path)
+                    {
+                        Ok(file) => {
+                            if !file.metadata()?.is_file() {
+                                return Err(anyhow!("sqlite state file is not a regular file"));
+                            }
+                            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                        }
                         Err(err) if allow_vanish && err.kind() == std::io::ErrorKind::NotFound => {}
                         Err(err) => return Err(err.into()),
                     }

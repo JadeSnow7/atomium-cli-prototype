@@ -440,17 +440,31 @@ pub(crate) async fn capabilities(state: &DaemonState) -> Result<DaemonCapabiliti
         backend.file_isolation = "unverified".into();
         backend.egress_enforcement = "unverified".into();
     }
+    if let Some(note) = state.portals.unavailable {
+        backend.notes.push(note.into());
+    }
+    let mut methods = crate::rpc::CONTROL_METHODS
+        .iter()
+        .map(|m| (*m).into())
+        .collect::<Vec<String>>();
+    let portals = if state.portals.shim.is_some() {
+        methods.extend(
+            crate::portal::BOX_METHODS
+                .iter()
+                .map(|method| (*method).into()),
+        );
+        vec![atomium_protocol::PortalKind::UrlOpen]
+    } else {
+        vec![]
+    };
     Ok(DaemonCapabilities {
         protocol_version: "1.3".into(),
         daemon_version: env!("CARGO_PKG_VERSION").into(),
         launch_mode: launch_mode(),
         backend,
-        methods: crate::rpc::CONTROL_METHODS
-            .iter()
-            .map(|m| (*m).into())
-            .collect(),
+        methods,
         deprecated: vec!["subscriptions.activate".into()],
-        portals: vec![],
+        portals,
         panic_latched: state
             .panic_latched
             .load(std::sync::atomic::Ordering::SeqCst),

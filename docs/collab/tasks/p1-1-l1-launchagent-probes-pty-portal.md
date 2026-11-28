@@ -238,6 +238,16 @@
 - E5-a LaunchAgent 与 TCC 对照（A3，Owner 并行执行中）→ `<pending>`；E5-b `url.open` 拉起浏览器（A3，在 1.1b 之后）→ `<pending>`
 - PR 1.1a（#8，`93b6b09`）CI Gate 运行链接（8/8 全部通过）：https://github.com/JadeSnow7/atomium-cli-prototype/actions/runs/46013618792/job/140556569848 ；PR 1.1b CI Gate 运行链接：`<pending>`
 
+
+#### PR 1.1b 本地实现验证
+
+- macOS 26.7.3（`25G342`，arm64）原生环境。完整门禁退出 0，耗时 **56.80 s**。Rust 301 项、TS/JS 54 项、Python 21 项、Shell 检查 9 项、跨层 E2E 1 项均通过。协议同步额外导出 76 项绑定，零漂移。
+- 离线 doctor 退出 0，**10/10** 必选探针通过，耗时 **4.56 s**。本会话金丝雀可连，外会话与符号链接金丝雀连接均返回 `EPERM=1`。两份 doctor JSON 扫描实际硬件标识、本机路径与凭据形态，零命中。
+- 原生跨层 E2E 用时 **3627.82 ms**，其中双会话门户隔离、shim 和控制面往返用时 **1206.21 ms**。本会话 NDJSON 可用，外会话与真实控制 socket 的规范路径、`/var` 别名及 Box 临时目录中的符号链接都被 Seatbelt 拒绝。门户父目录可获取元数据且不可枚举。PATH 与 BROWSER 请求都进入 Ask，经控制面拒绝，并在订阅流收到裁决。
+- 门户定向测试 **8/8** 通过，测试执行 **0.40 s**。四组 `opener_gate` 屏障场景按「取闸门前、事务提交后、最后读取后、spawn 后」计时，锁存分别用时 **68 / 23 / 17 / 17 μs**，场景端到端为 **2.568 / 6.890 / 5.864 / 4.133 ms**。独立夹具的熔断、两条连接 EOF 与 socket unlink 合计 **2.558 ms**。
+- RB-6b/RB-9 夹具注入 8、15、16、28 字节合成凭据，覆盖运行中的 Vault 投影更新。SQLite、WAL、tracing、RunRecord、`events.push` 与待批视图逐字节扫描均为零命中。批准路径使用 mock opener。上游认证材料由夹具注入，当前网关上游接口接收 TCP 地址。
+- 脱敏摘要在 `out/p1-1b-validation/summary.json` 和 `out/p1-1b-validation/doctor-scan.json`。RA-6 证据登记及 E5-b 的 LaunchAgent 浏览器唤起留待 Owner 流程。
+
 ---
 
 ### 5. 未验证部分与剩余限制

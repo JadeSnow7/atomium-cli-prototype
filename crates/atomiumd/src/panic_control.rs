@@ -74,7 +74,7 @@ pub(crate) async fn finish_record(
                 .panic_cleanup
                 .lock()
                 .expect("panic cleanup memory poisoned")
-                .insert(record.run_id.clone(), (pending.clone(), log_truncated));
+                .insert(record.run_id.clone(), (record.clone(), log_truncated));
             retry_cleanup(state);
             pending
         }
@@ -126,7 +126,7 @@ pub(crate) async fn panic(
         })
         .await
         .map_err(|_| (-32000, "panic snapshot deadline exceeded".into(), None))?;
-    // PR 1.1b acquires opener_gate here, after releasing spawn_gate.
+
     let persisted_reason = reason.map(|reason| {
         let redacted = crate::redact::SecretRedactor::default().redact(&reason);
         format!(
@@ -173,7 +173,10 @@ pub(crate) async fn panic(
             }
         });
     }
-    let latch_persisted = persist.await;
+    let (latch_persisted, (revoked_grants, closed_portal_connections)) = tokio::join!(
+        persist,
+        crate::portal::close(state, None, atomium_protocol::PortalDecidedBy::Panic),
+    );
     let mut revoke_failed = active
         .iter()
         .map(|(id, _, _, _)| id.clone())
@@ -273,8 +276,8 @@ pub(crate) async fn panic(
         latched: true,
         latch_persisted,
         stopped_runs,
-        revoked_grants: 0,
-        closed_portal_connections: 0,
+        revoked_grants,
+        closed_portal_connections,
         cleanup_unverified,
         elapsed_ms: started.elapsed().as_millis() as i64,
     })
@@ -557,6 +560,9 @@ mod tests {
         assert!(state.leases.list_active_leases().unwrap().is_empty());
         let events = state.leases.query_events_after(0).unwrap();
         for run in &runs {
+            let terminal = crate::rpc::sessions::handle_runs_get(&state, &run.run_id).unwrap();
+            assert_eq!(terminal.status, TaskStatus::Stopped);
+            assert!(terminal.cleanup_verified);
             assert_eq!(
                 events
                     .iter()

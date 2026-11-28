@@ -38,6 +38,7 @@ pub struct RuntimeSpawnSpec {
     pub args: Vec<String>,
     pub extra_env: Vec<(String, String)>,
     pub allowed_proxy_port: Option<u16>,
+    pub portal: Option<crate::PortalPolicy>,
     pub keychain_policy: KeychainPolicy,
     pub timezone: Option<String>,
     pub lang: Option<String>,

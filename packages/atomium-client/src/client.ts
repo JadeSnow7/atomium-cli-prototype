@@ -1,5 +1,14 @@
 import type {
   DaemonCapabilities,
+  Grant,
+  GrantCreateRequest,
+  GrantListRequest,
+  GrantListResult,
+  GrantRevokeResult,
+  PortalDecideRequest,
+  PortalDecideResult,
+  PortalPendingRequest,
+  PortalPendingResult,
   PrivacyMatrix,
   PrivacyProbeRequest,
   PrivacyProbeResult,
@@ -181,6 +190,26 @@ export class AtomiumClient {
     return this.call<DaemonPingResult>("daemon.ping");
   }
 
+  async listGrants(filter: GrantListRequest = {}): Promise<Grant[]> {
+    return (await this.call<GrantListResult>("grants.list", { ...filter })).grants;
+  }
+
+  async createGrant(request: GrantCreateRequest): Promise<Grant> {
+    return this.call("grants.create", { ...request });
+  }
+
+  async revokeGrant(grantId: string): Promise<GrantRevokeResult> {
+    return this.call("grants.revoke", { grant_id: grantId });
+  }
+
+  async pendingPortals(filter: PortalPendingRequest = {}): Promise<PortalPendingResult> {
+    return this.call("portals.pending", { ...filter });
+  }
+
+  async decidePortal(request: PortalDecideRequest): Promise<PortalDecideResult> {
+    return this.call("portals.decide", { ...request });
+  }
+
   async listSubscriptions(): Promise<SubscriptionSummary[]> {
     const res = await this.call<{ subscriptions: SubscriptionSummary[] }>("subscriptions.list");
     return res.subscriptions ?? [];
@@ -282,7 +311,16 @@ export class AtomiumClient {
         this.lastSeq = seq;
       }
       const type = msg.params.payload?.type;
-      if (["status_changed", "log_line", "policy_denied", "approval_requested", "approval_resolved"].includes(type)) {
+      if ([
+        "status_changed",
+        "log_line",
+        "policy_denied",
+        "approval_requested",
+        "approval_resolved",
+        "portal_requested",
+        "portal_decided",
+        "grant_changed",
+      ].includes(type)) {
         this.eventListeners.forEach((fn) => fn(msg.params!));
       }
       return;
