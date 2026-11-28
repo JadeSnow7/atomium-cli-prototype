@@ -57,6 +57,19 @@ impl ValidUrl {
         })
     }
 
+    pub(super) fn matches_scope(&self, scope: &GrantScope) -> bool {
+        let GrantScope::UrlOpen {
+            host, path_prefix, ..
+        } = scope;
+        let path = percent_decode_str(self.canonical.path()).decode_utf8_lossy();
+        let path_prefix = percent_decode_str(path_prefix).decode_utf8_lossy();
+        self.canonical.host_str() == Some(host)
+            && (path == path_prefix
+                || path
+                    .strip_prefix(path_prefix.as_ref())
+                    .is_some_and(|suffix| path_prefix.ends_with('/') || suffix.starts_with('/')))
+    }
+
     pub(super) fn matches(&self, scope: &GrantScope) -> bool {
         let GrantScope::UrlOpen {
             host,
@@ -96,7 +109,10 @@ impl ValidUrl {
             host: redact_segments(url.host_str().expect("validated host"), '.', redactor),
             port: 443,
             path_redacted: truncate(redact_segments(url.path(), '/', redactor), 256),
-            url_digest: EncryptedVault::digest_hex(url.as_str().as_bytes()),
+            url_digest: format!(
+                "sha256:{}",
+                EncryptedVault::digest_hex(url.as_str().as_bytes())
+            ),
             query_key_count: url.query_pairs().count() as u32,
             has_fragment: url.fragment().is_some(),
         }
@@ -175,6 +191,7 @@ fn segment_redaction(token: &str, redactor: &SecretRedactor) -> String {
     let decoded = percent_decode_str(token).decode_utf8_lossy();
     if high_entropy(token)
         || high_entropy(&decoded)
+        || redactor.contains_known_credential(token.as_bytes())
         || redactor.contains_known_credential(decoded.as_bytes())
     {
         let digest = EncryptedVault::digest_hex(token.as_bytes());
@@ -186,7 +203,7 @@ fn segment_redaction(token: &str, redactor: &SecretRedactor) -> String {
 fn redact_segments(text: &str, separator: char, redactor: &SecretRedactor) -> String {
     let text = redactor.redact(text);
     text.split(separator)
-        .map(|segment| segment_redaction(segment, redactor))
+        .map(|segment| redact_text(segment, usize::MAX, redactor))
         .collect::<Vec<_>>()
         .join(&separator.to_string())
 }
@@ -213,7 +230,7 @@ pub(super) fn redact_text(text: &str, n: usize, redactor: &SecretRedactor) -> St
     )
 }
 
-fn truncate(mut text: String, n: usize) -> String {
+pub(super) fn truncate(mut text: String, n: usize) -> String {
     if text.len() > n {
         let mut end = n;
         while !text.is_char_boundary(end) {

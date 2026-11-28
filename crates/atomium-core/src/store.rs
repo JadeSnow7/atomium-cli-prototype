@@ -180,6 +180,15 @@ impl RunStore {
         ))
     }
 
+    /// A delayed startup write cannot resurrect a run already finalized by panic.
+    pub fn mark_running(&self, record: &RunRecord) -> Result<bool> {
+        let conn = SecureSqliteConnection::open(&self.db_path)?;
+        Ok(conn.execute(
+            "UPDATE task_runs SET status='running', record_json=?2, updated_at_ms=?3 WHERE run_id=?1 AND status='prepared'",
+            params![record.run_id, serde_json::to_string(record)?, record.updated_at_ms],
+        )? == 1)
+    }
+
     pub fn upsert(&self, record: &RunRecord) -> Result<()> {
         let conn = SecureSqliteConnection::open(&self.db_path)?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
@@ -515,7 +524,7 @@ impl RunStore {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(run_id) = running_run {
             let running: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM task_runs WHERE run_id=?1 AND status='running')",
+                "SELECT EXISTS(SELECT 1 FROM task_runs WHERE run_id=?1 AND status IN ('prepared','running'))",
                 [run_id],
                 |row| row.get(0),
             )?;

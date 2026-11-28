@@ -59,7 +59,7 @@
 | 运行时 | macOS 同 UID Seatbelt 强制隔离（守护进程决定）；Keychain 默认拒绝；网络限制到 per-run 网关；sysctl-read 黑名单拦截 `kern.hostname`、`hw.model` 等；宿主私密目录读取拒绝；环境变量白名单；独立 HOME、TMPDIR、cache | `RuntimeBackend` 尚只有 `name/probe`；守护进程未以独立用户态 `LaunchAgent` 运行时会继承终端 `responsible_pid` TCC；IOKit 序列号拦截、交互式 PTY 与连控制面必败强探针待合入（Phase 1）；跨 UID/内核隔离由轻量 Linux VM 容器（L3，Phase 2）与可选 Mac VM（L2，Phase 3）承接 |
 | 网关 | keep-alive 逐请求鉴权与策略检查；fail-closed；主机白名单；非公网 IP 字面量拦截；请求头上限与防走私 framing；CONNECT 建隧道前检查；撤销在途连接 | 仅支持转发到调用方传入的上游代理，无上游时 `502`；尚未实现防 DNS Rebinding 固定 IP 直连、守护进程托管多跳代理链（HTTP CONNECT / SOCKS5）及固定源站 Base URL 反代（Phase 1） |
 | 凭据与并发 | AES-256-GCM Vault；IsolatedFile 投影；confined 刷新写回；日志/事件精确脱敏 | 投影模式下凭据仍进入运行目录且同一 OAuth 订阅互斥；固定源站 Base URL 宿主侧代填（Phase 1）与 Singleflight 单飞刷新锁 + 每会话 APFS CoW 副本（Phase 2）待落地 |
-| 控制面与门户 | `0600` 控制面 socket | 尚未建立物理分离的每会话专属 `portal.sock` / `vsock`；尚未接入对端代码签名白名单与 `PresenceProof`（Phase 1–3） |
+| 控制面与门户 | `0600` 控制面 socket 与物理分离的每会话专属 Unix socket。PR 1.1b 实现 `url.open`、授权与审批 | LaunchAgent 下的真实 opener 仍待 E5-b 验证。容器通道、对端代码签名白名单与 `PresenceProof` 待接入（Phase 1–3） |
 | 客户端 | 瘦 CLI；`@atomium/client`；Tauri v2 + React 桌面面板（`apps/desktop`）；Expo 骨架（`apps/mobile`） | 桌面端已统一收敛为 `apps/desktop`（不再另建 SwiftUI 主面板），待接入链式代理配置、会话流与门户审批视图（Phase 1–3）；移动端签名审批中继在 Phase 3 落地 |
 
 ## 4. `agy` 订阅隔离实测结论

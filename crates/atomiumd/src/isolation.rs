@@ -443,16 +443,11 @@ pub(crate) async fn capabilities(state: &DaemonState) -> Result<DaemonCapabiliti
     if let Some(note) = state.portals.unavailable {
         backend.notes.push(note.into());
     }
-    let mut methods = crate::rpc::CONTROL_METHODS
+    let methods = crate::rpc::CONTROL_METHODS
         .iter()
         .map(|m| (*m).into())
         .collect::<Vec<String>>();
     let portals = if state.portals.shim.is_some() {
-        methods.extend(
-            crate::portal::BOX_METHODS
-                .iter()
-                .map(|method| (*method).into()),
-        );
         vec![atomium_protocol::PortalKind::UrlOpen]
     } else {
         vec![]

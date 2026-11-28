@@ -1,7 +1,7 @@
 mod socket;
 mod url_policy;
 
-pub(crate) use socket::{portal_parent, Shim};
+pub(crate) use socket::{cleanup_stale_sockets, portal_parent, Shim};
 
 use crate::redact::RunLogRedactor;
 use crate::rpc::RpcErr;
@@ -22,7 +22,6 @@ use url_policy::{redact_text, validate_scope, ValidUrl, PUBLIC_QUERY};
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 const OPENER_TIMEOUT: Duration = Duration::from_secs(10);
-pub(crate) const BOX_METHODS: &[&str] = &["portals.grants_self", "portals.invoke"];
 
 pub(crate) fn error(code: i32, kind: &'static str) -> RpcErr {
     (code, kind.into(), Some(serde_json::json!({ "kind": kind })))
@@ -41,6 +40,7 @@ pub(crate) struct OpenerCommand {
     args: [String; 2],
     env: [(&'static str, std::ffi::OsString); 2],
     timeout: Duration,
+    stdin_null: bool,
 }
 
 impl OpenerCommand {
@@ -51,6 +51,7 @@ impl OpenerCommand {
             args: ["-u".into(), url.canonical.as_str().into()],
             env: [("PATH", "/usr/bin:/bin".into()), ("HOME", home)],
             timeout: OPENER_TIMEOUT,
+            stdin_null: true,
         })
     }
 }
@@ -67,7 +68,11 @@ impl Opener for SystemOpener {
             .args(spec.args)
             .env_clear()
             .envs(spec.env)
-            .stdin(Stdio::null())
+            .stdin(if spec.stdin_null {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            })
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
@@ -298,6 +303,19 @@ impl Session {
         }
     }
 
+    fn prune_expired(&mut self, state: &DaemonState) {
+        let now = Instant::now();
+        let expired = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.expires <= now)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in expired {
+            self.reject_pending(state, &id, PortalDecidedBy::Timeout, true);
+        }
+    }
+
     fn admit(&mut self, state: &DaemonState) -> RpcResult<()> {
         let now = Instant::now();
         while self
@@ -342,6 +360,15 @@ pub(crate) async fn publish(
     profile: &IdentityProfile,
 ) {
     let mut gate = state.portals.gate.lock().await;
+    let is_active = state
+        .active_runs
+        .lock()
+        .await
+        .get(run_id)
+        .is_some_and(|run| !run.cancel_in_progress);
+    if !is_active || state.panic_latched.load(Ordering::SeqCst) {
+        return;
+    }
     let session = Session {
         run_id: run_id.into(),
         session_id: session_id.into(),
@@ -408,27 +435,28 @@ pub(crate) async fn close(
         sessions.push((session.run_id, id, decisions));
         listeners.spawn(session.listener.shutdown());
     }
-    let revoked = if sessions.is_empty() {
-        0
-    } else {
-        match state.runs().revoke_portal_sessions(&sessions) {
-            Ok((count, events)) => {
-                for event in events {
-                    state.broadcast_event(event);
-                }
-                count
-            }
-            Err(_) => {
-                tracing::warn!("failed to persist portal shutdown audit");
-                0
-            }
-        }
-    };
     drop(gate);
     let mut closed = 0;
     while let Some(Ok(count)) = listeners.join_next().await {
         closed += count;
     }
+    let revoked = if sessions.is_empty() {
+        0
+    } else {
+        let store = state.runs().clone();
+        match tokio::task::spawn_blocking(move || store.revoke_portal_sessions(&sessions)).await {
+            Ok(Ok((count, events))) => {
+                for event in events {
+                    state.broadcast_event(event);
+                }
+                count
+            }
+            _ => {
+                tracing::warn!("failed to persist portal shutdown audit");
+                0
+            }
+        }
+    };
     (revoked, closed)
 }
 
@@ -529,8 +557,11 @@ pub(crate) async fn grants_self(
     state: &DaemonState,
     session_id: &str,
 ) -> RpcResult<PortalGrantsSelfResult> {
-    let gate = state.portals.gate.lock().await;
-    gate.get(session_id).ok_or_else(not_found)?;
+    let mut gate = state.portals.gate.lock().await;
+    gate.get_mut(session_id)
+        .ok_or_else(not_found)?
+        .admit(state)?;
+    drop(gate);
     let now = now_ms();
     let grants = state
         .runs()
@@ -650,7 +681,17 @@ enum Route<'a> {
 }
 
 fn route<'a>(grants: &'a [Grant], url: &ValidUrl, now: i64) -> Route<'a> {
-    let matched = || grants.iter().filter(|grant| url.matches(&grant.scope));
+    let matched = || {
+        grants.iter().filter(|grant| {
+            if grant.mode == GrantMode::Deny
+                || (grant.mode == GrantMode::Allow && grant.revoked_at_ms.is_some())
+            {
+                url.matches_scope(&grant.scope)
+            } else {
+                url.matches(&grant.scope)
+            }
+        })
+    };
     if let Some(deny) = matched().find(|g| g.mode == GrantMode::Deny && active(g, now)) {
         return Route::Deny(deny);
     }
@@ -686,7 +727,14 @@ fn pending_view(
     let mut other_keys_count = 0;
     for (key, value) in url.canonical.query_pairs() {
         if PUBLIC_QUERY.contains(&key.as_ref()) {
-            query_preview.insert(key.into_owned(), redact_text(&value, 256, redactor));
+            let value = redact_text(&value, 256, redactor);
+            query_preview
+                .entry(key.into_owned())
+                .and_modify(|previous: &mut String| {
+                    let prior = previous.strip_prefix("[duplicate] ").unwrap_or(previous);
+                    *previous = url_policy::truncate(format!("[duplicate] {prior} | {value}"), 256);
+                })
+                .or_insert(value);
         } else {
             other_keys_count += 1;
         }
@@ -824,6 +872,7 @@ pub(crate) async fn invoke(
             })
         }
         Route::Ask => {
+            session.prune_expired(state);
             let receiver = if let Some(existing) = session.pending.values().find(|p| {
                 p.view.target.url_digest == target.url_digest && p.expires > Instant::now()
             }) {
@@ -893,7 +942,10 @@ pub(crate) async fn pending(
     state: &DaemonState,
     filter: PortalPendingRequest,
 ) -> PortalPendingResult {
-    let gate = state.portals.gate.lock().await;
+    let mut gate = state.portals.gate.lock().await;
+    for session in gate.values_mut() {
+        session.prune_expired(state);
+    }
     let now = Instant::now();
     let mut requests = gate
         .values()
@@ -919,6 +971,9 @@ pub(crate) async fn decide(
     req: PortalDecideRequest,
 ) -> RpcResult<PortalDecideResult> {
     let mut gate = state.portals.gate.lock().await;
+    for session in gate.values_mut() {
+        session.prune_expired(state);
+    }
     let session = gate
         .values_mut()
         .find(|s| s.pending.contains_key(&req.request_id))
@@ -1002,9 +1057,25 @@ async fn begin_open(
         return Err(not_found());
     }
     if exhausted.is_none() {
-        refresh_guard(state, session, url, None)?;
+        refresh_guard(state, session, url, None).inspect_err(|_| {
+            session.decided(
+                state,
+                id,
+                PortalDecision::Denied,
+                PortalDecidedBy::Policy,
+                false,
+            );
+        })?;
     }
-    let command = OpenerCommand::new(url)?;
+    let command = OpenerCommand::new(url).inspect_err(|_| {
+        session.decided(
+            state,
+            id,
+            PortalDecision::Denied,
+            PortalDecidedBy::Policy,
+            false,
+        );
+    })?;
     if state.panic_latched.load(Ordering::SeqCst) {
         session.decided(
             state,
@@ -1018,7 +1089,16 @@ async fn begin_open(
     if !state
         .runs()
         .write_portal_grants(Some(&session.run_id), exhausted.as_slice())
-        .map_err(database_error)?
+        .map_err(database_error)
+        .inspect_err(|_| {
+            session.decided(
+                state,
+                id,
+                PortalDecision::Denied,
+                PortalDecidedBy::Policy,
+                false,
+            );
+        })?
     {
         session.decided(
             state,
@@ -1065,11 +1145,16 @@ async fn begin_open(
         );
         Err(crate::isolation::panic_error())
     } else {
-        let opener = state
-            .portals
-            .opener
-            .as_ref()
-            .ok_or_else(|| error(-32000, "opener_unavailable"))?;
+        let opener = state.portals.opener.as_ref().ok_or_else(|| {
+            session.decided(
+                state,
+                id,
+                PortalDecision::Denied,
+                PortalDecidedBy::Policy,
+                false,
+            );
+            error(-32000, "opener_unavailable")
+        })?;
         opener
             .spawn(command)
             .map_err(|_| error(-32000, "opener_spawn_failed"))

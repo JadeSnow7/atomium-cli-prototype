@@ -728,6 +728,7 @@ async fn start_after_probes(
         active.insert(
             run_id.clone(),
             ActiveRunControl {
+                cancel_in_progress: false,
                 cancel_tx,
                 egress_handle: egress_slot.clone(),
                 done_notify: done_notify.clone(),
@@ -737,31 +738,7 @@ async fn start_after_probes(
         );
     }
 
-    // 6. Persist child process group (for crash recovery) and transition to Running.
-    let child_pgid = spawned.pgid;
-    if let Some(pgid) = child_pgid {
-        let proc_start = process_start_time(pgid).unwrap_or(0);
-        let _ = state.runs.set_child_process(&run_id, pgid, proc_start);
-    }
-    record.status = TaskStatus::Running;
-    record.updated_at_ms = now_ms();
-    let _ = state.runs.upsert(&record);
-    let _ = state.emit_event(
-        &run_id,
-        &TaskEventPayload::StatusChanged {
-            status: TaskStatus::Running,
-            reason: None,
-        },
-    );
-
-    // 7. Spawn background supervisor task (stdout/stderr streaming, lease heartbeat, cancellation,
-    //    token refresh atomic write-back, directory cleanup verification, lease release).
-    let sup_state = state.clone();
-    let sup_backend = runtime_backend.clone();
-    let sup_run_id = run_id.clone();
-    let sup_profile_id = profile.id.clone();
-    let mut sup_record = record.clone();
-    let timeout_ms = req.timeout_ms;
+    drop(spawn_guard);
 
     let projected_relative_path = match &projection {
         CredentialProjection::IsolatedFile {
@@ -778,7 +755,7 @@ async fn start_after_probes(
             state,
             &run_id,
             &session_id,
-            timeout_ms.map(|ms| now_ms().saturating_add(ms)),
+            req.timeout_ms.map(|ms| now_ms().saturating_add(ms)),
             bound,
             crate::portal::PortalCredentials {
                 redactor: log_redactor.clone(),
@@ -789,7 +766,51 @@ async fn start_after_probes(
         )
         .await;
     }
-    drop(spawn_guard);
+
+    #[cfg(test)]
+    if let Some((entered, resume)) = state.after_spawn_hook.lock().await.take() {
+        entered.notify_one();
+        resume.notified().await;
+    }
+
+    // SQLite contention must not block an async worker while panic takes its snapshot.
+    record.status = TaskStatus::Running;
+    record.updated_at_ms = now_ms();
+    let startup_state = state.clone();
+    let startup_record = record.clone();
+    let child_pgid = spawned.pgid;
+    tokio::task::spawn_blocking(move || {
+        if let Some(pgid) = child_pgid {
+            let proc_start = process_start_time(pgid).unwrap_or(0);
+            let _ = startup_state
+                .runs
+                .set_child_process(&startup_record.run_id, pgid, proc_start);
+        }
+        if startup_state
+            .runs
+            .mark_running(&startup_record)
+            .unwrap_or(false)
+        {
+            let _ = startup_state.emit_event(
+                &startup_record.run_id,
+                &TaskEventPayload::StatusChanged {
+                    status: TaskStatus::Running,
+                    reason: None,
+                },
+            );
+        }
+    })
+    .await
+    .expect("startup persistence worker panicked");
+
+    // 7. Spawn background supervisor task (stdout/stderr streaming, lease heartbeat, cancellation,
+    //    token refresh atomic write-back, directory cleanup verification, lease release).
+    let sup_state = state.clone();
+    let sup_backend = runtime_backend.clone();
+    let sup_run_id = run_id.clone();
+    let sup_profile_id = profile.id.clone();
+    let mut sup_record = record.clone();
+    let timeout_ms = req.timeout_ms;
 
     tokio::spawn(async move {
         let _run_slot_permit = run_slot_permit;
@@ -1188,8 +1209,9 @@ pub(crate) async fn handle_runs_cancel(
     let reason = req.reason.unwrap_or_else(|| "cancelled_by_user".into());
 
     let control = {
-        let active = state.active_runs.lock().await;
-        active.get(&req.run_id).map(|c| {
+        let mut active = state.active_runs.lock().await;
+        active.get_mut(&req.run_id).map(|c| {
+            c.cancel_in_progress = true;
             (
                 c.egress_handle.clone(),
                 c.cancel_tx.clone(),

@@ -23,6 +23,11 @@ pub(crate) fn portal_parent(runs: &Path) -> Result<PathBuf, RpcErr> {
     if parent.join("000000000000.s").as_os_str().len() > 103 {
         return Err(setup_error("portal_path_too_long"));
     }
+    match check_dir(&parent) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Err(setup_error("portal_dir_insecure")),
+    }
     Ok(parent)
 }
 
@@ -51,6 +56,34 @@ fn private_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn cleanup_stale_sockets(runs: &Path) -> io::Result<()> {
+    let parent = runs.join("p");
+    match check_dir(&parent) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    }
+    for entry in fs::read_dir(&parent)? {
+        let entry = entry?;
+        if entry
+            .path()
+            .extension()
+            .is_none_or(|extension| extension != "s")
+        {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path())?;
+        if !meta.file_type().is_socket()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o7777 != 0o600
+        {
+            tracing::warn!("leaving an unsafe stale portal entry untouched");
+            continue;
+        }
+        fs::remove_file(entry.path())?;
+    }
+    Ok(())
+}
+
 pub(crate) struct Shim {
     directory: PathBuf,
     executable: PathBuf,
@@ -68,26 +101,38 @@ impl Shim {
         }
         let directory = fs::canonicalize(runs)?.join("shim");
         private_dir(&directory)?;
-        let mut installed = Vec::new();
         for child in fs::read_dir(&directory)? {
             let child = child?;
             let path = child.path();
+            let target = fs::read_link(&path)?;
+            let valid_target = target == executable
+                || (target.is_absolute()
+                    && target
+                        .file_name()
+                        .is_some_and(|name| name == "atomium-portal")
+                    && fs::metadata(&target).is_ok_and(|meta| {
+                        meta.is_file()
+                            && meta.uid() == unsafe { libc::geteuid() }
+                            && meta.mode() & 0o022 == 0
+                            && meta.mode() & 0o111 != 0
+                    }));
             if !SHIMS.iter().any(|name| child.file_name() == *name)
                 || !child.file_type()?.is_symlink()
-                || fs::read_link(&path)? != executable
+                || !valid_target
             {
                 return Err(io::Error::new(
                     ErrorKind::PermissionDenied,
                     "insecure shim entry",
                 ));
             }
-            installed.push(path);
-        }
-        for path in installed {
-            fs::remove_file(path)?;
         }
         for name in SHIMS {
-            symlink(&executable, directory.join(name))?;
+            let temporary = directory.join(format!(".{}-{}", name, uuid::Uuid::now_v7()));
+            symlink(&executable, &temporary)?;
+            if let Err(error) = fs::rename(&temporary, directory.join(name)) {
+                fs::remove_file(temporary)?;
+                return Err(error);
+            }
         }
         Ok(Self {
             directory,
@@ -177,6 +222,56 @@ impl Drop for SocketNode {
 mod tests {
     use super::*;
     use tokio::net::UnixStream;
+
+    #[test]
+    fn shim_updates_old_binary_and_rejects_files() {
+        let root = std::env::temp_dir().join(format!("ps-{}", uuid::Uuid::now_v7()));
+        fs::create_dir(&root).unwrap();
+        let old = root.as_path().join("old");
+        let current = root.as_path().join("current");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&current).unwrap();
+        for directory in [&old, &current] {
+            fs::write(directory.join("atomium-portal"), b"binary").unwrap();
+            fs::set_permissions(
+                directory.join("atomium-portal"),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        Shim::install(root.as_path(), &old.join("atomium-portal")).unwrap();
+        Shim::install(root.as_path(), &current.join("atomium-portal")).unwrap();
+        for name in SHIMS {
+            assert_eq!(
+                fs::read_link(root.as_path().join("shim").join(name)).unwrap(),
+                fs::canonicalize(current.join("atomium-portal")).unwrap()
+            );
+        }
+        let entry = root.as_path().join("shim/open");
+        fs::remove_file(&entry).unwrap();
+        fs::write(&entry, b"untrusted").unwrap();
+        assert!(Shim::install(root.as_path(), &current.join("atomium-portal")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn crash_recovery_removes_only_secure_socket_nodes() {
+        let root = std::env::temp_dir().join(format!("ps-{}", uuid::Uuid::now_v7()));
+        fs::create_dir(&root).unwrap();
+        let socket = root.as_path().join("p/test.s");
+        let (listener, node) = SocketNode::bind(&socket).unwrap();
+        std::mem::forget(node);
+        drop(listener);
+        cleanup_stale_sockets(root.as_path()).unwrap();
+        assert!(!socket.exists());
+        symlink("absent", &socket).unwrap();
+        cleanup_stale_sockets(root.as_path()).unwrap();
+        assert!(fs::symlink_metadata(socket)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn path_budget_and_no_clobber() {

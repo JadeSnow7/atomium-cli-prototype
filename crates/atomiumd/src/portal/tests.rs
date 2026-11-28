@@ -13,13 +13,20 @@ const SESSION: &str = "ses-portal-test";
 struct Mock {
     count: AtomicU32,
     wait: bool,
+    expected_url: Option<&'static str>,
 }
 
 impl Opener for Mock {
     fn spawn(&self, spec: OpenerCommand) -> std::io::Result<Child> {
         assert_eq!(spec.program, "/usr/bin/open");
         assert_eq!(spec.args[0], "-u");
-        assert!(spec.args[1].starts_with("https://"));
+        if let Some(expected) = self.expected_url {
+            assert!(
+                spec.args[1] == expected,
+                "opener URL differs from canonical fixture"
+            );
+        }
+        assert!(spec.stdin_null);
         assert_eq!(spec.env[0], ("PATH", "/usr/bin:/bin".into()));
         assert_eq!(spec.env[1].0, "HOME");
         assert_eq!(spec.timeout, OPENER_TIMEOUT);
@@ -53,6 +60,7 @@ impl Fixture {
         let mock = Arc::new(Mock {
             count: AtomicU32::new(0),
             wait: opener_waits,
+            expected_url: None,
         });
         state.portals.opener = Some(mock.clone());
         let state = Arc::new(state);
@@ -97,6 +105,17 @@ impl Fixture {
                 updated_at_ms: now_ms(),
             })
             .unwrap();
+        state.active_runs.lock().await.insert(
+            RUN.into(),
+            crate::state::ActiveRunControl {
+                cancel_in_progress: false,
+                cancel_tx: watch::channel(None).0,
+                egress_handle: Arc::new(Mutex::new(None)),
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                terminal: watch::channel(None).0,
+                workspace_dir: root.clone(),
+            },
+        );
         publish(
             &state,
             RUN,
@@ -111,6 +130,7 @@ impl Fixture {
             &profile,
         )
         .await;
+        state.active_runs.lock().await.remove(RUN);
         Self {
             root,
             socket,
@@ -171,6 +191,28 @@ impl Fixture {
             .unwrap()
             .attempts
             .clear();
+    }
+
+    async fn arm_cancel(&self) {
+        let (cancel_tx, mut cancel) = watch::channel(None);
+        let done_notify = Arc::new(tokio::sync::Notify::new());
+        self.state.active_runs.lock().await.insert(
+            RUN.into(),
+            crate::state::ActiveRunControl {
+                cancel_in_progress: false,
+                cancel_tx,
+                egress_handle: Arc::new(Mutex::new(None)),
+                done_notify: done_notify.clone(),
+                terminal: watch::channel(None).0,
+                workspace_dir: self.root.clone(),
+            },
+        );
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            cancel.changed().await.unwrap();
+            state.active_runs.lock().await.remove(RUN);
+            done_notify.notify_one();
+        });
     }
 
     async fn cleanup(self) {
@@ -267,6 +309,7 @@ async fn ask_queue_coalesces_limits_and_times_out_independently() {
         .await
         .requests;
     assert_eq!(views.len(), 2);
+    tokio::time::advance(Duration::from_secs(10)).await;
     let reject = invoke(
         &f.state,
         SESSION,
@@ -276,7 +319,7 @@ async fn ask_queue_coalesces_limits_and_times_out_independently() {
     .unwrap_err();
     assert_eq!(reject.0, -32014);
     assert_eq!(f.mock.count.load(Ordering::SeqCst), 0);
-    tokio::time::advance(ASK_TIMEOUT - Duration::from_secs(1)).await;
+    tokio::time::advance(ASK_TIMEOUT - Duration::from_secs(11)).await;
     let approval = tokio::spawn({
         let state = f.state.clone();
         let request_id = view.request_id.clone();
@@ -507,10 +550,18 @@ async fn projected_and_proxy_credentials_and_high_entropy_never_reach_audit() {
     let canary = |n| EncryptedVault::digest_hex(uuid::Uuid::now_v7().as_bytes())[..n].to_owned();
     let short = [canary(8), canary(15)];
     let projected = [canary(16), canary(28)];
+    use base64::Engine as _;
+    let random = uuid::Uuid::now_v7();
+    let more = uuid::Uuid::now_v7();
+    let bytes = [random.as_bytes().as_slice(), more.as_bytes().as_slice()].concat();
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let noisy = [
         canary(28),
-        format!("aB_{}", canary(25)),
-        format!("AZ{}", canary(24)),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes[..24]),
+        bytes
+            .iter()
+            .map(|byte| alphabet[usize::from(*byte) % alphabet.len()] as char)
+            .collect::<String>(),
     ];
     for value in &short {
         f.state
@@ -558,7 +609,7 @@ async fn projected_and_proxy_credentials_and_high_entropy_never_reach_audit() {
     f.reset_frequency().await;
     f.grant(GrantMode::Allow, 1, &["state"]).await;
     let auto = format!(
-        "https://example.com/allowed/{}?state={}",
+        "https://example.com/allowed/prefix.{}?state={}",
         encoded(&noisy[0]),
         noisy[1]
     );
@@ -644,7 +695,10 @@ async fn projected_and_proxy_credentials_and_high_entropy_never_reach_audit() {
     {
         let trace = trace.0.lock().unwrap();
         let encoded_digest = EncryptedVault::digest_hex(encoded(&noisy[0]).as_bytes());
-        let marker = format!("example.com/allowed/<seg:sha256:{}>", &encoded_digest[..12]);
+        let marker = format!(
+            "example.com/allowed/prefix.<seg:sha256:{}>",
+            &encoded_digest[..12]
+        );
         assert!(trace
             .windows(marker.len())
             .any(|value| value == marker.as_bytes()));
@@ -654,4 +708,554 @@ async fn projected_and_proxy_credentials_and_high_entropy_never_reach_audit() {
     assert!(!f.redactor.lock().unwrap().digest_only);
     drop(wal);
     f.cleanup().await;
+}
+
+#[tokio::test]
+async fn deny_and_revoked_allow_match_encoded_scopes_and_extra_parameters() {
+    for mode in [GrantMode::Deny, GrantMode::Allow] {
+        let f = Fixture::new(None, false).await;
+        let grant = f.grant(mode, 3, &[]).await;
+        if mode == GrantMode::Allow {
+            revoke(
+                &f.state,
+                GrantRevokeRequest {
+                    grant_id: grant.grant_id,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        for suffix in ["?extra=value", "#fragment", "/a%2fb"] {
+            f.reset_frequency().await;
+            let err = invoke(
+                &f.state,
+                SESSION,
+                request(&format!("https://example.com/allowed{suffix}"), None),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.0,
+                if mode == GrantMode::Deny {
+                    -32014
+                } else {
+                    -32015
+                }
+            );
+        }
+        assert_eq!(f.mock.count.load(Ordering::SeqCst), 0);
+        assert!(pending(&f.state, PortalPendingRequest { session_id: None })
+            .await
+            .requests
+            .is_empty());
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lifetime_twenty_attempt_limit_survives_bucket_refills() {
+    let f = Fixture::new(None, false).await;
+    f.grant(GrantMode::Deny, 1, &[]).await;
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let err = invoke(
+            &f.state,
+            SESSION,
+            request("https://example.com/allowed", None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.2.unwrap()["kind"], "policy_denied");
+    }
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let err = invoke(
+        &f.state,
+        SESSION,
+        request("https://example.com/allowed", None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.2.unwrap()["kind"], "rate_limited");
+    assert_eq!(f.mock.count.load(Ordering::SeqCst), 0);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn credential_guard_missing_symlink_and_digest_only_fail_closed() {
+    for source in ["missing", "symlink", "digest_only"] {
+        let f = Fixture::new(Some("projected.json"), false).await;
+        if source == "symlink" {
+            std::os::unix::fs::symlink(f.root.join("s.db"), f.root.join("projected.json")).unwrap();
+        }
+        if source == "digest_only" {
+            f.redactor.lock().unwrap().digest_only = true;
+        }
+        let err = invoke(
+            &f.state,
+            SESSION,
+            request("https://example.com/allowed", None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, -32014);
+        assert_eq!(err.2.unwrap()["kind"], "policy_denied");
+        assert_eq!(f.mock.count.load(Ordering::SeqCst), 0);
+        assert!(pending(&f.state, PortalPendingRequest { session_id: None })
+            .await
+            .requests
+            .is_empty());
+        assert!(!f
+            .state
+            .leases()
+            .query_events_after(0)
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event.payload, TaskEventPayload::PortalRequested { .. })));
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn duplicate_public_query_preview_retains_both_values() {
+    let f = Fixture::new(None, false).await;
+    let call = tokio::spawn({
+        let state = f.state.clone();
+        async move {
+            invoke(
+                &state,
+                SESSION,
+                request(
+                    "https://example.com/?redirect_uri=bad&redirect_uri=good",
+                    None,
+                ),
+            )
+            .await
+        }
+    });
+    let view = f.wait_pending().await;
+    assert_eq!(view.query_preview["redirect_uri"], "[duplicate] bad | good");
+    close(&f.state, None, PortalDecidedBy::ControlPlane).await;
+    call.await.unwrap().unwrap();
+    f.cleanup().await;
+}
+
+async fn cancel_run(state: &Arc<DaemonState>, run_id: &str) {
+    crate::session_engine::handle_runs_cancel(
+        state,
+        RunCancelRequest {
+            run_id: run_id.into(),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn revocation_and_cancel_serialize_with_auto_and_once_openers() {
+    for once in [false, true] {
+        for closing in [false, true] {
+            for first in [false, true] {
+                let f = Fixture::new(None, false).await;
+                let grant = f
+                    .grant(
+                        if once {
+                            GrantMode::Ask
+                        } else {
+                            GrantMode::Allow
+                        },
+                        2,
+                        &[],
+                    )
+                    .await;
+                let start = || {
+                    let state = f.state.clone();
+                    tokio::spawn(async move {
+                        invoke(
+                            &state,
+                            SESSION,
+                            request("https://example.com/allowed", None),
+                        )
+                        .await
+                    })
+                };
+                let pending_call = if once { Some(start()) } else { None };
+                let view = if once {
+                    Some(f.wait_pending().await)
+                } else {
+                    None
+                };
+                if closing {
+                    f.arm_cancel().await;
+                }
+                if first {
+                    if closing {
+                        cancel_run(&f.state, RUN).await;
+                    } else {
+                        revoke(
+                            &f.state,
+                            GrantRevokeRequest {
+                                grant_id: grant.grant_id.clone(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+                let reached = Arc::new(Barrier::new(2));
+                let release = Arc::new(Barrier::new(2));
+                if !first {
+                    f.state.portals.hooks.lock().unwrap().after_spawn =
+                        Some((reached.clone(), release.clone()));
+                }
+                let opener = if let Some(view) = view {
+                    let state = f.state.clone();
+                    tokio::spawn(async move {
+                        decide(
+                            &state,
+                            PortalDecideRequest {
+                                request_id: view.request_id,
+                                decision: PortalApproval::AllowOnce,
+                            },
+                        )
+                        .await
+                        .map(|_| ())
+                    })
+                } else {
+                    let task = start();
+                    tokio::spawn(async move { task.await.unwrap().map(|_| ()) })
+                };
+                if !first {
+                    reached.wait().await;
+                    let mutation = tokio::spawn({
+                        let state = f.state.clone();
+                        let id = grant.grant_id.clone();
+                        async move {
+                            if closing {
+                                cancel_run(&state, RUN).await;
+                            } else {
+                                revoke(&state, GrantRevokeRequest { grant_id: id })
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                    });
+                    tokio::task::yield_now().await;
+                    assert!(!mutation.is_finished());
+                    release.wait().await;
+                    mutation.await.unwrap();
+                }
+                let result = opener.await.unwrap();
+                let allowed = !first || (once && !closing);
+                assert_eq!(result.is_ok(), allowed);
+                assert_eq!(f.mock.count.load(Ordering::SeqCst), u32::from(allowed));
+                if let Some(call) = pending_call {
+                    call.await.unwrap().ok();
+                }
+                f.cleanup().await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn panic_allow_once_respects_the_last_latch_read() {
+    for opened in [false, true] {
+        let f = Fixture::new(None, false).await;
+        let call = tokio::spawn({
+            let state = f.state.clone();
+            async move {
+                invoke(
+                    &state,
+                    SESSION,
+                    request("https://example.com/allowed", None),
+                )
+                .await
+            }
+        });
+        let view = f.wait_pending().await;
+        let reached = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        {
+            let mut hooks = f.state.portals.hooks.lock().unwrap();
+            let slot = if opened {
+                &mut hooks.after_check
+            } else {
+                &mut hooks.after_commit
+            };
+            *slot = Some((reached.clone(), release.clone()));
+        }
+        let approval = tokio::spawn({
+            let state = f.state.clone();
+            async move {
+                decide(
+                    &state,
+                    PortalDecideRequest {
+                        request_id: view.request_id,
+                        decision: PortalApproval::AllowOnce,
+                    },
+                )
+                .await
+            }
+        });
+        reached.wait().await;
+        let panic = tokio::spawn({
+            let state = f.state.clone();
+            async move { crate::panic_control::panic(&state, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !f.state.panic_latched.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        release.wait().await;
+        let approval = approval.await.unwrap();
+        let outcome = call.await.unwrap();
+        if opened {
+            assert!(approval.unwrap().opened);
+            assert!(matches!(outcome.unwrap().outcome, PortalOutcome::Opened));
+        } else {
+            assert_eq!(approval.unwrap_err().0, -32002);
+            assert_eq!(outcome.unwrap_err().0, -32002);
+        }
+        panic.await.unwrap().unwrap();
+        assert_eq!(f.mock.count.load(Ordering::SeqCst), u32::from(opened));
+        assert!(f
+            .state
+            .leases()
+            .query_events_after(0)
+            .unwrap()
+            .iter()
+            .any(|event| {
+                matches!(&event.payload, TaskEventPayload::PortalDecided {
+            opened: actual, decided_by, ..
+        } if *actual == opened && (opened || matches!(decided_by, PortalDecidedBy::Panic)))
+            }));
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn opener_spec_contains_exact_expected_canonical_url() {
+    let url = ValidUrl::parse("https://EXAMPLE.COM:443/allowed?client_id=public").unwrap();
+    let opener = Mock {
+        count: AtomicU32::new(0),
+        wait: false,
+        expected_url: Some("https://example.com/allowed?client_id=public"),
+    };
+    let command = OpenerCommand::new(&url).unwrap();
+    assert!(opener
+        .spawn(command)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .success());
+    assert_eq!(opener.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn runs_cancel_closes_portal_connections_and_audits_pending_denial() {
+    let f = Fixture::new(None, false).await;
+    f.arm_cancel().await;
+    let mut idle = BufReader::new(UnixStream::connect(&f.socket).await.unwrap());
+    let mut busy = BufReader::new(UnixStream::connect(&f.socket).await.unwrap());
+    busy.get_mut().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"portals.invoke\",\"params\":{\"action\":{\"portal\":\"url.open\",\"params\":{\"url\":\"https://example.org/\"}}}}\n").await.unwrap();
+    let view = f.wait_pending().await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        cancel_run(&f.state, RUN).await;
+        for stream in [&mut idle, &mut busy] {
+            let mut line = String::new();
+            while stream.read_line(&mut line).await.unwrap() != 0 {
+                line.clear();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!f.socket.exists());
+    assert!(UnixStream::connect(&f.socket).await.is_err());
+    assert!(f.state.leases().query_events_after(0).unwrap().iter().any(|event| {
+        matches!(&event.payload, TaskEventPayload::PortalDecided {
+            request_id, decision: PortalDecision::Denied, decided_by: PortalDecidedBy::ControlPlane, opened: false,
+        } if request_id == &view.request_id)
+    }));
+    assert_eq!(f.mock.count.load(Ordering::SeqCst), 0);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn pending_is_lost_on_restart_and_incomplete_run_grants_are_revoked() {
+    let f = Fixture::new(None, false).await;
+    f.grant(GrantMode::Allow, 1, &[]).await;
+    let call = tokio::spawn({
+        let state = f.state.clone();
+        async move { invoke(&state, SESSION, request("https://example.org/", None)).await }
+    });
+    let view = f.wait_pending().await;
+    // Drop in-memory state without a graceful close transaction.
+    let Session { listener, .. } = f.state.portals.gate.lock().await.remove(SESSION).unwrap();
+    listener.shutdown().await;
+    call.abort();
+    let _ = call.await;
+
+    let reopened = DaemonState::open(&f.root.join("s.db")).unwrap();
+    assert!(
+        pending(&reopened, PortalPendingRequest { session_id: None })
+            .await
+            .requests
+            .is_empty()
+    );
+    assert_eq!(
+        decide(
+            &reopened,
+            PortalDecideRequest {
+                request_id: view.request_id,
+                decision: PortalApproval::AllowOnce,
+            }
+        )
+        .await
+        .unwrap_err()
+        .0,
+        -32004
+    );
+    let grants = reopened.runs().portal_grants(Some(SESSION)).unwrap();
+    assert_eq!(grants.len(), 1);
+    assert!(grants[0].revoked_at_ms.is_some());
+    assert_eq!(f.mock.count.load(Ordering::SeqCst), 0);
+    drop(reopened);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn host_keychain_slot_run_denies_url_open_with_reason_only_audit() {
+    let root = std::env::temp_dir().join(format!(
+        "pt-{}",
+        &uuid::Uuid::now_v7().simple().to_string()[20..]
+    ));
+    let mut state = DaemonState::open(&root.join("s.db"))
+        .unwrap()
+        .with_unsandboxed_dev_mode(true);
+    let mock = Arc::new(Mock {
+        count: AtomicU32::new(0),
+        wait: false,
+        expected_url: None,
+    });
+    let executable = root.join("atomium-portal");
+    std::fs::copy("/usr/bin/true", &executable).unwrap();
+    state.portals.shim = Some(Shim::install(&state.runs_dir, &executable).unwrap());
+    state.portals.opener = Some(mock.clone());
+    let canary = uuid::Uuid::now_v7().simple().to_string();
+    let material = serde_json::to_vec(&serde_json::json!({
+        "id_token_email": "fixture@example.test",
+        "token": { "access_token": canary },
+    }))
+    .unwrap();
+    state
+        .vault()
+        .write_blob("fixture-oauth", &material)
+        .unwrap();
+    let profile: IdentityProfile = serde_json::from_value(serde_json::json!({
+        "id": "test-host-slot", "display_name": "test", "agent_kind": "agy",
+        "credential": { "kind": "oauth_snapshot", "vault_blob_id": "fixture-oauth",
+            "snapshot_version": 1, "content_digest": EncryptedVault::digest_hex(&material),
+            "mode": { "storage": "host_keychain_slot", "service": "fixture-service", "account": "fixture-account" } },
+        "egress": { "upstream_proxy_id": null, "fail_closed": true },
+        "locale_policy": { "timezone": null, "lang": null }, "state": "active"
+    })).unwrap();
+    state.profiles().upsert(&profile).unwrap();
+    let state = Arc::new(state);
+    let run = crate::session_engine::handle_runs_start(
+        &state,
+        serde_json::from_value(serde_json::json!({
+            "profile_id": profile.id, "program": "/bin/sleep", "args": ["60"]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let session_id = run.session_id.as_deref().unwrap();
+    let result = invoke(
+        &state,
+        session_id,
+        request("https://example.org/projection-guard", None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(result.0, -32014);
+    assert_eq!(result.2.unwrap()["kind"], "policy_denied");
+    assert!(pending(&state, PortalPendingRequest { session_id: None })
+        .await
+        .requests
+        .is_empty());
+    let events = state.leases().query_events_after(0).unwrap();
+    let audit = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.payload,
+                TaskEventPayload::PolicyDenied { .. }
+                    | TaskEventPayload::PortalRequested { .. }
+                    | TaskEventPayload::PortalDecided { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(audit.len(), 1);
+    assert!(
+        matches!(&audit[0].payload, TaskEventPayload::PolicyDenied { category, detail }
+        if category == "portal_credential_guard_unavailable" && detail == "policy_denied")
+    );
+    assert_eq!(mock.count.load(Ordering::SeqCst), 0);
+    cancel_run(&state, &run.run_id).await;
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn revoking_ask_or_lone_deny_falls_back_to_ungranted_ask() {
+    for mode in [GrantMode::Ask, GrantMode::Deny] {
+        let f = Fixture::new(None, false).await;
+        let grant = f.grant(mode, 1, &[]).await;
+        revoke(
+            &f.state,
+            GrantRevokeRequest {
+                grant_id: grant.grant_id,
+            },
+        )
+        .await
+        .unwrap();
+        let call = tokio::spawn({
+            let state = f.state.clone();
+            async move {
+                invoke(
+                    &state,
+                    SESSION,
+                    request("https://example.com/allowed", None),
+                )
+                .await
+            }
+        });
+        let view = f.wait_pending().await;
+        assert!(f.state.leases().query_events_after(0).unwrap().iter().any(|event| {
+            matches!(&event.payload, TaskEventPayload::PortalRequested { request_id, route: PortalRoute::Ask, grant_id: None, .. }
+                if request_id == &view.request_id)
+        }));
+        decide(
+            &f.state,
+            PortalDecideRequest {
+                request_id: view.request_id,
+                decision: PortalApproval::Deny,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            call.await.unwrap().unwrap().outcome,
+            PortalOutcome::Denied
+        ));
+        assert_eq!(f.mock.count.load(Ordering::SeqCst), 0);
+        f.cleanup().await;
+    }
 }

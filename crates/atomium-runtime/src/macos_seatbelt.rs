@@ -380,7 +380,7 @@ impl RuntimeBackend for MacOsSeatbeltBackend {
             run_tmp_dir: canon.run_tmp_dir,
             run_cache_dir: canon.run_cache_dir,
             allowed_proxy_port: spec.allowed_proxy_port,
-            portal: None,
+            portal: spec.portal.clone(),
             keychain_policy: spec.keychain_policy,
             timezone: spec.timezone.clone(),
             lang: spec.lang.clone(),

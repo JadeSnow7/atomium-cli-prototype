@@ -173,10 +173,18 @@ pub(crate) async fn panic(
             }
         });
     }
-    let (latch_persisted, (revoked_grants, closed_portal_connections)) = tokio::join!(
-        persist,
-        crate::portal::close(state, None, atomium_protocol::PortalDecidedBy::Panic),
-    );
+    let (latch_persisted, (revoked_grants, closed_portal_connections)) =
+        tokio::join!(persist, async {
+            tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                crate::portal::close(state, None, atomium_protocol::PortalDecidedBy::Panic),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!("portal shutdown exceeded the panic deadline");
+                (0, 0)
+            })
+        },);
     let mut revoke_failed = active
         .iter()
         .map(|(id, _, _, _)| id.clone())
@@ -597,6 +605,154 @@ mod tests {
         assert!(state.active_runs.lock().await.is_empty());
         assert!(state.leases.list_active_leases().unwrap().is_empty());
         assert_eq!(state.runs.list().unwrap()[0].status, TaskStatus::Stopped);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn install_test_shim(state: &mut DaemonState, root: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = root.join("atomium-portal");
+        std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        state.portals.shim =
+            Some(crate::portal::Shim::install(&state.runs_dir, &executable).unwrap());
+    }
+
+    async fn start_error_over_socket(
+        state: &Arc<DaemonState>,
+        params: serde_json::Value,
+    ) -> atomium_protocol::JsonRpcError {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let connection = tokio::spawn(crate::transport::handle_connection(server, state.clone()));
+        let mut stream = BufReader::new(client);
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "runs.start", "params": params,
+        });
+        stream
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_line(&mut response).await.unwrap();
+        drop(stream);
+        connection.await.unwrap().unwrap();
+        serde_json::from_str::<atomium_protocol::JsonRpcResponse>(&response)
+            .unwrap()
+            .error
+            .expect("runs.start must be rejected")
+    }
+
+    #[tokio::test]
+    async fn runs_start_rejects_browser_environment() {
+        let (root, state) = setup();
+        let error = start_error_over_socket(
+            &state,
+            serde_json::json!({
+                "profile_id":"test", "program":"/bin/sh", "args":["-c","true"],
+                "env":{"BROWSER":"untrusted"}
+            }),
+        )
+        .await;
+        assert_eq!(error.code, -32602);
+        assert_zero_run_effects(&state);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runs_start_rejects_insecure_portal_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, mut state) = setup();
+        install_test_shim(Arc::get_mut(&mut state).unwrap(), &root);
+        let parent = state.runs_dir.join("p");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = start_error_over_socket(
+            &state,
+            serde_json::json!({
+                "profile_id":"test", "program":"/usr/bin/true"
+            }),
+        )
+        .await;
+        assert_eq!(error.code, -32003);
+        assert_eq!(error.data.unwrap()["kind"], "portal_dir_insecure");
+        assert!(state.runs.list().unwrap().is_empty());
+        assert!(state.leases.list_active_leases().unwrap().is_empty());
+        assert!(state.active_runs.lock().await.is_empty());
+        assert!(std::fs::read_dir(&state.runs_dir).unwrap().all(|entry| {
+            let name = entry.unwrap().file_name();
+            name == "shim" || name == "p"
+        }));
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runs_start_rejects_portal_path_too_long() {
+        let (root, mut state) = setup();
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.runs_dir = root.join("a".repeat(90));
+        std::fs::create_dir(&state_mut.runs_dir).unwrap();
+        install_test_shim(state_mut, &root);
+        let error = start_error_over_socket(
+            &state,
+            serde_json::json!({
+                "profile_id":"test", "program":"/usr/bin/true"
+            }),
+        )
+        .await;
+        assert_eq!(error.code, -32003);
+        assert_eq!(error.data.unwrap()["kind"], "portal_path_too_long");
+        assert!(state.runs.list().unwrap().is_empty());
+        assert!(state.leases.list_active_leases().unwrap().is_empty());
+        assert!(state.active_runs.lock().await.is_empty());
+        assert!(std::fs::read_dir(&state.runs_dir).unwrap().all(|entry| {
+            let name = entry.unwrap().file_name();
+            name == "shim" || name == "p"
+        }));
+        assert!(!state.runs_dir.join("p").exists());
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn post_spawn_sqlite_lock_does_not_hold_spawn_gate() {
+        let (root, mut state) = setup();
+        install_test_shim(Arc::get_mut(&mut state).unwrap(), &root);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        *state.after_spawn_hook.lock().await = Some((entered.clone(), resume.clone()));
+        let child_state = state.clone();
+        let task = tokio::spawn(async move { start(&child_state, "sleep 60").await });
+        entered.notified().await;
+        let portal_parent = state.runs_dir.join("p");
+        assert_eq!(std::fs::read_dir(&portal_parent).unwrap().count(), 1);
+        let db =
+            atomium_core::sqlite_security::SecureSqliteConnection::open(root.join("state.sqlite"))
+                .unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        resume.notify_one();
+        tokio::task::yield_now().await;
+        let began = Instant::now();
+        let result = panic(&state, None).await.unwrap();
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(state.panic_latched.load(Ordering::SeqCst));
+        assert!(result.latched);
+        assert_eq!(std::fs::read_dir(&portal_parent).unwrap().count(), 0);
+        db.execute_batch("ROLLBACK").unwrap();
+        drop(db);
+        task.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.active_runs.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let parent = state.runs_dir.join("p");
+        assert!(!parent.exists() || std::fs::read_dir(parent).unwrap().next().is_none());
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
     }

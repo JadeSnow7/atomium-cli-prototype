@@ -35,6 +35,7 @@ pub(crate) fn host_slot_key(service: &str, account: &str) -> String {
 }
 
 pub(crate) struct ActiveRunControl {
+    pub(crate) cancel_in_progress: bool,
     pub(crate) cancel_tx: watch::Sender<Option<String>>,
     pub(crate) egress_handle: Arc<Mutex<Option<EgressProxyHandle>>>,
     pub(crate) done_notify: Arc<Notify>,
@@ -95,6 +96,8 @@ pub struct DaemonState {
     pub(crate) active_runs: Mutex<HashMap<String, ActiveRunControl>>,
     #[cfg(test)]
     pub(crate) before_spawn_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    #[cfg(test)]
+    pub(crate) after_spawn_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     pub(crate) broker_lock: Mutex<()>,
     pub(crate) run_slot_semaphore: Arc<Semaphore>,
     pub(crate) unsandboxed_dev_mode: bool,
@@ -140,8 +143,20 @@ impl DaemonState {
 
         // 1. Terminate any orphaned run process groups left behind by a crashed daemon BEFORE
         //    reclaiming leases or marking runs Interrupted (verified with proc_start to avoid PID reuse).
+        match crate::portal::cleanup_stale_sockets(runs_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(error) => return Err(error.into()),
+        }
         let incomplete = runs.list_incomplete_runs_with_child()?;
         for item in incomplete {
+            if let Some(session_id) = &item.record.session_id {
+                runs.revoke_portal_sessions(&[(
+                    item.record.run_id.clone(),
+                    session_id.clone(),
+                    vec![],
+                )])?;
+            }
             if let Some(pgid) = item.child_pgid {
                 let proc_start = item.child_proc_start.unwrap_or(0);
                 if pgid > 0 && is_process_alive(pgid, proc_start) {
@@ -222,6 +237,8 @@ impl DaemonState {
             active_runs: Mutex::new(HashMap::new()),
             #[cfg(test)]
             before_spawn_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_spawn_hook: Mutex::new(None),
             broker_lock: Mutex::new(()),
             run_slot_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RUNS)),
             unsandboxed_dev_mode: false,
@@ -465,7 +482,13 @@ pub async fn run_daemon() -> Result<()> {
         let mut state = state.with_unsandboxed_dev_mode(unsandboxed_dev_mode);
         let executable = std::env::current_exe()?.with_file_name("atomium-portal");
         match crate::portal::portal_parent(&state.runs_dir) {
-            Err(_) => state.portals.unavailable = Some("portal_path_too_long"),
+            Err(error) => {
+                state.portals.unavailable = Some(if error.1 == "portal_dir_insecure" {
+                    "portal_dir_insecure"
+                } else {
+                    "portal_path_too_long"
+                });
+            }
             Ok(_) => match crate::portal::Shim::install(&state.runs_dir, &executable) {
                 Ok(shim) => {
                     state.portals.shim = Some(shim);

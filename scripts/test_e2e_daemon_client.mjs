@@ -242,6 +242,10 @@ test("cross-layer E2E: atomiumd + AtomiumClient + atomium-cli", async () => {
     for (const method of ["daemon.capabilities", "privacy.matrix", "privacy.probe"]) {
       assert.ok(capabilities.methods.includes(method));
     }
+    for (const method of ["portals.grants_self", "portals.invoke"]) {
+      assert.ok(!capabilities.methods.includes(method));
+      await assert.rejects(client.call(method, {}), error => error.code === -32601);
+    }
     const privacy = await client.privacyMatrix();
     assert.equal(privacy.items.length, 11);
     assert.equal(privacy.items.find(item => item.item_id === "tcc").status, "host_visible");
@@ -573,6 +577,7 @@ print("portal fixtures passed")
       for (const request of pending.requests) {
         assert.ok(request.request_id.startsWith("preq-"));
         assert.equal(request.session_id, box.session_id);
+        assert.match(request.url_digest, /^sha256:[0-9a-f]{64}$/);
         assert.equal((await client.decidePortal({ request_id: request.request_id, decision: "deny" })).opened, false);
         seen.add(request.request_id);
       }
