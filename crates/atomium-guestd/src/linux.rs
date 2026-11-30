@@ -1,0 +1,745 @@
+use crate::{BootConfig, CONTROL_PORT, GATEWAY_PORT, PORTAL_PORT, STORAGE_PORT};
+use atomium_vm_proto::{
+    read_frame, timed_socket::TimedSocket, write_frame, GuestToHost, HostToGuest, VmMode,
+};
+use std::time::Duration;
+use std::{
+    fs, io, mem,
+    net::TcpListener,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            fs::FileTypeExt,
+            net::{UnixListener, UnixStream},
+            process::CommandExt,
+        },
+    },
+    path::Path,
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicI32, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+fn checked(n: i32) -> io::Result<i32> {
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n)
+    }
+}
+fn busybox(args: &[&str]) -> io::Result<()> {
+    if Command::new("/bin/busybox").args(args).status()?.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("guest initialization command failed"))
+    }
+}
+fn socket() -> io::Result<fs::File> {
+    Ok(unsafe {
+        fs::File::from_raw_fd(checked(libc::socket(
+            libc::AF_VSOCK,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+        ))?)
+    })
+}
+fn address(cid: u32, port: u32) -> libc::sockaddr_vm {
+    let mut a: libc::sockaddr_vm = unsafe { mem::zeroed() };
+    a.svm_family = libc::AF_VSOCK as _;
+    a.svm_cid = cid;
+    a.svm_port = port;
+    a
+}
+fn listen(port: u32) -> io::Result<fs::File> {
+    let f = socket()?;
+    let a = address(u32::MAX, port);
+    unsafe {
+        checked(libc::bind(
+            f.as_raw_fd(),
+            (&a as *const libc::sockaddr_vm).cast(),
+            size_of_val(&a) as _,
+        ))?;
+        checked(libc::listen(f.as_raw_fd(), 32))?;
+    }
+    Ok(f)
+}
+fn connect(port: u32) -> io::Result<UnixStream> {
+    let f = socket()?;
+    let a = address(2, port);
+    unsafe {
+        checked(libc::connect(
+            f.as_raw_fd(),
+            (&a as *const libc::sockaddr_vm).cast(),
+            size_of_val(&a) as _,
+        ))?;
+    }
+    let fd: std::os::fd::OwnedFd = f.into();
+    Ok(UnixStream::from(fd))
+}
+static BRIDGES: AtomicUsize = AtomicUsize::new(0);
+struct BridgePermit;
+impl Drop for BridgePermit {
+    fn drop(&mut self) {
+        BRIDGES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+fn bridge_permit() -> Option<BridgePermit> {
+    BRIDGES
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < 32).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| BridgePermit)
+}
+fn bridges() -> io::Result<()> {
+    let proxy = TcpListener::bind("127.0.0.1:9180")?;
+    let portal = UnixListener::bind("/run/atomium/portal.sock")?;
+    busybox(&["chmod", "666", "/run/atomium/portal.sock"])?;
+    std::thread::spawn(move || {
+        for connection in proxy.incoming() {
+            match connection {
+                Ok(s) => {
+                    let Some(permit) = bridge_permit() else {
+                        continue;
+                    };
+                    std::thread::spawn(move || {
+                        let _permit = permit;
+                        use std::os::fd::IntoRawFd;
+                        let result = connect(GATEWAY_PORT).and_then(|peer| {
+                            crate::bridge(unsafe { UnixStream::from_raw_fd(s.into_raw_fd()) }, peer)
+                        });
+                        if result.is_err() {
+                            eprintln!("gateway bridge failed");
+                        }
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        for connection in portal.incoming() {
+            match connection {
+                Ok(s) => {
+                    let Some(permit) = bridge_permit() else {
+                        continue;
+                    };
+                    std::thread::spawn(move || {
+                        let _permit = permit;
+                        if connect(PORTAL_PORT)
+                            .and_then(|peer| crate::bridge(s, peer))
+                            .is_err()
+                        {
+                            eprintln!("portal bridge failed");
+                        }
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok(())
+}
+/// This filter checks the audit architecture before inspecting socket arguments.
+pub fn restrict_agent(cap_last_cap: u32) -> io::Result<()> {
+    #[cfg(target_arch = "aarch64")]
+    const ARCH: u32 = 0xc00000b7;
+    #[cfg(target_arch = "x86_64")]
+    const ARCH: u32 = 0xc000003e;
+    let statement = |code, k| libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let jump = |k, jt, jf| libc::sock_filter {
+        code: 0x15,
+        jt,
+        jf,
+        k,
+    };
+    let mut ops = [
+        statement(0x20, 4),
+        jump(ARCH, 1, 0),
+        statement(6, 0x80000000),
+        statement(0x20, 0),
+        #[cfg(target_arch = "x86_64")]
+        libc::sock_filter {
+            code: 0x45,
+            jt: 0,
+            jf: 1,
+            k: 0x40000000,
+        },
+        #[cfg(target_arch = "x86_64")]
+        statement(6, 0x80000000),
+        jump(libc::SYS_io_uring_setup as _, 0, 1),
+        statement(6, 0x00050000 | libc::EPERM as u32),
+        jump(libc::SYS_socket as _, 0, 3),
+        statement(0x20, 16),
+        jump(libc::AF_VSOCK as _, 0, 1),
+        statement(6, 0x00050000 | libc::EPERM as u32),
+        statement(6, 0x7fff0000),
+    ];
+    let filter = libc::sock_fprog {
+        len: ops.len() as _,
+        filter: ops.as_mut_ptr(),
+    };
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct Caps {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let header = Header {
+        version: 0x20080522,
+        pid: 0,
+    };
+    let caps = [
+        Caps {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+        Caps {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+    ];
+    unsafe {
+        checked(libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        ))?;
+        for capability in 0..=cap_last_cap {
+            checked(libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0))?;
+        }
+        checked(libc::setgroups(0, std::ptr::null()))?;
+        checked(libc::setgid(1000))?;
+        checked(libc::setuid(1000))?;
+        checked(libc::syscall(libc::SYS_capset, &header, caps.as_ptr()) as _)?;
+        checked(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
+        checked(libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &filter,
+        ))?;
+    }
+    Ok(())
+}
+static CHILD: AtomicI32 = AtomicI32::new(0);
+extern "C" fn signal_forward(signal: i32) {
+    let pid = CHILD.load(Ordering::SeqCst);
+    if pid > 0 {
+        unsafe {
+            libc::kill(-pid, signal);
+        }
+    }
+}
+fn execute(argv: &[String]) -> io::Result<i32> {
+    if argv.is_empty() || argv.len() > 128 || argv.iter().map(String::len).sum::<usize>() > 32768 {
+        return Err(io::Error::other("invalid argv"));
+    }
+    // Read before pre_exec so the post-fork hook uses only syscalls.
+    let cap_last_cap: u32 = fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
+        .trim()
+        .parse()
+        .map_err(io::Error::other)?;
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .env_clear()
+        .env("HOME", "/home/agent")
+        .env("PATH", "/bin:/usr/bin")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9180")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .current_dir("/workspace/tree")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(move || {
+            checked(libc::setpgid(0, 0))?;
+            restrict_agent(cap_last_cap)
+        });
+    }
+    let mut child = command.spawn()?;
+    CHILD.store(child.id() as _, Ordering::SeqCst);
+    let status = child.wait()?;
+    // Descendants remain in this process group after the direct child exits.
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    CHILD.store(0, Ordering::SeqCst);
+    stop_writers()?;
+    loop {
+        let n = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+        if n <= 0 {
+            break;
+        }
+    }
+    Ok(status.code().unwrap_or(128))
+}
+fn mount_workspace(config: &BootConfig, generation: u64, initialize: bool) -> io::Result<bool> {
+    if generation != config.disk_generation || initialize && !config.initialize {
+        return Err(io::Error::other("disk authority mismatch"));
+    }
+    let path = "/dev/vda";
+    if !fs::metadata(path)?.file_type().is_block_device() {
+        return Err(io::Error::other("workspace is not block device"));
+    }
+    if initialize {
+        let empty = crate::device_is_zero(&mut fs::File::open(path)?)?;
+        if !config.allow_format(generation, true, empty) {
+            return Err(io::Error::other("format denied"));
+        }
+        if !Command::new("/bin/mke2fs")
+            .args(["-q", "-t", "ext4", path])
+            .status()?
+            .success()
+        {
+            return Err(io::Error::other("format failed"));
+        }
+    }
+    busybox(&[
+        "mount",
+        "-t",
+        "ext4",
+        "-o",
+        config.mount_options(),
+        path,
+        "/workspace",
+    ])?;
+    if config.mode == VmMode::Run {
+        fs::create_dir_all("/workspace/tree")?;
+        busybox(&["chown", "1000:1000", "/workspace/tree"])?;
+    }
+    Ok(config.mode == VmMode::ReadOnlyExtract)
+}
+fn read_only(path: &std::ffi::CStr) -> io::Result<bool> {
+    let mut status: libc::statvfs = unsafe { mem::zeroed() };
+    unsafe {
+        checked(libc::statvfs(path.as_ptr(), &mut status))?;
+    }
+    Ok(status.f_flag & libc::ST_RDONLY != 0)
+}
+fn stop_writers() -> io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+        let mut found = false;
+        for entry in fs::read_dir("/proc")? {
+            let path = entry?.path();
+            let Some(pid) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            let status = match fs::read_to_string(path.join("status")) {
+                Ok(s) => s,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if status.lines().any(|line| {
+                line.strip_prefix("Uid:")
+                    .is_some_and(|uids| uids.split_whitespace().any(|id| id == "1000"))
+            }) {
+                found = true;
+                if unsafe { libc::kill(pid, libc::SIGKILL) } < 0
+                    && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        if !found {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "writers remain"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+fn inspect_storage() -> io::Result<GuestToHost> {
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    let line = mounts
+        .lines()
+        .find(|line| line.split_whitespace().nth(4) == Some("/workspace"))
+        .ok_or_else(|| io::Error::other("workspace mount missing"))?;
+    let options = line
+        .split(" - ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().nth(2))
+        .ok_or_else(|| io::Error::other("mount metadata missing"))?;
+    let fd = unsafe {
+        libc::open(
+            c"/workspace".as_ptr(),
+            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    let write_errno = if fd < 0 {
+        io::Error::last_os_error()
+            .raw_os_error()
+            .ok_or_else(|| io::Error::other("write errno missing"))?
+    } else {
+        unsafe {
+            libc::close(fd);
+        }
+        0
+    };
+    Ok(GuestToHost::StorageStatus {
+        root_read_only: read_only(c"/")?,
+        block_read_only: fs::read_to_string("/sys/class/block/vda/ro")?.trim() == "1",
+        mount_read_only: read_only(c"/workspace")?,
+        noload: options
+            .split(',')
+            .any(|s| s == "noload" || s == "norecovery"),
+        write_errno,
+    })
+}
+#[derive(Default)]
+struct WorkspaceState {
+    mounted: bool,
+    imported: bool,
+    frozen: bool,
+}
+fn serve(
+    socket: fs::File,
+    config: &BootConfig,
+    state: &mut WorkspaceState,
+    storage: bool,
+) -> io::Result<()> {
+    let mut stream = TimedSocket::new(&socket, Duration::from_secs(300));
+    let request: HostToGuest = read_frame(
+        &mut TimedSocket::new(&socket, Duration::from_secs(5)),
+        config.generation,
+    )?;
+    if storage
+        != matches!(
+            request,
+            HostToGuest::ImportStream | HostToGuest::ExportStream
+        )
+    {
+        return Err(io::Error::other("wrong control channel"));
+    }
+    let response = match request {
+        HostToGuest::Ping => GuestToHost::Pong,
+        HostToGuest::SyncClock { unix_seconds } if config.mode == VmMode::Run => {
+            let time = libc::timespec {
+                tv_sec: unix_seconds as _,
+                tv_nsec: 0,
+            };
+            unsafe {
+                checked(libc::clock_settime(libc::CLOCK_REALTIME, &time))?;
+            }
+            GuestToHost::Ok
+        }
+        HostToGuest::MountWorkspace {
+            disk_generation,
+            initialize,
+        } if !state.mounted => {
+            let read_only = mount_workspace(config, disk_generation, initialize)?;
+            state.mounted = true;
+            GuestToHost::StorageReady { read_only }
+        }
+        HostToGuest::ImportStream
+            if storage
+                && state.mounted
+                && !state.imported
+                && !state.frozen
+                && config.mode == VmMode::Run =>
+        {
+            let staging = Path::new("/workspace/importing");
+            fs::create_dir(staging)?;
+            let imported = (|| -> io::Result<String> {
+                let digest = atomium_vm_proto::workspace::decode_into(&mut stream, staging)?;
+                busybox(&["chown", "-R", "1000:1000", "/workspace/importing"])?;
+                fs::remove_dir("/workspace/tree")?;
+                fs::rename(staging, "/workspace/tree")?;
+                unsafe {
+                    libc::sync();
+                }
+                Ok(digest)
+            })();
+            let digest = match imported {
+                Ok(digest) => digest,
+                Err(error) => {
+                    fs::remove_dir_all(staging)?;
+                    fs::create_dir_all("/workspace/tree")?;
+                    return Err(error);
+                }
+            };
+            state.imported = true;
+            GuestToHost::StreamComplete { sha256: digest }
+        }
+        HostToGuest::ExportStream if storage && state.mounted => {
+            if config.mode == VmMode::Run {
+                if !state.imported {
+                    return Err(io::Error::other("workspace not imported"));
+                }
+                stop_writers()?;
+                unsafe {
+                    checked(libc::mount(
+                        c"/dev/vda".as_ptr(),
+                        c"/workspace".as_ptr(),
+                        c"ext4".as_ptr(),
+                        libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
+                        std::ptr::null(),
+                    ))?;
+                }
+                if !read_only(c"/workspace")? {
+                    return Err(io::Error::other("freeze failed"));
+                }
+                state.frozen = true;
+            }
+            unsafe {
+                libc::sync();
+            }
+            let digest = atomium_vm_proto::workspace::encode_from(
+                &mut stream,
+                Path::new("/workspace/tree"),
+            )?;
+            GuestToHost::StreamComplete { sha256: digest }
+        }
+        HostToGuest::RunExec { argv }
+            if state.imported && !state.frozen && config.mode == VmMode::Run =>
+        {
+            GuestToHost::Exit {
+                status: execute(&argv)?,
+            }
+        }
+        HostToGuest::RunProbe if state.imported && !state.frozen && config.mode == VmMode::Run => {
+            let status = execute(&["/init".into(), "--isolation-probe".into()])?;
+            if status != 0 {
+                return Err(io::Error::other("isolation probe failed"));
+            }
+            GuestToHost::Probe {
+                uid: 1000,
+                gid: 1000,
+                vsock_errno: libc::EPERM,
+            }
+        }
+        HostToGuest::InspectStorage if state.mounted && config.mode == VmMode::ReadOnlyExtract => {
+            inspect_storage()?
+        }
+        HostToGuest::Shutdown => {
+            write_frame(
+                &mut TimedSocket::new(&socket, Duration::from_secs(5)),
+                config.generation,
+                &GuestToHost::Ok,
+            )?;
+            unsafe {
+                libc::sync();
+                checked(libc::reboot(libc::RB_POWER_OFF))?;
+            }
+            return Ok(());
+        }
+        _ => GuestToHost::Rejected,
+    };
+    if storage {
+        write_frame(&mut stream, config.generation, &response)
+    } else {
+        write_frame(
+            &mut TimedSocket::new(&socket, Duration::from_secs(5)),
+            config.generation,
+            &response,
+        )
+    }
+}
+pub fn main_entry() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--isolation-probe") {
+        crate::validate_agent_status(&fs::read_to_string("/proc/self/status")?)?;
+        let ring = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_setup,
+                0,
+                std::ptr::null_mut::<libc::c_void>(),
+            )
+        };
+        if ring >= 0 {
+            unsafe {
+                libc::close(ring as i32);
+            }
+            return Err(io::Error::other("io_uring allowed"));
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+            return Err(io::Error::other("io_uring filter missing"));
+        }
+        let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+        if fd >= 0 {
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(io::Error::other("vsock allowed"));
+        }
+        return if unsafe { libc::getuid() } == 1000
+            && unsafe { libc::getgid() } == 1000
+            && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        {
+            Ok(())
+        } else {
+            Err(io::Error::other("isolation mismatch"))
+        };
+    }
+    if unsafe { libc::getpid() } != 1 {
+        return Err(io::Error::other("guestd must be PID 1"));
+    }
+    for path in [
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/tmp",
+        "/home",
+        "/workspace",
+    ] {
+        fs::create_dir_all(path)?;
+    }
+    // Mount syscalls avoid userspace mount-table discovery before proc exists.
+    unsafe {
+        checked(libc::mount(
+            c"/".as_ptr(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        ))?;
+        checked(libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
+            std::ptr::null(),
+        ))?;
+    }
+    for (kind, target) in [("proc", "/proc"), ("sysfs", "/sys"), ("devtmpfs", "/dev")] {
+        busybox(&["mount", "-t", kind, kind, target])?;
+    }
+    for module in fs::read_to_string("/modules/order")?.lines() {
+        busybox(&["insmod", module])?;
+    }
+    let config = Arc::new(BootConfig::parse(&fs::read_to_string("/proc/cmdline")?)?);
+    for path in ["/run", "/tmp", "/home"] {
+        busybox(&["mount", "-t", "tmpfs", "-o", "nodev,nosuid", "tmpfs", path])?;
+    }
+    fs::create_dir_all("/run/atomium")?;
+    fs::create_dir_all("/home/agent")?;
+    busybox(&["chown", "1000:1000", "/home/agent"])?;
+    let mut status: libc::statvfs = unsafe { mem::zeroed() };
+    unsafe {
+        checked(libc::statvfs(c"/".as_ptr(), &mut status))?;
+    }
+    if status.f_flag & libc::ST_RDONLY == 0 {
+        return Err(io::Error::other("root is writable"));
+    }
+    busybox(&["ip", "link", "set", "lo", "up"])?;
+    if config.mode == VmMode::Run {
+        bridges()?;
+    }
+    unsafe {
+        libc::signal(libc::SIGTERM, signal_forward as *const () as usize);
+        libc::signal(libc::SIGINT, signal_forward as *const () as usize);
+    }
+    let mounted = Arc::new(Mutex::new(WorkspaceState::default()));
+    for port in [CONTROL_PORT, STORAGE_PORT] {
+        let listener = listen(port)?;
+        let config = Arc::clone(&config);
+        let mounted = Arc::clone(&mounted);
+        std::thread::spawn(move || loop {
+            let mut peer = address(0, 0);
+            let mut peer_len = size_of_val(&peer) as libc::socklen_t;
+            let fd = unsafe {
+                libc::accept4(
+                    listener.as_raw_fd(),
+                    (&mut peer as *mut libc::sockaddr_vm).cast(),
+                    &mut peer_len,
+                    libc::SOCK_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                eprintln!("control accept failed");
+                break;
+            }
+            let stream = unsafe { fs::File::from_raw_fd(fd) };
+            if peer.svm_cid != 2 || peer_len as usize != size_of_val(&peer) {
+                continue;
+            }
+            if serve(
+                stream.try_clone().expect("clone control"),
+                &config,
+                &mut mounted.lock().expect("workspace lock"),
+                port == STORAGE_PORT,
+            )
+            .is_err()
+            {
+                let _ = write_frame(
+                    &mut TimedSocket::new(&stream, Duration::from_secs(5)),
+                    config.generation,
+                    &GuestToHost::Rejected,
+                );
+            }
+        });
+    }
+    loop {
+        // The storage lock also serializes waitpid with execution and freezing.
+        if let Ok(_guard) = mounted.try_lock() {
+            while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn request(request: HostToGuest, storage: bool) -> io::Result<GuestToHost> {
+        let (mut host, guest) = UnixStream::pair()?;
+        write_frame(&mut host, 7, &request)?;
+        let config = BootConfig::parse(
+            "atomium.mode=run atomium.generation=7 atomium.disk_generation=7 atomium.initialize=1",
+        )?;
+        let mut state = WorkspaceState::default();
+        let fd: std::os::fd::OwnedFd = guest.into();
+        serve(fs::File::from(fd), &config, &mut state, storage)?;
+        read_frame(&mut host, 7)
+    }
+    #[test]
+    fn requests_obey_channel_and_import_readiness() {
+        assert!(request(HostToGuest::Ping, true).is_err());
+        assert!(request(HostToGuest::ImportStream, false).is_err());
+        assert_eq!(
+            request(
+                HostToGuest::RunExec {
+                    argv: vec!["/bin/true".into()]
+                },
+                false
+            )
+            .unwrap(),
+            GuestToHost::Rejected
+        );
+        assert_eq!(
+            request(HostToGuest::Ping, false).unwrap(),
+            GuestToHost::Pong
+        );
+    }
+    #[test]
+    fn bridge_limit_rejects_and_releases_slots() {
+        let permits: Vec<_> = (0..32).map(|_| bridge_permit().unwrap()).collect();
+        assert!(bridge_permit().is_none());
+        drop(permits);
+        assert!(bridge_permit().is_some());
+    }
+}

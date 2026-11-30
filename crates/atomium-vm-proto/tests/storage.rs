@@ -1,0 +1,171 @@
+use atomium_vm_proto::{artifact::verify_opened_artifact, workspace::*};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsStr,
+    fs,
+    io::Cursor,
+    os::unix::fs::{symlink, DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "l3-1-verify-files-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap()
+    }
+}
+fn digest(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
+#[test]
+fn artifact_seal_uses_original_fd_and_checks_copied_bytes() {
+    let dir = Temp::new();
+    let file = dir.path().join("source");
+    fs::write(&file, b"trusted").unwrap();
+    let mut artifact = verify_opened_artifact(&file, digest(b"trusted"), 7).unwrap();
+    fs::rename(&file, dir.path().join("old")).unwrap();
+    fs::write(&file, b"changed").unwrap();
+    let staged = artifact.seal(dir.path(), OsStr::new("kernel")).unwrap();
+    assert_eq!(fs::read(staged.path()).unwrap(), b"trusted");
+    assert_eq!(
+        fs::metadata(staged.path()).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    fs::write(dir.path().join("old"), b"changed").unwrap();
+    assert!(artifact.seal(dir.path(), OsStr::new("bad")).is_err());
+    assert!(!dir.path().join("bad").exists());
+    drop(staged);
+    assert!(!dir.path().join("kernel").exists());
+}
+#[test]
+fn artifact_rejects_symlink_hardlink_mode_size_and_digest() {
+    let dir = Temp::new();
+    let p = dir.path().join("image");
+    let l = dir.path().join("link");
+    fs::write(&p, b"x").unwrap();
+    symlink(&p, &l).unwrap();
+    assert!(verify_opened_artifact(&l, digest(b"x"), 1).is_err());
+    assert!(verify_opened_artifact(&p, digest(b"y"), 1).is_err());
+    assert!(verify_opened_artifact(&p, digest(b"x"), 0).is_err());
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(verify_opened_artifact(&p, digest(b"x"), 1).is_err());
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+    let parent_link = dir.path().join("parent-link");
+    symlink(dir.path(), &parent_link).unwrap();
+    assert!(verify_opened_artifact(&parent_link.join("image"), digest(b"x"), 1).is_err());
+    fs::hard_link(&p, dir.path().join("alias")).unwrap();
+    assert!(verify_opened_artifact(&p, digest(b"x"), 1).is_err());
+    assert!(verify_opened_artifact(Path::new("/dev/null"), digest(b""), 100).is_err());
+}
+fn record(out: &mut Vec<u8>, kind: u8, path: &str) {
+    out.push(kind);
+    out.extend((path.len() as u16).to_be_bytes());
+    out.extend(path.as_bytes())
+}
+fn roundtrip(content: &[u8]) -> Vec<u8> {
+    let src = Temp::new();
+    fs::create_dir(src.path().join("src")).unwrap();
+    fs::write(src.path().join("src/sample"), content).unwrap();
+    let mut wire = Vec::new();
+    let host = encode_from(&mut wire, src.path()).unwrap();
+    let dst = Temp::new();
+    assert_eq!(
+        decode_into(&mut Cursor::new(&wire), dst.path()).unwrap(),
+        host
+    );
+    assert_eq!(fs::read(dst.path().join("src/sample")).unwrap(), content);
+    wire
+}
+fn reject(bytes: &[u8]) -> std::io::Error {
+    let dst = Temp::new();
+    decode_into(&mut Cursor::new(bytes), dst.path()).unwrap_err()
+}
+fn invalid_record(wire: &[u8]) {
+    assert_eq!(reject(wire).kind(), std::io::ErrorKind::InvalidData);
+}
+#[test]
+fn actual_file_and_manifest_hashes_and_truncation() {
+    let wire = roundtrip(&vec![33; MAX_DATA + 57]);
+    let mut bad = wire.clone();
+    let p = bad.iter().position(|&x| x == 33).unwrap();
+    bad[p] ^= 1;
+    reject(&bad);
+    let mut bad = wire.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    reject(&bad);
+    reject(&wire[..wire.len() - 1]);
+}
+#[test]
+fn bounded_stream_rejects_invalid_names_types_order_and_lengths() {
+    for name in [
+        "/a",
+        "a//b",
+        "../x",
+        ".",
+        "a/..",
+        ".GiT",
+        ".eNv",
+        ".env.local",
+        "unlisted/child",
+        &"a".repeat(1025),
+        &vec!["a"; 33].join("/"),
+    ] {
+        let mut b = b"ATW1".to_vec();
+        record(&mut b, b'D', name);
+        invalid_record(&b);
+    }
+    for kind in *b"LBSP" {
+        let mut b = b"ATW1".to_vec();
+        record(&mut b, kind, "x");
+        invalid_record(&b)
+    }
+    let mut b = b"ATW1".to_vec();
+    record(&mut b, b'D', "a");
+    record(&mut b, b'D', "a");
+    invalid_record(&b);
+    for (size, chunk) in [(MAX_FILE + 1, 1), (64, 0), (1, 2), (MAX_FILE, 65537)] {
+        let mut b = b"ATW1".to_vec();
+        record(&mut b, b'F', "a");
+        b.extend(size.to_be_bytes());
+        b.extend((chunk as u32).to_be_bytes());
+        invalid_record(&b);
+    }
+    let src = Temp::new();
+    symlink("/dev/null", src.path().join("link")).unwrap();
+    assert!(encode_from(&mut Vec::new(), src.path()).is_err());
+}
+#[test]
+fn target_volume_name_collisions_cannot_merge_two_entries() {
+    let dst = Temp::new();
+    let lower = dst.path().join("probe");
+    fs::write(&lower, b"").unwrap();
+    let folds = dst.path().join("PROBE").exists();
+    fs::remove_file(lower).unwrap();
+    if !folds {
+        return;
+    } // Exact duplicates are checked on every volume.
+    let mut wire = b"ATW1".to_vec();
+    record(&mut wire, b'D', "work");
+    record(&mut wire, b'D', "WORK");
+    assert_eq!(
+        decode_into(&mut Cursor::new(wire), dst.path())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+}
