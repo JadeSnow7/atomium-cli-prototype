@@ -1284,3 +1284,202 @@ async fn grants_self_rate_limit_is_isolated_from_url_open_quota() {
     assert!(grants_self(&f.state, SESSION).await.is_ok());
     f.cleanup().await;
 }
+
+#[tokio::test]
+async fn closure_stale_allow_becomes_ask_without_consumption() {
+    for expire in [true, false] {
+        let f = Fixture::new(None, false).await;
+        let mut grant = f.grant(GrantMode::Allow, 1, &[]).await;
+        let selected = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        f.state.portals.hooks.lock().unwrap().before_consume =
+            Some((selected.clone(), resume.clone()));
+        let state = f.state.clone();
+        let task = tokio::spawn(async move {
+            invoke(
+                &state,
+                SESSION,
+                request("https://example.com/allowed", None),
+            )
+            .await
+        });
+        selected.wait().await;
+        if expire {
+            grant.expires_at_ms = Some(now_ms() + 10);
+        } else {
+            grant.uses_left = Some(0);
+        }
+        f.state
+            .runs()
+            .write_portal_grants(Some(RUN), std::slice::from_ref(&grant))
+            .unwrap();
+        if expire {
+            while now_ms() < grant.expires_at_ms.unwrap() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        resume.wait().await;
+        let pending = f.wait_pending().await;
+        assert_eq!(f.mock.count.load(Ordering::SeqCst), 0);
+        let stored = f
+            .state
+            .runs()
+            .portal_grants(Some(SESSION))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(stored.uses_left, grant.uses_left);
+        assert_eq!(stored.expires_at_ms, grant.expires_at_ms);
+        decide(
+            &f.state,
+            PortalDecideRequest {
+                request_id: pending.request_id,
+                decision: PortalApproval::Deny,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!matches!(
+            task.await.unwrap().unwrap().outcome,
+            PortalOutcome::Opened
+        ));
+        f.cleanup().await;
+    }
+}
+
+#[test]
+fn closure_fragment_asks_even_with_explicit_legacy_permission() {
+    let grant: Grant = serde_json::from_value(serde_json::json!({
+        "grant_id":"legacy","session_id":SESSION,"portal":"url.open","mode":"allow",
+        "origin":{"type":"user"},"uses_left":1,"expires_at_ms":now_ms()+60_000,
+        "requires_presence":false,"created_at_ms":now_ms(),"revoked_at_ms":null,
+        "scope":{"portal":"url.open","host":"example.com","path_prefix":"/",
+            "query":{"allowed_keys":[],"pinned":[],"allow_fragment":true}}
+    }))
+    .unwrap();
+    let grants = [grant];
+    assert!(matches!(
+        route(
+            &grants,
+            &ValidUrl::parse("https://example.com/").unwrap(),
+            now_ms()
+        ),
+        Route::Allow(_)
+    ));
+    for url in ["https://example.com/#", "https://example.com/#section"] {
+        assert!(matches!(
+            route(&grants, &ValidUrl::parse(url).unwrap(), now_ms()),
+            Route::Ask
+        ));
+    }
+}
+
+#[tokio::test]
+async fn closure_grant_scope_credentials_rejected_at_control_rpc() {
+    use atomium_core::sqlite_security::SecureSqliteConnection;
+    let trace = Trace::default();
+    let writer = trace.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _capture = tracing::subscriber::set_default(subscriber);
+    let f = Fixture::new(Some("projection.json"), false).await;
+    let db = SecureSqliteConnection::open(f.root.join("s.db")).unwrap();
+    // Keep the WAL observable and trap even an attempted insert during the red run.
+    db.execute_batch(
+        "CREATE TRIGGER refuse_grant BEFORE INSERT ON portal_grants
+                      BEGIN SELECT RAISE(ABORT, 'unexpected insert'); END;
+                      BEGIN; SELECT * FROM portal_grants;",
+    )
+    .unwrap();
+    let (client, server) = UnixStream::pair().unwrap();
+    let transport = tokio::spawn(crate::transport::handle_connection(server, f.state.clone()));
+    let mut client = BufReader::new(client);
+    let mut pushed = f.state.subscribe_live_events();
+    let mut needles = Vec::new();
+    let mut requests = 0;
+    for length in [8, 15, 16, 28] {
+        let token =
+            EncryptedVault::digest_hex(uuid::Uuid::now_v7().as_bytes())[..length].to_owned();
+        if length < 16 {
+            f.state
+                .portals
+                .upstream_credentials
+                .lock()
+                .unwrap()
+                .add_known_credential(token.as_bytes());
+        }
+        let projection = serde_json::json!({"access_token": if length >= 16 { token.as_str() } else { "public-fixture-value" }});
+        atomium_core::project_isolated_oauth_file(
+            &f.root,
+            "projection.json",
+            &serde_json::to_vec(&projection).unwrap(),
+        )
+        .unwrap();
+        for value in [&token, &encoded(&token)] {
+            needles.push(value.as_bytes().to_vec());
+            for field in ["host", "path_prefix", "allowed_key", "pin_key", "pin_value"] {
+                let mut scope = serde_json::json!({"portal":"url.open","host":"example.com","path_prefix":"/",
+                    "query":{"allowed_keys":["client_id"],"pinned":[{"key":"client_id","value":"public"}],"allow_fragment":false}});
+                match field {
+                    "host" => scope["host"] = format!("{value}.example.com").into(),
+                    "path_prefix" => scope["path_prefix"] = format!("/{value}").into(),
+                    "allowed_key" => scope["query"]["allowed_keys"][0] = value.clone().into(),
+                    "pin_key" => scope["query"]["pinned"][0]["key"] = value.clone().into(),
+                    "pin_value" => scope["query"]["pinned"][0]["value"] = value.clone().into(),
+                    _ => unreachable!(),
+                }
+                let req = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"grants.create",
+                    "params":{"session_id":SESSION,"portal":"url.open","mode":"allow","scope":scope,
+                              "uses_left":1,"expires_at_ms":now_ms()+60_000}});
+                client
+                    .write_all(format!("{req}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut line = String::new();
+                client.read_line(&mut line).await.unwrap();
+                scan(line.as_bytes(), &needles);
+                let response: JsonRpcResponse = serde_json::from_str(&line).unwrap();
+                let err = response.error.expect("scope must be rejected");
+                assert_eq!(err.code, -32014);
+                assert!(err.message == "credential_in_grant");
+                assert!(err.data == Some(serde_json::json!({"kind":"credential_in_grant"})));
+                requests += 1;
+            }
+        }
+    }
+    drop(client);
+    transport.await.unwrap().unwrap();
+    assert!(f
+        .state
+        .runs()
+        .portal_grants(Some(SESSION))
+        .unwrap()
+        .is_empty());
+    for _ in 0..requests {
+        let event = pushed.try_recv().unwrap();
+        scan(
+            crate::transport::format_push_frame(&event)
+                .unwrap()
+                .as_bytes(),
+            &needles,
+        );
+        assert!(
+            matches!(event.payload, TaskEventPayload::PolicyDenied { category, detail }
+            if category == "portal_credential_in_grant" && detail == "credential_in_grant")
+        );
+    }
+    assert!(matches!(
+        pushed.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    tracing::info!("grant scope capture complete");
+    assert!(!trace.0.lock().unwrap().is_empty());
+    scan(&trace.0.lock().unwrap(), &needles);
+    for name in ["s.db", "s.db-wal"] {
+        scan(&std::fs::read(f.root.join(name)).unwrap(), &needles);
+    }
+    drop(db);
+    f.cleanup().await;
+}

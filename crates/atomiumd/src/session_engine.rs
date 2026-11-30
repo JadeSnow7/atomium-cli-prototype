@@ -182,30 +182,37 @@ pub(crate) async fn handle_runs_start(
     state.preflight_runs.lock().await.remove(&run_id);
     state.pending_runs.lock().await.remove(&run_id);
     done.send_replace(true);
-    if result.is_err()
-        && (*cancel.borrow()
-            || state
-                .panic_latched
-                .load(std::sync::atomic::Ordering::SeqCst))
-    {
-        return Err(crate::isolation::panic_error());
+    match result {
+        Err(StartError::BeforeSpawn(_))
+            if *cancel.borrow()
+                || state
+                    .panic_latched
+                    .load(std::sync::atomic::Ordering::SeqCst) =>
+        {
+            Err(crate::isolation::panic_error())
+        }
+        Err(StartError::BeforeSpawn(error)) => Err(error),
+        Err(StartError::AfterSpawn(reason)) => Err((-32000, reason.into(), None)),
+        Ok(record) => Ok(record),
     }
-    result.map_err(|error| error.0)
 }
 
-struct StartError(crate::rpc::RpcErr);
+enum StartError {
+    BeforeSpawn(crate::rpc::RpcErr),
+    AfterSpawn(&'static str),
+}
 
 impl From<(i32, String)> for StartError {
     fn from((code, message): (i32, String)) -> Self {
         let data =
             (code == -32003).then(|| serde_json::json!({"kind":"isolation_policy_unloadable"}));
-        Self((code, message, data))
+        Self::BeforeSpawn((code, message, data))
     }
 }
 
 impl From<crate::rpc::RpcErr> for StartError {
     fn from(error: crate::rpc::RpcErr) -> Self {
-        Self(error)
+        Self::BeforeSpawn(error)
     }
 }
 
@@ -729,7 +736,7 @@ async fn start_after_probes(
             run_id.clone(),
             ActiveRunControl {
                 cancel_in_progress: false,
-                cancel_tx,
+                cancel_tx: cancel_tx.clone(),
                 egress_handle: egress_slot.clone(),
                 done_notify: done_notify.clone(),
                 terminal: active_terminal.clone(),
@@ -770,7 +777,6 @@ async fn start_after_probes(
     let child_pgid = spawned.pgid;
     record.status = TaskStatus::Running;
     record.updated_at_ms = now_ms();
-    let (startup_done_tx, mut startup_done_rx) = watch::channel(false);
     let mut terminal_rx = active_terminal.subscribe();
     let startup_terminal_rx = active_terminal.subscribe();
 
@@ -907,7 +913,9 @@ async fn start_after_probes(
                     processes_verified=atomium_runtime::process::terminate_for_panic(&mut spawned).await;
                 } else {
                     crate::portal::close(&sup_state, Some(&sup_run_id), atomium_protocol::PortalDecidedBy::ControlPlane).await;
-                sup_backend.terminate(&mut spawned).await;
+                    sup_backend.terminate(&mut spawned).await;
+                    processes_verified = spawned.pgid.is_none_or(|pgid| !atomium_runtime::process::process_group_alive(pgid))
+                        && matches!(spawned.child.try_wait(), Ok(Some(_)));
                 }
             }
             _ = &mut timeout_fut => {
@@ -1132,21 +1140,23 @@ async fn start_after_probes(
             done_notify.notify_waiters();
             return;
         }
-        let cleanup_verified = sup_backend.cleanup_run_env(&run_dir);
-        let _ = sup_state.runs.clear_child_process(&sup_run_id);
-
-        // Release all leases after child has exited and directory cleanup completed.
-        let _ = sup_state.leases.release_all(&sup_run_id);
+        let dir_cleaned = sup_backend.cleanup_run_env(&run_dir);
+        let cleanup_verified = dir_cleaned && processes_verified;
 
         sup_record.exit_code = exit_code;
         sup_record.cleanup_verified = cleanup_verified;
         sup_record.updated_at_ms = now_ms();
 
-        let wait_for_startup = cancelled_reason.is_none() && cancel_rx.borrow().is_none();
-
         if !cleanup_verified {
             sup_record.status = TaskStatus::CleanupUnverified;
-            sup_record.reason = Some("run_dir_cleanup_failed".into());
+            sup_record.reason = Some(
+                if processes_verified {
+                    "run_dir_cleanup_failed"
+                } else {
+                    "process_cleanup_unverified"
+                }
+                .into(),
+            );
         } else if let Some(reason) = cancelled_reason {
             sup_record.status = TaskStatus::Stopped;
             sup_record.reason = Some(reason);
@@ -1158,19 +1168,14 @@ async fn start_after_probes(
             sup_record.reason = Some(format!("exited_with_code_{:?}", exit_code));
         }
 
-        if wait_for_startup {
-            let _ = startup_done_rx.wait_for(|done| *done).await;
+        match sup_state.runs.finish_run(&sup_record, processes_verified) {
+            Ok(event) => sup_state.broadcast_event(event),
+            Err(_) => {
+                tracing::error!(run_id = %sup_run_id, "terminal run persistence failed");
+                sup_record.status = TaskStatus::CleanupUnverified;
+                sup_record.cleanup_verified = false;
+            }
         }
-
-        let _ = sup_state.runs.upsert(&sup_record);
-        let _ = sup_state.emit_event(
-            &sup_run_id,
-            &TaskEventPayload::StatusChanged {
-                status: sup_record.status.clone(),
-                reason: sup_record.reason.clone(),
-            },
-        );
-
         active_terminal.send_replace(Some(sup_record));
         sup_state.active_runs.lock().await.remove(&sup_run_id);
         done_notify.notify_waiters();
@@ -1182,60 +1187,73 @@ async fn start_after_probes(
         resume.notified().await;
     }
 
-    // SQLite contention must not block an async worker while panic takes its snapshot,
-    // and panic/cancel terminal completion unblocks startup without resurrecting the run.
-    struct SignalDone(watch::Sender<bool>);
-    impl Drop for SignalDone {
-        fn drop(&mut self) {
-            self.0.send_replace(true);
-        }
-    }
+    // A stopped run may already own the terminal state while the database writer queues.
     let startup_state = state.clone();
     let startup_record = record.clone();
-    let persist = tokio::task::spawn_blocking(move || {
-        let _done = SignalDone(startup_done_tx);
-        if startup_state
-            .panic_latched
-            .load(std::sync::atomic::Ordering::SeqCst)
-            || startup_terminal_rx.borrow().is_some()
-        {
-            return;
+    let persisted = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let interrupted = || {
+            startup_state
+                .panic_latched
+                .load(std::sync::atomic::Ordering::SeqCst)
+                || startup_terminal_rx.borrow().is_some()
+        };
+        if interrupted() {
+            return Ok(false);
         }
-        if let Some(pgid) = child_pgid {
-            let proc_start = process_start_time(pgid).unwrap_or(0);
-            let _ = startup_state
-                .runs
-                .set_child_process(&startup_record.run_id, pgid, proc_start);
-        }
-        if startup_state
-            .panic_latched
-            .load(std::sync::atomic::Ordering::SeqCst)
-            || startup_terminal_rx.borrow().is_some()
-        {
-            return;
-        }
-        if startup_state
+        let identity = child_pgid.map(|pid| (pid, process_start_time(pid).unwrap_or(0)));
+        let event = startup_state
             .runs
-            .mark_running(&startup_record)
-            .unwrap_or(false)
-        {
-            let _ = startup_state.emit_event(
-                &startup_record.run_id,
-                &TaskEventPayload::StatusChanged {
-                    status: TaskStatus::Running,
-                    reason: None,
-                },
-            );
+            .mark_running(&startup_record, identity, interrupted)?;
+        if let Some(event) = event {
+            startup_state.broadcast_event(event);
+            Ok(true)
+        } else {
+            Ok(false)
         }
-    });
-    tokio::select! {
-        res = persist => {
-            res.expect("startup persistence worker panicked");
-        }
-        _ = terminal_rx.wait_for(Option::is_some) => {}
+    })
+    .await;
+    let write_failed = !matches!(persisted, Ok(Ok(_)));
+    if write_failed {
+        cancel_tx.send_if_modified(|reason| {
+            if reason.is_some() {
+                return false;
+            }
+            *reason = Some("startup_persistence_failed".into());
+            true
+        });
     }
-
-    Ok(record)
+    if matches!(persisted, Ok(Ok(true)))
+        && terminal_rx.borrow().is_none()
+        && !state
+            .panic_latched
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Ok(record);
+    }
+    terminal_rx
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| StartError::AfterSpawn("startup_cleanup_unverified"))?;
+    let stored = state
+        .runs
+        .get(&run_id)
+        .map_err(|_| StartError::AfterSpawn("terminal_record_unavailable"))?
+        .filter(|record| {
+            matches!(
+                record.status,
+                TaskStatus::Stopped | TaskStatus::Completed | TaskStatus::CleanupUnverified
+            )
+        })
+        .ok_or(StartError::AfterSpawn("terminal_record_unavailable"))?;
+    if write_failed {
+        let reason = if stored.cleanup_verified {
+            "startup_persistence_failed"
+        } else {
+            "startup_cleanup_unverified"
+        };
+        return Err(StartError::AfterSpawn(reason));
+    }
+    Ok(stored)
 }
 
 pub(crate) async fn handle_runs_cancel(

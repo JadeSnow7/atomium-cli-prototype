@@ -1,6 +1,6 @@
 use crate::sqlite_security::SecureSqliteConnection;
 use anyhow::Result;
-use atomium_protocol::{ApprovalRequest, RunRecord, TaskStatus};
+use atomium_protocol::{ApprovalRequest, Grant, GrantMode, RunRecord, TaskStatus};
 use rusqlite::params;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -180,13 +180,89 @@ impl RunStore {
         ))
     }
 
-    /// A delayed startup write cannot resurrect a run already finalized by panic.
-    pub fn mark_running(&self, record: &RunRecord) -> Result<bool> {
-        let conn = SecureSqliteConnection::open(&self.db_path)?;
-        Ok(conn.execute(
-            "UPDATE task_runs SET status='running', record_json=?2, updated_at_ms=?3 WHERE run_id=?1 AND status='prepared'",
-            params![record.run_id, serde_json::to_string(record)?, record.updated_at_ms],
-        )? == 1)
+    /// Publish the process identity, Running record and its event as one transition.
+    pub fn mark_running(
+        &self,
+        record: &RunRecord,
+        identity: Option<(i64, i64)>,
+        interrupted: impl FnOnce() -> bool,
+    ) -> Result<Option<atomium_protocol::TaskEvent>> {
+        let mut conn = SecureSqliteConnection::open(&self.db_path)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (pgid, proc_start) = identity.unzip();
+        if interrupted() {
+            return Ok(None);
+        }
+        if tx.execute(
+            "UPDATE task_runs SET status='running', record_json=?2, updated_at_ms=?3,
+             child_pgid=?4, child_proc_start=?5 WHERE run_id=?1 AND status='prepared'",
+            params![
+                record.run_id,
+                serde_json::to_string(record)?,
+                record.updated_at_ms,
+                pgid,
+                proc_start
+            ],
+        )? == 0
+        {
+            let status: String = tx.query_row(
+                "SELECT status FROM task_runs WHERE run_id=?1",
+                [&record.run_id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(status != "prepared", "startup transition was not written");
+            return Ok(None);
+        }
+        let event = crate::LeaseManager::insert_event(
+            &tx,
+            &record.run_id,
+            record.session_id.as_deref(),
+            &atomium_protocol::TaskEventPayload::StatusChanged {
+                status: TaskStatus::Running,
+                reason: None,
+            },
+        )?;
+        tx.commit()?;
+        Ok(Some(event))
+    }
+
+    /// Commit the terminal state and clear the matching child identity together, even
+    /// when the child exits before its startup transaction can acquire the write lock.
+    pub fn finish_run(
+        &self,
+        record: &RunRecord,
+        processes_verified: bool,
+    ) -> Result<atomium_protocol::TaskEvent> {
+        let mut conn = SecureSqliteConnection::open(&self.db_path)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE task_runs SET status=?2, record_json=?3, updated_at_ms=?4,
+             child_pgid=CASE WHEN ?5 THEN NULL ELSE child_pgid END,
+             child_proc_start=CASE WHEN ?5 THEN NULL ELSE child_proc_start END WHERE run_id=?1",
+            params![
+                record.run_id,
+                serde_json::to_string(&record.status)?.trim_matches('"'),
+                serde_json::to_string(record)?,
+                record.updated_at_ms,
+                processes_verified
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "missing run at finalization");
+        tx.execute(
+            "DELETE FROM resource_leases WHERE run_id=?1",
+            [&record.run_id],
+        )?;
+        let event = crate::LeaseManager::insert_event(
+            &tx,
+            &record.run_id,
+            record.session_id.as_deref(),
+            &atomium_protocol::TaskEventPayload::StatusChanged {
+                status: record.status.clone(),
+                reason: record.reason.clone(),
+            },
+        )?;
+        tx.commit()?;
+        Ok(event)
     }
 
     pub fn upsert(&self, record: &RunRecord) -> Result<()> {
@@ -499,6 +575,23 @@ impl ApprovalStore {
     }
 }
 
+pub enum GrantConsumption {
+    Consumed {
+        remaining: u32,
+        requested: Box<atomium_protocol::TaskEvent>,
+    },
+    Unavailable,
+    Revoked,
+    RunEnded,
+}
+
+fn portal_run_active(tx: &rusqlite::Transaction<'_>, run_id: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_runs WHERE run_id=?1 AND status IN ('prepared','running'))",
+        [run_id], |row| row.get(0),
+    )?)
+}
+
 impl RunStore {
     pub fn portal_grants(&self, session_id: Option<&str>) -> Result<Vec<atomium_protocol::Grant>> {
         let conn = SecureSqliteConnection::open_with_busy_timeout(
@@ -512,6 +605,53 @@ impl RunStore {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
+    pub fn consume_portal_grant(
+        &self,
+        run_id: &str,
+        grant_id: &str,
+        requested: &atomium_protocol::TaskEventPayload,
+    ) -> Result<GrantConsumption> {
+        let mut conn = SecureSqliteConnection::open_with_busy_timeout(
+            &self.db_path,
+            std::time::Duration::from_millis(100),
+        )?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !portal_run_active(&tx, run_id)? {
+            return Ok(GrantConsumption::RunEnded);
+        }
+        let json: String = tx.query_row(
+            "SELECT grant_json FROM portal_grants WHERE grant_id=?1",
+            [grant_id],
+            |row| row.get(0),
+        )?;
+        let mut grant: Grant = serde_json::from_str(&json)?;
+        if grant.revoked_at_ms.is_some() {
+            return Ok(GrantConsumption::Revoked);
+        }
+        let Some(remaining) = grant.uses_left.and_then(|uses| uses.checked_sub(1)) else {
+            return Ok(GrantConsumption::Unavailable);
+        };
+        // Sample the clock only after acquiring the write lock and reading the current row.
+        if grant.mode != GrantMode::Allow
+            || grant.requires_presence
+            || !grant.expires_at_ms.is_some_and(|end| end > now_ms())
+        {
+            return Ok(GrantConsumption::Unavailable);
+        }
+        grant.uses_left = Some(remaining);
+        tx.execute(
+            "UPDATE portal_grants SET grant_json=?1 WHERE grant_id=?2",
+            params![serde_json::to_string(&grant)?, grant_id],
+        )?;
+        let event =
+            crate::LeaseManager::insert_event(&tx, run_id, grant.session_id.as_deref(), requested)?;
+        tx.commit()?;
+        Ok(GrantConsumption::Consumed {
+            remaining,
+            requested: Box::new(event),
+        })
+    }
+
     pub fn write_portal_grants(
         &self,
         running_run: Option<&str>,
@@ -523,12 +663,7 @@ impl RunStore {
         )?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(run_id) = running_run {
-            let running: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM task_runs WHERE run_id=?1 AND status IN ('prepared','running'))",
-                [run_id],
-                |row| row.get(0),
-            )?;
-            if !running {
+            if !portal_run_active(&tx, run_id)? {
                 return Ok(false);
             }
         }

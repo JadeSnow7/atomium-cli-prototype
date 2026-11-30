@@ -98,6 +98,7 @@ pub(crate) struct Portals {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct OpenerHooks {
+    before_consume: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
     pub(crate) after_commit: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
     pub(crate) after_check: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
     pub(crate) after_spawn: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
@@ -238,6 +239,24 @@ impl Session {
         )
     }
 
+    fn request_event(
+        &self,
+        request_id: &str,
+        target: &UrlTarget,
+        route: PortalRoute,
+        grant: Option<&Grant>,
+    ) -> TaskEventPayload {
+        tracing::debug!(request_id, target = %target, "portal request");
+        TaskEventPayload::PortalRequested {
+            request_id: request_id.into(),
+            session_id: self.session_id.clone(),
+            portal: PortalKind::UrlOpen,
+            target: target.clone(),
+            route,
+            grant_id: grant.map(|grant| grant.grant_id.clone()),
+        }
+    }
+
     fn requested(
         &self,
         state: &DaemonState,
@@ -246,18 +265,7 @@ impl Session {
         route: PortalRoute,
         grant: Option<&Grant>,
     ) -> RpcResult<()> {
-        tracing::debug!(request_id, target = %target, "portal request");
-        self.audit(
-            state,
-            TaskEventPayload::PortalRequested {
-                request_id: request_id.into(),
-                session_id: self.session_id.clone(),
-                portal: PortalKind::UrlOpen,
-                target: target.clone(),
-                route,
-                grant_id: grant.map(|grant| grant.grant_id.clone()),
-            },
-        )
+        self.audit(state, self.request_event(request_id, target, route, grant))
     }
 
     fn decided(
@@ -654,8 +662,23 @@ pub(crate) async fn create(state: &DaemonState, req: GrantCreateRequest) -> RpcR
     if req.session_id.is_empty() {
         return Err(error(-32602, "invalid_session_id"));
     }
-    validate_scope(&req.scope).map_err(|detail| error(-32602, detail))?;
     let session = gate.get(&req.session_id).ok_or_else(not_found)?;
+    let redactor = credential_redactor(state, session)?;
+    let GrantScope::UrlOpen {
+        host,
+        path_prefix,
+        query,
+    } = &req.scope;
+    if [host, path_prefix]
+        .into_iter()
+        .chain(&query.allowed_keys)
+        .chain(query.pinned.iter().flat_map(|pin| [&pin.key, &pin.value]))
+        .any(|value| contains_credential(&redactor, value))
+    {
+        session.policy_denied(state, "portal_credential_in_grant", "credential_in_grant")?;
+        return Err(error(-32014, "credential_in_grant"));
+    }
+    validate_scope(&req.scope).map_err(|detail| error(-32602, detail))?;
     let now = now_ms();
     let expiry_limit = session.end_ms.unwrap_or(i64::MAX).min(now + 3_600_000);
     if (req.mode == GrantMode::Allow
@@ -807,11 +830,9 @@ fn pending_view(
     }
 }
 
-fn refresh_guard(
+fn credential_redactor(
     state: &DaemonState,
     session: &Session,
-    url: &ValidUrl,
-    raw: Option<&str>,
 ) -> RpcResult<crate::redact::SecretRedactor> {
     let credentials = &session.credentials;
     let mut current = credentials
@@ -835,23 +856,32 @@ fn refresh_guard(
         .upstream_credentials
         .lock()
         .expect("upstream credential guard poisoned");
-    let canonical = url.canonical.as_str();
-    let decoded = percent_decode_str(canonical).collect::<Vec<_>>();
+    let mut redactor = current.redactor.clone();
+    redactor.extend_known_credentials(&upstream);
+    Ok(redactor)
+}
+
+fn contains_credential(redactor: &crate::redact::SecretRedactor, value: &str) -> bool {
+    redactor.contains_known_credential(value.as_bytes())
+        || redactor.contains_known_credential(&percent_decode_str(value).collect::<Vec<_>>())
+}
+
+fn refresh_guard(
+    state: &DaemonState,
+    session: &Session,
+    url: &ValidUrl,
+    raw: Option<&str>,
+) -> RpcResult<crate::redact::SecretRedactor> {
+    let redactor = credential_redactor(state, session)?;
     if raw
         .into_iter()
-        .map(str::as_bytes)
-        .chain([canonical.as_bytes(), decoded.as_slice()])
-        .any(|candidate| {
-            current.redactor.contains_known_credential(candidate)
-                || upstream.contains_known_credential(candidate)
-        })
+        .chain([url.canonical.as_str()])
+        .any(|value| contains_credential(&redactor, value))
     {
         session.policy_denied(state, "portal_credential_in_url", "credential_in_url")?;
         return Err(error(-32014, "credential_in_url"));
     }
-    let mut audit_redactor = current.redactor.clone();
-    audit_redactor.extend_known_credentials(&upstream);
-    Ok(audit_redactor)
+    Ok(redactor)
 }
 
 pub(crate) async fn invoke(
@@ -891,24 +921,54 @@ pub(crate) async fn invoke(
         }
     }
     let request_id = format!("preq-{}", uuid::Uuid::now_v7());
-    match route(&grants, &url, now) {
+    let mut consumed;
+    let route = match route(&grants, &url, now) {
         Route::Allow(grant) => {
-            session.requested(
-                state,
-                &request_id,
-                &target,
-                PortalRoute::AutoAllow,
-                Some(grant),
-            )?;
-            let completion =
-                begin_open(state, session, &request_id, &url, Some(grant.clone())).await?;
+            #[cfg(test)]
+            {
+                let hook = state
+                    .portals
+                    .hooks
+                    .lock()
+                    .expect("opener hooks")
+                    .before_consume
+                    .take();
+                rendezvous(hook).await;
+            }
+            use atomium_core::store::GrantConsumption;
+            let requested =
+                session.request_event(&request_id, &target, PortalRoute::AutoAllow, Some(grant));
+            match state
+                .runs()
+                .consume_portal_grant(&session.run_id, &grant.grant_id, &requested)
+                .map_err(database_error)?
+            {
+                GrantConsumption::Consumed {
+                    remaining,
+                    requested,
+                } => {
+                    state.broadcast_event(*requested);
+                    consumed = grant.clone();
+                    consumed.uses_left = Some(remaining);
+                    Route::Allow(&consumed)
+                }
+                GrantConsumption::Unavailable => Route::Ask,
+                GrantConsumption::Revoked => Route::Revoked(grant),
+                GrantConsumption::RunEnded => return Err(not_found()),
+            }
+        }
+        other => other,
+    };
+    match route {
+        Route::Allow(grant) => {
+            let completion = begin_open(state, session, &request_id, &url, Some(grant)).await?;
             drop(gate);
             completion
                 .await
                 .map_err(|_| error(-32000, "opener_task_failed"))?
         }
         Route::Deny(grant) | Route::Revoked(grant) => {
-            let revoked = grant.revoked_at_ms.is_some();
+            let revoked = matches!(route, Route::Revoked(_));
             session.requested(state, &request_id, &target, PortalRoute::Deny, Some(grant))?;
             session.decided(
                 state,
@@ -1088,19 +1148,12 @@ async fn begin_open(
     session: &Session,
     id: &str,
     url: &ValidUrl,
-    grant: Option<Grant>,
+    grant: Option<&Grant>,
 ) -> RpcResult<JoinHandle<InvokeResult>> {
     let by = match grant.as_ref().map(|g| &g.origin) {
         Some(GrantOrigin::Template { .. }) => PortalDecidedBy::Template,
         Some(GrantOrigin::User) => PortalDecidedBy::Grant,
         None => PortalDecidedBy::ControlPlane,
-    };
-    let exhausted = if let Some(mut grant) = grant {
-        let remaining = grant.uses_left.as_mut().expect("eligible allow grant");
-        *remaining -= 1;
-        Some(grant)
-    } else {
-        None
     };
     if session.end_ms.is_some_and(|end| now_ms() >= end) {
         session.decided(
@@ -1112,7 +1165,7 @@ async fn begin_open(
         );
         return Err(not_found());
     }
-    if exhausted.is_none() {
+    if grant.is_none() {
         refresh_guard(state, session, url, None).inspect_err(|_| {
             session.decided(
                 state,
@@ -1142,19 +1195,20 @@ async fn begin_open(
         );
         return Err(crate::isolation::panic_error());
     }
-    if !state
-        .runs()
-        .write_portal_grants(Some(&session.run_id), exhausted.as_slice())
-        .map_err(database_error)
-        .inspect_err(|_| {
-            session.decided(
-                state,
-                id,
-                PortalDecision::Denied,
-                PortalDecidedBy::Policy,
-                false,
-            );
-        })?
+    if grant.is_none()
+        && !state
+            .runs()
+            .write_portal_grants(Some(&session.run_id), &[])
+            .map_err(database_error)
+            .inspect_err(|_| {
+                session.decided(
+                    state,
+                    id,
+                    PortalDecision::Denied,
+                    PortalDecidedBy::Policy,
+                    false,
+                );
+            })?
     {
         session.decided(
             state,
@@ -1226,10 +1280,7 @@ async fn begin_open(
             .take();
         rendezvous(hook).await;
     }
-    if let Some(grant) = exhausted
-        .as_ref()
-        .filter(|grant| grant.uses_left == Some(0))
-    {
+    if let Some(grant) = grant.as_ref().filter(|grant| grant.uses_left == Some(0)) {
         if session
             .grant_event(state, grant, GrantChange::Exhausted)
             .is_err()
@@ -1238,7 +1289,7 @@ async fn begin_open(
         }
     }
     if !latched {
-        let decision = match (&child, exhausted.is_some()) {
+        let decision = match (&child, grant.is_some()) {
             (Ok(_), true) => PortalDecision::AutoAllowed,
             (Ok(_), false) => PortalDecision::Allowed,
             (Err(_), _) => PortalDecision::Denied,

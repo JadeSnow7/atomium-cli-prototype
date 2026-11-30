@@ -116,7 +116,9 @@ PresenceProof {
 - 门户通道提供 `portals.grants_self` 与 `portals.invoke`。`url.open` 请求的 `action` 形如 `{"portal":"url.open","params":{"url":"https://example.com/"}}`。门户身份取自监听器，额外字段返回 `-32602`。
 - 控制面新增 `grants.list/create/revoke` 与 `portals.pending/decide`。Grant 授权只作用于正在运行的会话，`portals.decide` 支持 `allow_once` 和 `deny`。待批请求用 `preq-` 前缀，120 秒后过期，重启清空。
 - `daemon.capabilities.methods` 只列控制面方法。`portals.grants_self` 与 `portals.invoke` 仅在门户通道可调用，控制面返回 `-32601`。门户就绪时通过 `portals: ["url.open"]` 宣告。路径超限、目录不安全或缺少门户客户端时通过 `backend.notes` 报告原因。建立失败返回 `-32003`，`data.kind` 为 `portal_path_too_long` 或 `portal_dir_insecure`。
-- 门户策略拒绝返回 `-32014`，`data.kind` 为 `policy_denied`、`credential_in_url` 或 `rate_limited`。Deny 按精确 host 和路径段前缀匹配，忽略 query、fragment 与路径编码标记。同一会话中显式撤销的 Allow 也按此范围匹配，命中后返回 `-32015`（`grant_revoked`）。生效的 Allow 继续校验路径编码、允许参数、固定值和 fragment。已弃用的 `HostKeychainSlot` 会话以 `digest_only` 启动，按 E-34 拒绝 `url.open` 并返回 `-32014 policy_denied`，审计仅记录原因码。
+- 门户策略拒绝返回 `-32014`，`data.kind` 为 `policy_denied`、`credential_in_url`、`credential_in_grant` 或 `rate_limited`。Deny 按精确 host 和路径段前缀匹配，忽略 query、fragment 与路径编码标记。同一会话中显式撤销的 Allow 也按此范围匹配，命中后返回 `-32015`（`grant_revoked`）。生效的 Allow 校验路径编码、允许参数及固定值。带 fragment 的 URL 即使匹配 `allow_fragment = true` 的 Grant 也转 Ask。消费事务复核到期时间和剩余次数，已到期或耗尽时转 Ask。已弃用的 `HostKeychainSlot` 会话以 `digest_only` 启动，按 E-34 拒绝 `url.open` 并返回 `-32014 policy_denied`，审计仅记录原因码。
+- `grants.create` 写入前检查目标会话与宿主上游的已知凭据。scope 的 host、路径、允许键、固定键或固定值命中原始或一次百分号解码的凭据时，返回 `-32014 credential_in_grant`，审计只记录 `portal_credential_in_grant` 和原因码。
+- `runs.start` 将进程身份与 Running 状态一并提交。子进程先结束时返回已持久化的终态记录；启动持久化失败时等待进程回收与清理核验，再返回 `-32000`。
 - `events.push` 新增 `portal_requested`、`portal_decided` 和 `grant_changed`。完整 URL 用于内存裁决及已授权 opener，持久审计记录脱敏的 `UrlTarget`，其中 `url_digest` 格式为 `sha256:<64 位小写十六进制>`。
 
 ## 5. v2 规划类型草案（随 Phase 1–4 验证落地）

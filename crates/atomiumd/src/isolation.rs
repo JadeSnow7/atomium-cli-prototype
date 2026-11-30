@@ -701,6 +701,18 @@ mod tests {
         let mut cache = passing(at).await;
         cache.key = key(&state).await.unwrap();
         *state.isolation.cache.write().unwrap() = Some(cache);
+        for mode in [LaunchMode::Terminal, LaunchMode::Unknown] {
+            let matrix = matrix_with_mode(&state, mode).await.unwrap();
+            assert!(matches!(
+                matrix
+                    .items
+                    .iter()
+                    .find(|item| item.item_id == "tcc")
+                    .unwrap()
+                    .status,
+                PrivacyStatus::HostVisible
+            ));
+        }
         let matrix = matrix_with_mode(&state, LaunchMode::LaunchAgent)
             .await
             .unwrap();

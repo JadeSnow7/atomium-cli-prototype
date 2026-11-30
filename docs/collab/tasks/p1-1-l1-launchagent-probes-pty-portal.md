@@ -336,7 +336,7 @@ enum PortalKind { #[serde(rename = "url.open")] UrlOpen }      // 后续插件�
 enum GrantMode  { Allow, Ask, Deny }
 #[serde(tag = "portal")]
 enum GrantScope { #[serde(rename = "url.open")] UrlOpen { host: String, path_prefix: String, query: UrlQueryPolicy } }
-struct UrlQueryPolicy { allowed_keys: Vec<String>, pinned: Vec<QueryPin>, allow_fragment: bool /* 默认 false */ }
+struct UrlQueryPolicy { allowed_keys: Vec<String>, pinned: Vec<QueryPin>, allow_fragment: bool /* 默认 false；保留线格式，带 fragment 一律不自动放行 */ }
 struct QueryPin { key: String, value: String }  // 只允许固定公开参数（如 client_id、response_type）
                                                 // 键名命中 code/state/token/code_challenge/nonce/*secret*/*password*
                                                 // 时返回 -32602
@@ -377,8 +377,8 @@ GrantChanged    { grant_id, session_id, change: created | revoked | exhausted | 
 
 **错误码**：沿用 protocol-v2 §7：
 - `-32602`：参数非法。
-- `-32014`：策略拒绝。`data.kind` 取 `policy_denied`、`rate_limited` 或 `credential_in_url`（O-8）。
-- `-32015`：授权过期、次数用尽或被显式撤销。显式撤销时 `data.kind = "grant_revoked"`，见 E-23。
+- `-32014`：策略拒绝。`data.kind` 取 `policy_denied`、`rate_limited`、`credential_in_url` 或 `credential_in_grant`（O-8）。控制面创建 Grant 前检查 scope 所有字符串字段的原始与一次百分号解码形态，命中只记 `portal_credential_in_grant` 和原因码。
+- `-32015`：显式撤销的 Allow 命中时 `data.kind = "grant_revoked"`，见 E-23。消费事务内复核发现自然到期或次数用尽时转 Ask。
 - `-32004`：请求已不存在。
 - `-32003`：门户无法安全建立。`data.kind` 取 `portal_path_too_long` 或 `portal_dir_insecure`。
 - `-32002`：熔断锁存（`panic_latched`）。
@@ -475,7 +475,7 @@ struct SessionStartRequest {               // 线格式完全扁平；Serde 不�
 - **主机**：大小写归一后精确相等。禁止通配符，也不做子域继承。
 - **路径**：对规范化路径按**段边界**做前缀匹配（`/oauth/` 不能匹配 `/oauthx`）。路径中含 `%2f`、`%5c`、`%2e` 时，一律不自动放行。
 - **query**：出现的键必须全部在 `allowed_keys` 中，`pinned` 中的键必须存在且值完全相等。重复键视为不匹配。
-- **fragment**：默认不允许。
+- **fragment**：带 fragment 的 URL 转 Ask，包括存量与新建 Grant 显式设置 `allow_fragment = true` 的情况。
 - 只要有一条不满足，结果都是**降级为 Ask**，不会变成拒绝。只有 B.1 的硬性守卫失败才是拒绝。
 - **多条 Grant 的优先级**（E-22）：同一个请求可能命中本会话的多条 Grant，按以下顺序处理：
   1. 有效的 `Deny`：拒绝，返回 `-32014`（`policy_denied`）。
@@ -564,7 +564,7 @@ struct SessionStartRequest {               // 线格式完全扁平；Serde 不�
 #### C.1 macOS `SUN_LEN`（`sun_path` 共 104 字节，含末尾 NUL，可用 103 字节）
 
 - **已计算的事实**：在本机，按原文的布局 `runs_dir/<run_id>/portal.sock` 得到的规范化路径是 `/private/var/folders/…/T/runs/run-<36 位 UUID>/portal.sock`，共 **114 字节**；不规范化的 `/var/…` 形式也有 106 字节。**两者都超出上限**，所以原文的布局不可行。
-- **A1 决定的布局**：`<runs_dir>/p/<12 位随机十六进制>.s`。E4 实测（r5 修正，原估算 72/96 少算 1 字节）：本机默认 `/var` 形式 **70 字节**，规范化 `/private/var` 形式 **78 字节**；LaunchAgent 路径下，8 字符用户名为 **73 字节**，macOS 32 字符长用户名（`/Users/<32>/Library/Application Support/Atomium/runs/p/<12hex>.s`）为 **97 字节**，均 **≤ 103 字节**；同目录临时名 `.sXXXXXX` 的路径各短 6 字节（64 / 72 / 67 / 91 字节）。
+- **A1 决定的布局**：`<runs_dir>/p/<12 位随机十六进制>.s`。E4 实测（r5 修正，原估算 72/96 少算 1 字节）：本机默认 `/var` 形式 **70 字节**，规范化 `/private/var` 形式 **78 字节**；LaunchAgent 路径下，8 字符用户名为 **73 字节**，macOS 32 字符长用户名（`<该用户主目录>/Library/Application Support/Atomium/runs/p/<12hex>.s`）为 **97 字节**，均 **≤ 103 字节**；同目录临时名 `.sXXXXXX` 的路径各短 6 字节（64 / 72 / 67 / 91 字节）。
   - `p/` 目录权限为 `0700`，属主是 daemon 的 UID。
   - Box 只有对**自己那一个 socket 的精确路径**发起 unix-socket 出站连接的权限，对 `p/` 目录本身没有 `file-read-data`（`readdir`）权限，看不到其他会话的 socket（如遍历需要，仅验证是否只需 `file-read-metadata`，见 E1）。
   - SBPL 中使用规范化路径，即 `/private/var/...`。

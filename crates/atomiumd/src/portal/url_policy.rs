@@ -83,7 +83,7 @@ impl ValidUrl {
                 || path
                     .strip_prefix(path_prefix)
                     .is_some_and(|suffix| path_prefix.ends_with('/') || suffix.starts_with('/')))
-            || (!query.allow_fragment && self.canonical.fragment().is_some())
+            || self.canonical.fragment().is_some()
         {
             return false;
         }
