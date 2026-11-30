@@ -48,6 +48,7 @@ fn caller_env_key_allowed(key: &str) -> bool {
             | "TMPDIR"
             | "XDG_CACHE_HOME"
             | "PATH"
+            | "BROWSER"
             | "TZ"
             | "LANG"
             | "LC_ALL"
@@ -181,19 +182,38 @@ pub(crate) async fn handle_runs_start(
     state.preflight_runs.lock().await.remove(&run_id);
     state.pending_runs.lock().await.remove(&run_id);
     done.send_replace(true);
-    if result.is_err()
-        && (*cancel.borrow()
-            || state
-                .panic_latched
-                .load(std::sync::atomic::Ordering::SeqCst))
-    {
-        return Err(crate::isolation::panic_error());
+    match result {
+        Err(StartError::BeforeSpawn(_))
+            if *cancel.borrow()
+                || state
+                    .panic_latched
+                    .load(std::sync::atomic::Ordering::SeqCst) =>
+        {
+            Err(crate::isolation::panic_error())
+        }
+        Err(StartError::BeforeSpawn(error)) => Err(error),
+        Err(StartError::AfterSpawn(reason)) => Err((-32000, reason.into(), None)),
+        Ok(record) => Ok(record),
     }
-    result.map_err(|(code, message)| {
+}
+
+enum StartError {
+    BeforeSpawn(crate::rpc::RpcErr),
+    AfterSpawn(&'static str),
+}
+
+impl From<(i32, String)> for StartError {
+    fn from((code, message): (i32, String)) -> Self {
         let data =
             (code == -32003).then(|| serde_json::json!({"kind":"isolation_policy_unloadable"}));
-        (code, message, data)
-    })
+        Self::BeforeSpawn((code, message, data))
+    }
+}
+
+impl From<crate::rpc::RpcErr> for StartError {
+    fn from(error: crate::rpc::RpcErr) -> Self {
+        Self::BeforeSpawn(error)
+    }
 }
 
 async fn start_after_probes(
@@ -201,8 +221,16 @@ async fn start_after_probes(
     req: RunStartRequest,
     run_id: &str,
     control: crate::state::PendingRunControl,
-) -> std::result::Result<RunRecord, (i32, String)> {
+) -> std::result::Result<RunRecord, StartError> {
     validate_run_request_security(&req)?;
+    crate::portal::portal_parent(&state.runs_dir)?;
+    let policy = state
+        .portals
+        .shim
+        .as_ref()
+        .map(|shim| shim.policy(&state.runs_dir))
+        .transpose()?;
+    let session_id = format!("ses-{}", uuid::Uuid::now_v7());
 
     let _ = state
         .leases
@@ -222,7 +250,8 @@ async fn start_after_probes(
                 "profile {} is not active (state={:?})",
                 profile.id, profile.state
             ),
-        ));
+        )
+            .into());
     }
 
     // Isolation is decided by the daemon, never by the RPC caller.
@@ -277,6 +306,7 @@ async fn start_after_probes(
             program: req.program.clone(),
             args: req.args.clone(),
             extra_env: vec![],
+            portal: policy.clone(),
             allowed_proxy_port: Some(
                 reserved_listener
                     .local_addr()
@@ -311,7 +341,7 @@ async fn start_after_probes(
                 .panic_latched
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
-                return Err((-32002, "panic_latched".into()));
+                return Err((-32002, "panic_latched".into()).into());
             }
             state
                 .preflight_runs
@@ -339,7 +369,7 @@ async fn start_after_probes(
             result = fixture.wait() => result.map_err(|_|(-32003,"isolation_policy_unloadable".into()))?,
             _ = pending_cancel.changed() => {
                 fixture.cancel_and_reap().await.map_err(|e|(-32000,e.to_string()))?;
-                return Err((-32002,"panic_latched".into()));
+                return Err((-32002,"panic_latched".into()).into());
             }
         };
         tracing::debug!(
@@ -355,7 +385,7 @@ async fn start_after_probes(
                 .panic_latched
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
-            return Err((-32002, "panic_latched".into()));
+            return Err((-32002, "panic_latched".into()).into());
         }
         state
             .pending_runs
@@ -363,6 +393,11 @@ async fn start_after_probes(
             .await
             .insert(run_id.clone(), control.clone());
     }
+
+    let bound_portal = policy
+        .as_ref()
+        .map(crate::portal::BoundPortal::bind)
+        .transpose()?;
 
     // 1. Atomically acquire multi-resource leases (Profile OAuth Exclusive / credential Shared).
     let mut lease_reqs = Vec::new();
@@ -405,7 +440,7 @@ async fn start_after_probes(
 
     if *pending_cancel.borrow() {
         let _ = state.leases.release_all(&run_id);
-        return Err((-32002, "daemon panic latched".into()));
+        return Err((-32002, "daemon panic latched".into()).into());
     }
     // From here on, any early failure MUST release leases and clean up run_dir.
     let run_dir = state.runs_dir.join(&run_id);
@@ -511,14 +546,14 @@ async fn start_after_probes(
         Err(e) => {
             let _ = runtime_backend.cleanup_run_env(&run_dir);
             let _ = state.leases.release_all(&run_id);
-            return Err((-32000, format!("failed to prepare run: {e}")));
+            return Err((-32000, format!("failed to prepare run: {e}")).into());
         }
     };
 
     if *pending_cancel.borrow() {
         let _ = runtime_backend.cleanup_run_env(&run_dir);
         let _ = state.leases.release_all(&run_id);
-        return Err((-32002, "daemon panic latched".into()));
+        return Err((-32002, "daemon panic latched".into()).into());
     }
     // 3. Start per-run Fail-Closed Egress Proxy.
     let ephemeral_token = random_ephemeral_token();
@@ -531,7 +566,7 @@ async fn start_after_probes(
             Err(e) => {
                 let _ = runtime_backend.cleanup_run_env(&run_dir);
                 let _ = state.leases.release_all(&run_id);
-                return Err((-32000, format!("failed to start egress proxy: {e}")));
+                return Err((-32000, format!("failed to start egress proxy: {e}")).into());
             }
         };
 
@@ -541,6 +576,7 @@ async fn start_after_probes(
     // 4. Persist Prepared RunRecord & emit Prepared event.
     let created_at_ms = now_ms();
     let mut record = RunRecord {
+        session_id: Some(session_id.clone()),
         run_id: run_id.clone(),
         profile_id: profile.id.clone(),
         agent_kind: profile.agent_kind.clone(),
@@ -560,7 +596,7 @@ async fn start_after_probes(
         drop(proxy_handle.revoke());
         let _ = runtime_backend.cleanup_run_env(&run_dir);
         let _ = state.leases.release_all(&run_id);
-        return Err((-32000, e.to_string()));
+        return Err((-32000, e.to_string()).into());
     }
     let _ = state.emit_event(
         &run_id,
@@ -601,7 +637,12 @@ async fn start_after_probes(
     let canon_ws = canon_env.workspace_dir.clone();
     let run_home = run_env.run_home_dir.clone();
 
+    if let (Some(shim), Some(policy)) = (&state.portals.shim, &policy) {
+        shim.inject(&policy.socket, &mut extra_env);
+    }
+
     let spawn_spec = RuntimeSpawnSpec {
+        portal: policy,
         env: run_env,
         program: req.program.clone(),
         args: req.args.clone(),
@@ -656,7 +697,7 @@ async fn start_after_probes(
         record.updated_at_ms = now_ms();
         let terminal = crate::panic_control::finish_record(state, &record, false).await;
         control.terminal.send_replace(Some(terminal));
-        return Err((-32002, "panic_latched".into()));
+        return Err((-32002, "panic_latched".into()).into());
     }
     state.pending_runs.lock().await.remove(&run_id);
     let (cancel_tx, mut cancel_rx) = watch::channel::<Option<String>>(None);
@@ -685,7 +726,7 @@ async fn start_after_probes(
                     reason: record.reason.clone(),
                 },
             );
-            return Err((-32000, format!("failed to spawn process: {e}")));
+            return Err((-32000, format!("failed to spawn process: {e}")).into());
         }
     };
 
@@ -694,7 +735,8 @@ async fn start_after_probes(
         active.insert(
             run_id.clone(),
             ActiveRunControl {
-                cancel_tx,
+                cancel_in_progress: false,
+                cancel_tx: cancel_tx.clone(),
                 egress_handle: egress_slot.clone(),
                 done_notify: done_notify.clone(),
                 terminal: active_terminal.clone(),
@@ -705,22 +747,38 @@ async fn start_after_probes(
 
     drop(spawn_guard);
 
-    // 6. Persist child process group (for crash recovery) and transition to Running.
-    let child_pgid = spawned.pgid;
-    if let Some(pgid) = child_pgid {
-        let proc_start = process_start_time(pgid).unwrap_or(0);
-        let _ = state.runs.set_child_process(&run_id, pgid, proc_start);
+    let projected_relative_path = match &projection {
+        CredentialProjection::IsolatedFile {
+            relative_home_path, ..
+        } => Some(relative_home_path.clone()),
+        _ => None,
+    };
+    let log_redactor = Arc::new(std::sync::Mutex::new(RunLogRedactor::new(
+        secret_redactor,
+        matches!(&projection, CredentialProjection::HostKeychainSlot { .. }),
+    )));
+    if let Some(bound) = bound_portal {
+        crate::portal::publish(
+            state,
+            &run_id,
+            &session_id,
+            req.timeout_ms.map(|ms| now_ms().saturating_add(ms)),
+            bound,
+            crate::portal::PortalCredentials {
+                redactor: log_redactor.clone(),
+                home: run_home.clone(),
+                projection: projected_relative_path.clone(),
+            },
+            &profile,
+        )
+        .await;
     }
+
+    let child_pgid = spawned.pgid;
     record.status = TaskStatus::Running;
     record.updated_at_ms = now_ms();
-    let _ = state.runs.upsert(&record);
-    let _ = state.emit_event(
-        &run_id,
-        &TaskEventPayload::StatusChanged {
-            status: TaskStatus::Running,
-            reason: None,
-        },
-    );
+    let mut terminal_rx = active_terminal.subscribe();
+    let startup_terminal_rx = active_terminal.subscribe();
 
     // 7. Spawn background supervisor task (stdout/stderr streaming, lease heartbeat, cancellation,
     //    token refresh atomic write-back, directory cleanup verification, lease release).
@@ -733,16 +791,6 @@ async fn start_after_probes(
 
     tokio::spawn(async move {
         let _run_slot_permit = run_slot_permit;
-        let projected_relative_path = match &projection {
-            CredentialProjection::IsolatedFile {
-                relative_home_path, ..
-            } => Some(relative_home_path.clone()),
-            _ => None,
-        };
-        let log_redactor = Arc::new(std::sync::Mutex::new(RunLogRedactor::new(
-            secret_redactor,
-            matches!(&projection, CredentialProjection::HostKeychainSlot { .. }),
-        )));
         let stdout_task = spawned.child.stdout.take().map(|out| {
             let st = sup_state.clone();
             let rid = sup_run_id.clone();
@@ -851,6 +899,7 @@ async fn start_after_probes(
                 // The leader may exit while background descendants keep running. A completed
                 // run must not leave live isolated processes behind, so terminate the rest of
                 // the process group before write-back, cleanup verification, and lease release.
+                crate::portal::close(&sup_state, Some(&sup_run_id), atomium_protocol::PortalDecidedBy::ControlPlane).await;
                 sup_backend.terminate(&mut spawned).await;
             }
             _ = cancel_rx.changed() => {
@@ -863,7 +912,10 @@ async fn start_after_probes(
                 if cancelled_reason.as_deref() == Some("daemon_panic") {
                     processes_verified=atomium_runtime::process::terminate_for_panic(&mut spawned).await;
                 } else {
+                    crate::portal::close(&sup_state, Some(&sup_run_id), atomium_protocol::PortalDecidedBy::ControlPlane).await;
                     sup_backend.terminate(&mut spawned).await;
+                    processes_verified = spawned.pgid.is_none_or(|pgid| !atomium_runtime::process::process_group_alive(pgid))
+                        && matches!(spawned.child.try_wait(), Ok(Some(_)));
                 }
             }
             _ = &mut timeout_fut => {
@@ -878,6 +930,7 @@ async fn start_after_probes(
                         reason: cancelled_reason.clone(),
                     },
                 );
+                crate::portal::close(&sup_state, Some(&sup_run_id), atomium_protocol::PortalDecidedBy::ControlPlane).await;
                 sup_backend.terminate(&mut spawned).await;
             }
         }
@@ -1087,11 +1140,8 @@ async fn start_after_probes(
             done_notify.notify_waiters();
             return;
         }
-        let cleanup_verified = sup_backend.cleanup_run_env(&run_dir);
-        let _ = sup_state.runs.clear_child_process(&sup_run_id);
-
-        // Release all leases after child has exited and directory cleanup completed.
-        let _ = sup_state.leases.release_all(&sup_run_id);
+        let dir_cleaned = sup_backend.cleanup_run_env(&run_dir);
+        let cleanup_verified = dir_cleaned && processes_verified;
 
         sup_record.exit_code = exit_code;
         sup_record.cleanup_verified = cleanup_verified;
@@ -1099,7 +1149,14 @@ async fn start_after_probes(
 
         if !cleanup_verified {
             sup_record.status = TaskStatus::CleanupUnverified;
-            sup_record.reason = Some("run_dir_cleanup_failed".into());
+            sup_record.reason = Some(
+                if processes_verified {
+                    "run_dir_cleanup_failed"
+                } else {
+                    "process_cleanup_unverified"
+                }
+                .into(),
+            );
         } else if let Some(reason) = cancelled_reason {
             sup_record.status = TaskStatus::Stopped;
             sup_record.reason = Some(reason);
@@ -1111,21 +1168,92 @@ async fn start_after_probes(
             sup_record.reason = Some(format!("exited_with_code_{:?}", exit_code));
         }
 
-        let _ = sup_state.runs.upsert(&sup_record);
-        let _ = sup_state.emit_event(
-            &sup_run_id,
-            &TaskEventPayload::StatusChanged {
-                status: sup_record.status.clone(),
-                reason: sup_record.reason.clone(),
-            },
-        );
-
+        match sup_state.runs.finish_run(&sup_record, processes_verified) {
+            Ok(event) => sup_state.broadcast_event(event),
+            Err(_) => {
+                tracing::error!(run_id = %sup_run_id, "terminal run persistence failed");
+                sup_record.status = TaskStatus::CleanupUnverified;
+                sup_record.cleanup_verified = false;
+            }
+        }
         active_terminal.send_replace(Some(sup_record));
         sup_state.active_runs.lock().await.remove(&sup_run_id);
         done_notify.notify_waiters();
     });
 
-    Ok(record)
+    #[cfg(test)]
+    if let Some((entered, resume)) = state.after_spawn_hook.lock().await.take() {
+        entered.notify_one();
+        resume.notified().await;
+    }
+
+    // A stopped run may already own the terminal state while the database writer queues.
+    let startup_state = state.clone();
+    let startup_record = record.clone();
+    let persisted = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let interrupted = || {
+            startup_state
+                .panic_latched
+                .load(std::sync::atomic::Ordering::SeqCst)
+                || startup_terminal_rx.borrow().is_some()
+        };
+        if interrupted() {
+            return Ok(false);
+        }
+        let identity = child_pgid.map(|pid| (pid, process_start_time(pid).unwrap_or(0)));
+        let event = startup_state
+            .runs
+            .mark_running(&startup_record, identity, interrupted)?;
+        if let Some(event) = event {
+            startup_state.broadcast_event(event);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .await;
+    let write_failed = !matches!(persisted, Ok(Ok(_)));
+    if write_failed {
+        cancel_tx.send_if_modified(|reason| {
+            if reason.is_some() {
+                return false;
+            }
+            *reason = Some("startup_persistence_failed".into());
+            true
+        });
+    }
+    if matches!(persisted, Ok(Ok(true)))
+        && terminal_rx.borrow().is_none()
+        && !state
+            .panic_latched
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Ok(record);
+    }
+    terminal_rx
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| StartError::AfterSpawn("startup_cleanup_unverified"))?;
+    let stored = state
+        .runs
+        .get(&run_id)
+        .map_err(|_| StartError::AfterSpawn("terminal_record_unavailable"))?
+        .filter(|record| {
+            matches!(
+                record.status,
+                TaskStatus::Stopped | TaskStatus::Completed | TaskStatus::CleanupUnverified
+            )
+        })
+        .ok_or(StartError::AfterSpawn("terminal_record_unavailable"))?;
+    if write_failed {
+        let reason = if stored.cleanup_verified {
+            "startup_persistence_failed"
+        } else {
+            "startup_cleanup_unverified"
+        };
+        return Err(StartError::AfterSpawn(reason));
+    }
+    Ok(stored)
 }
 
 pub(crate) async fn handle_runs_cancel(
@@ -1135,8 +1263,9 @@ pub(crate) async fn handle_runs_cancel(
     let reason = req.reason.unwrap_or_else(|| "cancelled_by_user".into());
 
     let control = {
-        let active = state.active_runs.lock().await;
-        active.get(&req.run_id).map(|c| {
+        let mut active = state.active_runs.lock().await;
+        active.get_mut(&req.run_id).map(|c| {
+            c.cancel_in_progress = true;
             (
                 c.egress_handle.clone(),
                 c.cancel_tx.clone(),
@@ -1150,6 +1279,13 @@ pub(crate) async fn handle_runs_cancel(
         if let Some(handle) = egress_slot.lock().await.take() {
             drop(handle.revoke());
         }
+
+        crate::portal::close(
+            state,
+            Some(&req.run_id),
+            atomium_protocol::PortalDecidedBy::ControlPlane,
+        )
+        .await;
 
         // 2. Mark status as Revoking & emit StatusChanged event.
         if let Ok(Some(mut rec)) = state.runs.get(&req.run_id) {

@@ -277,6 +277,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "libc",
+ "percent-encoding",
  "rand",
  "regex",
  "serde",
@@ -284,6 +285,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

@@ -243,7 +243,10 @@ fn doctor_emits_capabilities_and_evidence_on_macos() {
     let ev_raw = std::fs::read(out_dir.join("evidence.json")).expect("read evidence.json");
     let evidences: Vec<ProbeEvidence> =
         serde_json::from_slice(&ev_raw).expect("parse Vec<ProbeEvidence>");
-    assert_eq!(evidences.len(), 7);
+    assert_eq!(
+        evidences.len(),
+        atomium_runtime::probes::MANDATORY_PROBE_IDS.len()
+    );
     assert!(evidences
         .iter()
         .all(|e| e.mandatory == Some(true) && e.evidence_at_ms.is_some()));

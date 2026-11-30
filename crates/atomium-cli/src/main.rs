@@ -45,6 +45,18 @@ enum Commands {
         #[arg(long, global = true)]
         socket: Option<PathBuf>,
     },
+    Grant {
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        action: GrantCommands,
+    },
+    Portal {
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        action: PortalCommands,
+    },
     Capabilities {
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -95,6 +107,71 @@ enum Commands {
         #[command(subcommand)]
         action: ApprovalCommands,
     },
+}
+
+#[derive(Subcommand)]
+enum GrantCommands {
+    List {
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    Create {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        path_prefix: String,
+        #[arg(long, value_enum)]
+        mode: GrantModeArg,
+        #[arg(long)]
+        expires_at_ms: Option<i64>,
+        #[arg(long)]
+        uses_left: Option<u32>,
+        #[arg(long)]
+        allowed_key: Vec<String>,
+        #[arg(long, value_parser = query_pin)]
+        pin: Vec<atomium_protocol::QueryPin>,
+        #[arg(long)]
+        allow_fragment: bool,
+    },
+    Revoke {
+        grant_id: String,
+    },
+}
+
+fn query_pin(value: &str) -> Result<atomium_protocol::QueryPin, &'static str> {
+    let (key, value) = value.split_once('=').ok_or("pin must use KEY=VALUE")?;
+    Ok(atomium_protocol::QueryPin {
+        key: key.into(),
+        value: value.into(),
+    })
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GrantModeArg {
+    Allow,
+    Ask,
+    Deny,
+}
+
+#[derive(Subcommand)]
+enum PortalCommands {
+    Pending {
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    Decide {
+        request_id: String,
+        #[arg(value_enum)]
+        decision: PortalDecisionArg,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PortalDecisionArg {
+    AllowOnce,
+    Deny,
 }
 
 #[derive(Subcommand)]
@@ -473,6 +550,75 @@ async fn main() -> Result<()> {
             let sock = resolve_socket_path(socket);
             let resp = rpc_call(&sock, method, params).await?;
             println!("{}", serde_json::to_string(&resp)?);
+        }
+        Commands::Grant { socket, action } => {
+            use atomium_protocol::{
+                GrantCreateRequest, GrantMode, GrantScope, PortalKind, UrlQueryPolicy,
+            };
+            let (method, params) = match action {
+                GrantCommands::List { session_id } => (
+                    "grants.list",
+                    serde_json::json!({ "session_id": session_id }),
+                ),
+                GrantCommands::Create {
+                    session_id,
+                    host,
+                    path_prefix,
+                    mode,
+                    expires_at_ms,
+                    uses_left,
+                    allowed_key,
+                    pin,
+                    allow_fragment,
+                } => (
+                    "grants.create",
+                    serde_json::to_value(GrantCreateRequest {
+                        session_id,
+                        portal: PortalKind::UrlOpen,
+                        scope: GrantScope::UrlOpen {
+                            host,
+                            path_prefix,
+                            query: UrlQueryPolicy {
+                                allowed_keys: allowed_key,
+                                pinned: pin,
+                                allow_fragment,
+                            },
+                        },
+                        mode: match mode {
+                            GrantModeArg::Allow => GrantMode::Allow,
+                            GrantModeArg::Ask => GrantMode::Ask,
+                            GrantModeArg::Deny => GrantMode::Deny,
+                        },
+                        expires_at_ms,
+                        uses_left,
+                    })?,
+                ),
+                GrantCommands::Revoke { grant_id } => {
+                    ("grants.revoke", serde_json::json!({ "grant_id": grant_id }))
+                }
+            };
+            let result = rpc_call_expect_ok(&resolve_socket_path(socket), method, params).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Commands::Portal { socket, action } => {
+            let (method, params) = match action {
+                PortalCommands::Pending { session_id } => (
+                    "portals.pending",
+                    serde_json::json!({ "session_id": session_id }),
+                ),
+                PortalCommands::Decide {
+                    request_id,
+                    decision,
+                } => (
+                    "portals.decide",
+                    serde_json::json!({ "request_id": request_id, "decision": match decision {
+                        PortalDecisionArg::AllowOnce => "allow_once",
+                        PortalDecisionArg::Deny => "deny",
+                    }}),
+                ),
+            };
+            let result = rpc_call_expect_ok(&resolve_socket_path(socket), method, params).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Commands::Capabilities { socket } => {
             let result = rpc_call_expect_ok(

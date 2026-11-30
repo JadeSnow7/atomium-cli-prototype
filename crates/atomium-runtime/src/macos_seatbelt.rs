@@ -26,6 +26,12 @@ impl KeychainPolicy {
 }
 
 #[derive(Debug, Clone)]
+pub struct PortalPolicy {
+    pub socket: PathBuf,
+    pub executables: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SeatbeltConfig {
     pub workspace_dir: PathBuf,
     pub run_home_dir: PathBuf,
@@ -33,6 +39,7 @@ pub struct SeatbeltConfig {
     pub run_cache_dir: PathBuf,
     /// 若为 Some(port)，仅放行 127.0.0.1:<port>；为 None 则完全断网
     pub allowed_proxy_port: Option<u16>,
+    pub portal: Option<PortalPolicy>,
     /// Keychain 默认阻断；仅已弃用的 HostKeychainSlot 兼容模式显式放行
     pub keychain_policy: KeychainPolicy,
     /// 手动设置的时区；None 表示跟随本机（不注入 TZ）
@@ -68,6 +75,11 @@ pub fn render_sbpl_with_extra_read_paths(
     {
         ancestors.extend(path.ancestors().skip(1).map(Path::to_path_buf));
     }
+    if let Some(portal) = &cfg.portal {
+        for path in std::iter::once(&portal.socket).chain(&portal.executables) {
+            ancestors.extend(path.ancestors().skip(1).map(Path::to_path_buf));
+        }
+    }
     ancestors.extend(["/var", "/tmp", "/etc"].into_iter().map(PathBuf::from));
     let mut ancestor_metadata =
         String::from("; 隔离路径祖先仅开放元数据\n(allow file-read-metadata\n");
@@ -100,6 +112,20 @@ pub fn render_sbpl_with_extra_read_paths(
         Some(port) => format!("(allow network-outbound (remote tcp \"localhost:{port}\"))"),
         None => "; network completely disabled (mode A)".to_string(),
     };
+
+    let mut portal_network = String::new();
+    let mut portal_files = String::new();
+    if let Some(portal) = &cfg.portal {
+        let socket = escape_sbpl(&portal.socket);
+        portal_network =
+            format!("(allow network-outbound (remote unix-socket (path-literal \"{socket}\")))");
+        for executable in &portal.executables {
+            let path = escape_sbpl(executable);
+            portal_files.push_str(&format!(
+                "(allow file-read* file-map-executable process-exec (literal \"{path}\"))\n"
+            ));
+        }
+    }
 
     let keychain_rule = match cfg.keychain_policy {
         KeychainPolicy::Deny => {
@@ -219,6 +245,7 @@ pub fn render_sbpl_with_extra_read_paths(
 )
 (allow file-write* (literal "/dev/null"))
 {extra_read_rule}
+{portal_files}
 ; 仅允许读写当前任务的隔离目录
 (allow file-read* file-write*
     (subpath "{ws}")
@@ -244,6 +271,7 @@ pub fn render_sbpl_with_extra_read_paths(
 ; 网络默认全部拒绝，仅放行单端口 Egress Gateway（若有）
 (deny network*)
 {net_rule}
+{portal_network}
 "#
     )
 }
@@ -352,6 +380,7 @@ impl RuntimeBackend for MacOsSeatbeltBackend {
             run_tmp_dir: canon.run_tmp_dir,
             run_cache_dir: canon.run_cache_dir,
             allowed_proxy_port: spec.allowed_proxy_port,
+            portal: spec.portal.clone(),
             keychain_policy: spec.keychain_policy,
             timezone: spec.timezone.clone(),
             lang: spec.lang.clone(),

@@ -1255,6 +1255,7 @@ wait $!
         let runs_store = atomium_core::RunStore::open(&orphan_db).unwrap();
         runs_store
             .upsert(&RunRecord {
+                session_id: None,
                 run_id: "run-orphan-1".into(),
                 profile_id: "acct_orphan".into(),
                 agent_kind: "antigravity".into(),

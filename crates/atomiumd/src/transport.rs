@@ -290,14 +290,14 @@ pub async fn handle_portal_connection(
         }
         let req: JsonRpcRequest = match serde_json::from_str(&line) {
             Ok(r) => r,
-            Err(e) => {
+            Err(_) => {
                 let resp = JsonRpcResponse {
                     jsonrpc: "2.0".into(),
                     id: serde_json::Value::Null,
                     result: None,
                     error: Some(JsonRpcError {
                         code: -32700,
-                        message: format!("parse error: {e}"),
+                        message: "invalid portal JSON frame".into(),
                         data: None,
                     }),
                 };

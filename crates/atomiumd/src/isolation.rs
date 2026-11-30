@@ -440,17 +440,26 @@ pub(crate) async fn capabilities(state: &DaemonState) -> Result<DaemonCapabiliti
         backend.file_isolation = "unverified".into();
         backend.egress_enforcement = "unverified".into();
     }
+    if let Some(note) = state.portals.unavailable {
+        backend.notes.push(note.into());
+    }
+    let methods = crate::rpc::CONTROL_METHODS
+        .iter()
+        .map(|m| (*m).into())
+        .collect::<Vec<String>>();
+    let portals = if state.portals.shim.is_some() {
+        vec![atomium_protocol::PortalKind::UrlOpen]
+    } else {
+        vec![]
+    };
     Ok(DaemonCapabilities {
         protocol_version: "1.3".into(),
         daemon_version: env!("CARGO_PKG_VERSION").into(),
         launch_mode: launch_mode(),
         backend,
-        methods: crate::rpc::CONTROL_METHODS
-            .iter()
-            .map(|m| (*m).into())
-            .collect(),
+        methods,
         deprecated: vec!["subscriptions.activate".into()],
-        portals: vec![],
+        portals,
         panic_latched: state
             .panic_latched
             .load(std::sync::atomic::Ordering::SeqCst),
@@ -692,6 +701,18 @@ mod tests {
         let mut cache = passing(at).await;
         cache.key = key(&state).await.unwrap();
         *state.isolation.cache.write().unwrap() = Some(cache);
+        for mode in [LaunchMode::Terminal, LaunchMode::Unknown] {
+            let matrix = matrix_with_mode(&state, mode).await.unwrap();
+            assert!(matches!(
+                matrix
+                    .items
+                    .iter()
+                    .find(|item| item.item_id == "tcc")
+                    .unwrap()
+                    .status,
+                PrivacyStatus::HostVisible
+            ));
+        }
         let matrix = matrix_with_mode(&state, LaunchMode::LaunchAgent)
             .await
             .unwrap();

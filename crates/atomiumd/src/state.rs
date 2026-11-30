@@ -35,6 +35,7 @@ pub(crate) fn host_slot_key(service: &str, account: &str) -> String {
 }
 
 pub(crate) struct ActiveRunControl {
+    pub(crate) cancel_in_progress: bool,
     pub(crate) cancel_tx: watch::Sender<Option<String>>,
     pub(crate) egress_handle: Arc<Mutex<Option<EgressProxyHandle>>>,
     pub(crate) done_notify: Arc<Notify>,
@@ -64,6 +65,7 @@ pub(crate) struct PolicyRenderInjector {
 }
 
 pub struct DaemonState {
+    pub(crate) portals: crate::portal::Portals,
     pub(crate) isolation: crate::isolation::IsolationState,
     #[cfg(test)]
     pub(crate) probe_outcome_injector: std::sync::Mutex<Option<ProbeOutcomeInjector>>,
@@ -94,6 +96,8 @@ pub struct DaemonState {
     pub(crate) active_runs: Mutex<HashMap<String, ActiveRunControl>>,
     #[cfg(test)]
     pub(crate) before_spawn_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    #[cfg(test)]
+    pub(crate) after_spawn_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     pub(crate) broker_lock: Mutex<()>,
     pub(crate) run_slot_semaphore: Arc<Semaphore>,
     pub(crate) unsandboxed_dev_mode: bool,
@@ -139,8 +143,20 @@ impl DaemonState {
 
         // 1. Terminate any orphaned run process groups left behind by a crashed daemon BEFORE
         //    reclaiming leases or marking runs Interrupted (verified with proc_start to avoid PID reuse).
+        match crate::portal::cleanup_stale_sockets(runs_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(error) => return Err(error.into()),
+        }
         let incomplete = runs.list_incomplete_runs_with_child()?;
         for item in incomplete {
+            if let Some(session_id) = &item.record.session_id {
+                runs.revoke_portal_sessions(&[(
+                    item.record.run_id.clone(),
+                    session_id.clone(),
+                    vec![],
+                )])?;
+            }
             if let Some(pgid) = item.child_pgid {
                 let proc_start = item.child_proc_start.unwrap_or(0);
                 if pgid > 0 && is_process_alive(pgid, proc_start) {
@@ -194,6 +210,7 @@ impl DaemonState {
         }
 
         Ok(Self {
+            portals: Default::default(),
             isolation: crate::isolation::IsolationState::default(),
             #[cfg(test)]
             probe_outcome_injector: std::sync::Mutex::new(None),
@@ -220,6 +237,8 @@ impl DaemonState {
             active_runs: Mutex::new(HashMap::new()),
             #[cfg(test)]
             before_spawn_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_spawn_hook: Mutex::new(None),
             broker_lock: Mutex::new(()),
             run_slot_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RUNS)),
             unsandboxed_dev_mode: false,
@@ -254,7 +273,7 @@ impl DaemonState {
     }
 
     pub fn emit_event(&self, run_id: &str, payload: &TaskEventPayload) -> Result<TaskEvent> {
-        let ev = self.leases.append_event(run_id, payload)?;
+        let ev = self.leases.append_run_event(run_id, payload)?;
         let _ = self.event_tx.send(ev.clone());
         Ok(ev)
     }
@@ -460,7 +479,28 @@ pub async fn run_daemon() -> Result<()> {
         if unsandboxed_dev_mode {
             tracing::warn!("ATOMIUM_DEV_UNSANDBOXED=1: runs execute WITHOUT an isolation backend");
         }
-        Arc::new(state.with_unsandboxed_dev_mode(unsandboxed_dev_mode))
+        let mut state = state.with_unsandboxed_dev_mode(unsandboxed_dev_mode);
+        let executable = std::env::current_exe()?.with_file_name("atomium-portal");
+        match crate::portal::portal_parent(&state.runs_dir) {
+            Err(error) => {
+                state.portals.unavailable = Some(if error.1 == "portal_dir_insecure" {
+                    "portal_dir_insecure"
+                } else {
+                    "portal_path_too_long"
+                });
+            }
+            Ok(_) => match crate::portal::Shim::install(&state.runs_dir, &executable) {
+                Ok(shim) => {
+                    state.portals.shim = Some(shim);
+                    state.portals.opener = Some(Arc::new(crate::portal::SystemOpener));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    state.portals.unavailable = Some("atomium-portal binary missing");
+                }
+                Err(_) => anyhow::bail!("portal shim could not be installed safely"),
+            },
+        }
+        Arc::new(state)
     };
 
     let listener = bind_socket(&sock_path)?;
