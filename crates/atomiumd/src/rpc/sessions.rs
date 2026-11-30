@@ -19,7 +19,13 @@ pub(crate) fn handle_runs_list(state: &DaemonState) -> Result<Vec<RunRecord>> {
         .lock()
         .expect("panic cleanup memory poisoned");
     for record in &mut records {
-        if let Some((overlay, _)) = pending.get(&record.run_id) {
+        if state
+            .l3
+            .get(&record.run_id)
+            .is_some_and(|vm| vm.quarantined())
+        {
+            *record = pending_finalization(record);
+        } else if let Some((overlay, _)) = pending.get(&record.run_id) {
             *record = pending_finalization(overlay);
         }
     }
@@ -41,6 +47,15 @@ pub(crate) fn handle_runs_get(
     state
         .runs
         .get(run_id)
+        .map(|record| {
+            record.map(|r| {
+                if state.l3.get(run_id).is_some_and(|vm| vm.quarantined()) {
+                    pending_finalization(&r)
+                } else {
+                    r
+                }
+            })
+        })
         .map_err(|e| (-32000, e.to_string()))?
         .ok_or_else(|| (-32004, format!("run_id not found: {run_id}")))
 }

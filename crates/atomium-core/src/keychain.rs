@@ -310,7 +310,9 @@ impl KeychainAdapter for MacOsKeychainAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        let out = cmd.output().context("exec /usr/bin/security read")?;
+        let out = atomium_vm_proto::rights::with_spawn_guard(|| cmd.spawn())?
+            .wait_with_output()
+            .context("exec /usr/bin/security read")?;
         match out.status.code() {
             Some(0) => {
                 let mut bytes = out.stdout;
@@ -337,12 +339,12 @@ impl KeychainAdapter for MacOsKeychainAdapter {
             self.keychain_path.as_deref(),
         )?;
 
-        let mut child = Command::new("/usr/bin/security")
-            .arg("-i")
+        let mut cmd = Command::new("/usr/bin/security");
+        cmd.arg("-i")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        let mut child = atomium_vm_proto::rights::with_spawn_guard(|| cmd.spawn())
             .context("spawn /usr/bin/security -i")?;
 
         if let Some(mut stdin) = child.stdin.take() {
@@ -373,7 +375,9 @@ impl KeychainAdapter for MacOsKeychainAdapter {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let status = cmd.status().context("exec /usr/bin/security delete")?;
+        let status = atomium_vm_proto::rights::with_spawn_guard(|| cmd.spawn())?
+            .wait()
+            .context("exec /usr/bin/security delete")?;
         match status.code() {
             Some(0) => Ok(true),
             Some(44) => Ok(false),

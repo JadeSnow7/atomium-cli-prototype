@@ -138,13 +138,22 @@ impl RunStore {
         let mut conn = SecureSqliteConnection::open_with_busy_timeout(&self.db_path, timeout)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let payload = atomium_protocol::TaskEventPayload::StatusChanged {
-            status: TaskStatus::Stopped,
+            status: record.status.clone(),
             reason: Some("daemon_panic".into()),
         };
         let payload_json = serde_json::to_string(&payload)?;
-        let prior: Option<(i64, i64)> = {
+        let prior: Option<(i64, i64, String)> = {
             use rusqlite::OptionalExtension;
-            tx.query_row("SELECT seq,timestamp_ms FROM task_events WHERE run_id=?1 AND payload_json=?2 LIMIT 1",params![record.run_id,payload_json],|r|Ok((r.get(0)?,r.get(1)?))).optional()?
+            tx.query_row(
+                "SELECT seq,timestamp_ms,payload_json FROM task_events WHERE run_id=?1
+                 AND json_extract(payload_json,'$.type')='status_changed'
+                 AND json_extract(payload_json,'$.reason')='daemon_panic'
+                 AND json_extract(payload_json,'$.status') IN ('stopped','cleanup_unverified')
+                 ORDER BY seq LIMIT 1",
+                params![record.run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
         };
         let status = serde_json::to_string(&record.status)?;
         tx.execute("UPDATE task_runs SET status=?2,record_json=?3,updated_at_ms=?4,child_pgid=CASE WHEN ?2='stopped' THEN NULL ELSE child_pgid END,child_proc_start=CASE WHEN ?2='stopped' THEN NULL ELSE child_proc_start END WHERE run_id=?1",params![record.run_id,status.trim_matches('"'),serde_json::to_string(record)?,record.updated_at_ms])?;
@@ -152,8 +161,9 @@ impl RunStore {
             "DELETE FROM resource_leases WHERE run_id=?1",
             params![record.run_id],
         )?;
-        let (seq, timestamp_ms) = match prior {
-            Some(prior) => prior,
+        let new = prior.is_none();
+        let (seq, timestamp_ms, payload) = match prior {
+            Some((seq, time, stored)) => (seq, time, serde_json::from_str(&stored)?),
             None => {
                 let at = now_ms();
                 if log_truncated {
@@ -164,7 +174,7 @@ impl RunStore {
                     "INSERT INTO task_events(run_id,timestamp_ms,payload_json,session_id) VALUES(?1,?2,?3,?4)",
                     params![record.run_id, at, payload_json, record.session_id],
                 )?;
-                (tx.last_insert_rowid(), at)
+                (tx.last_insert_rowid(), at, payload)
             }
         };
         tx.commit()?;
@@ -176,7 +186,7 @@ impl RunStore {
                 timestamp_ms,
                 payload,
             },
-            prior.is_none(),
+            new,
         ))
     }
 
@@ -185,7 +195,7 @@ impl RunStore {
         &self,
         record: &RunRecord,
         identity: Option<(i64, i64)>,
-        interrupted: impl FnOnce() -> bool,
+        interrupted: impl Fn() -> bool,
     ) -> Result<Option<atomium_protocol::TaskEvent>> {
         let mut conn = SecureSqliteConnection::open(&self.db_path)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -222,6 +232,9 @@ impl RunStore {
                 reason: None,
             },
         )?;
+        if interrupted() {
+            return Ok(None);
+        }
         tx.commit()?;
         Ok(Some(event))
     }

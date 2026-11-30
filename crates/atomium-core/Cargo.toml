@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+atomium-vm-proto = { path = "../atomium-vm-proto" }
 anyhow.workspace = true
 atomium-protocol = { path = "../atomium-protocol" }
 aes-gcm.workspace = true

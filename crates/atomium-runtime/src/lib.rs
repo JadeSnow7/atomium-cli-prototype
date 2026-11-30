@@ -1,3 +1,5 @@
+pub mod l3;
+pub use l3::{BackendConfig, L3VmConfig};
 pub mod backend;
 pub mod dev_unsandboxed;
 pub mod linux_stub;
@@ -6,7 +8,8 @@ pub mod probes;
 pub mod process;
 
 pub use backend::{
-    PreparedCommand, PreparedRunEnvironment, RuntimeBackend, RuntimeSpawnSpec, SpawnedProcess,
+    PreparedCommand, PreparedRunEnvironment, RuntimeBackend, RuntimeSpawnSpec, SandboxInstance,
+    SpawnedProcess,
 };
 pub use dev_unsandboxed::UnsandboxedDevBackend;
 pub use linux_stub::LinuxContainerStubBackend;

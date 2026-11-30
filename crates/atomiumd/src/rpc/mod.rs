@@ -93,6 +93,7 @@ pub async fn dispatch(
     req: &JsonRpcRequest,
     state: &Arc<DaemonState>,
 ) -> (JsonRpcResponse, Vec<String>) {
+    let entered = std::time::Instant::now();
     let id = req.id.clone();
 
     match req.method.as_str() {
@@ -102,7 +103,7 @@ pub async fn dispatch(
             let result = match serde_json::from_value::<atomium_protocol::DaemonPanicRequest>(
                 object_params(&req.params),
             ) {
-                Ok(request) => crate::panic_control::panic(state, request.reason)
+                Ok(request) => crate::panic_control::panic_at(state, request.reason, entered)
                     .await
                     .and_then(|r| {
                         serde_json::to_value(r).map_err(|e| (-32000, e.to_string(), None))

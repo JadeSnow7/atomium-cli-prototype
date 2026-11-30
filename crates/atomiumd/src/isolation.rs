@@ -14,6 +14,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::Mutex;
 
+const L3_IDS: [&str; 12] = [
+    "P01", "P02", "P03", "P04", "P05", "P06", "P07", "P08", "P09", "P10", "P11", "P12",
+];
+fn ids(state: &DaemonState) -> &'static [&'static str] {
+    if state.l3_config().is_some() {
+        &L3_IDS
+    } else {
+        &MANDATORY_PROBE_IDS
+    }
+}
+
 const CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +33,7 @@ struct CacheKey {
     template: String,
     backend: String,
     control_socket: Option<PathBuf>,
+    l3_manifest: Option<String>,
 }
 
 #[derive(Clone)]
@@ -85,12 +97,36 @@ async fn key(state: &DaemonState) -> anyhow::Result<CacheKey> {
     } else {
         std::env::consts::OS.into()
     };
+    let l3_identity = if let Some(cfg) = state.l3_config() {
+        let cfg = cfg.clone();
+        Some(
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                Ok((
+                    cfg.identity().ok(),
+                    atomium_runtime::l3::daemon_image_digest()?,
+                ))
+            })
+            .await??,
+        )
+    } else {
+        None
+    };
     Ok(CacheKey {
+        l3_manifest: l3_identity.as_ref().and_then(|v| v.0.clone()),
         os_build,
-        template: atomium_runtime::probes::sbpl_template_digest(),
+        template: match l3_identity {
+            Some((manifest, daemon)) => format!(
+                "l3:{daemon}:{}:{}:zero-nic-v1:probes-v1",
+                std::env::consts::ARCH,
+                manifest.as_deref().unwrap_or("unverified")
+            ),
+            None => atomium_runtime::probes::sbpl_template_digest(),
+        },
         backend: format!(
             "{}:{}",
-            if state.unsandboxed_dev_mode {
+            if state.l3_config().is_some() {
+                "l3-linux-vm"
+            } else if state.is_dev() {
                 "unsandboxed-dev"
             } else if cfg!(target_os = "macos") {
                 "macos-seatbelt"
@@ -107,7 +143,14 @@ fn all_passed(cache: &Cache, current: &CacheKey, at: i64) -> bool {
     cache.key == *current
         && at >= cache.full_at
         && at - cache.full_at < CACHE_TTL_MS
-        && MANDATORY_PROBE_IDS.iter().all(|id| {
+        && (!current.backend.starts_with("l3-linux-vm:") || current.l3_manifest.is_some())
+        && (if current.backend.starts_with("l3-linux-vm:") {
+            L3_IDS.as_slice()
+        } else {
+            MANDATORY_PROBE_IDS.as_slice()
+        })
+        .iter()
+        .all(|id| {
             cache.evidence.iter().any(|e| {
                 e.probe_id == *id
                     && e.passed
@@ -141,12 +184,37 @@ fn publish(
     }
 }
 
+fn probe_budget(state: &DaemonState) -> std::time::Duration {
+    if state.l3_config().is_some() {
+        std::time::Duration::from_secs(55)
+    } else {
+        PROBE_TIMEOUT
+    }
+}
+
+fn l3_report(key: &CacheKey) -> CapabilitiesReport {
+    CapabilitiesReport {
+        schema_version: "atomium-capabilities-v1".into(),
+        os: std::env::consts::OS.into(),
+        os_version: key.os_build.clone(),
+        os_build: Some(key.os_build.clone()),
+        sbpl_template_digest: None,
+        backend: "l3-linux-vm".into(),
+        file_isolation: "unverified".into(),
+        egress_enforcement: "unverified".into(),
+        keychain_isolation: "unverified".into(),
+        location_blocked: "unverified".into(),
+        timezone_policy: "default_configured".into(),
+        notes: vec!["L3 business admission requires the complete live probe suite.".into()],
+    }
+}
+
 fn error(message: impl ToString) -> RpcErr {
     (-32000, message.to_string(), None)
 }
 
 async fn refresh_locked(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     selected: Option<&[String]>,
 ) -> Result<PrivacyProbeResult, RpcErr> {
     let current = key(state).await.map_err(error)?;
@@ -161,7 +229,7 @@ async fn refresh_locked(
         if let Some(injected) = injected {
             let mut report = atomium_runtime::LinuxContainerStubBackend.probe().await?.0;
             report.backend = "test-injected".into();
-            let evidence = MANDATORY_PROBE_IDS
+            let evidence = ids(state)
                 .iter()
                 .filter(|id| selected.is_none_or(|ids| ids.iter().any(|selected| selected == **id)))
                 .map(|id| ProbeEvidence {
@@ -178,7 +246,37 @@ async fn refresh_locked(
             return Ok((report, evidence));
         }
 
-        if cfg!(target_os = "macos") && !state.unsandboxed_dev_mode {
+        if let Some(cfg) = state.l3_config() {
+            let mut boot = false;
+            if selected.is_none_or(|set| set.iter().any(|id| id == "P01")) {
+                if let Some(manifest) = &current.l3_manifest {
+                    boot = crate::l3::measure_boot(state, cfg.clone(), manifest.clone()).await;
+                }
+            }
+            let report = l3_report(&current);
+            let evidence = L3_IDS
+                .iter()
+                .filter(|id| selected.is_none_or(|set| set.iter().any(|s| s == **id)))
+                .map(|id| ProbeEvidence {
+                    probe_id: id.to_string(),
+                    // A positive boot control does not establish the P01 rejection challenges.
+                    passed: false,
+                    expected: "verified L3 host observation".into(),
+                    actual: if *id == "P01" && boot {
+                        "positive control verified: pinned boot, device policy, guest probe and shutdown"
+                    } else {
+                        "no valid live measurement"
+                    }
+                    .into(),
+                    mandatory: Some(true),
+                    evidence_at_ms: (*id == "P01" && boot).then(now_ms),
+                    exit_code: None,
+                    detail: String::new(),
+                })
+                .collect();
+            return Ok((report, evidence));
+        }
+        if cfg!(target_os = "macos") && !state.is_dev() {
             match selected {
                 Some(ids) => {
                     atomium_runtime::probes::strong_probe_selected(
@@ -194,14 +292,14 @@ async fn refresh_locked(
                     .await
                 }
             }
-        } else if state.unsandboxed_dev_mode {
+        } else if state.is_dev() {
             atomium_runtime::UnsandboxedDevBackend.probe().await
         } else {
             atomium_runtime::LinuxContainerStubBackend.probe().await
         }
     };
-    let result = tokio::time::timeout(PROBE_TIMEOUT, probe).await;
-    let (report, evidence) = match result {
+    let result = tokio::time::timeout(probe_budget(state), probe).await;
+    let (mut report, evidence) = match result {
         Ok(Ok(value)) => value,
         failure => {
             tracing::warn!(
@@ -223,7 +321,7 @@ async fn refresh_locked(
             report.sbpl_template_digest = Some(current.template.clone());
             let ids = selected
                 .map(|ids| ids.iter().map(String::as_str).collect::<Vec<_>>())
-                .unwrap_or_else(|| MANDATORY_PROBE_IDS.to_vec());
+                .unwrap_or_else(|| ids(state).to_vec());
             let evidence = ids
                 .into_iter()
                 .map(|id| ProbeEvidence {
@@ -240,6 +338,9 @@ async fn refresh_locked(
             (report, evidence)
         }
     };
+    if state.l3_config().is_some() {
+        report = l3_report(&current);
+    }
     let at = now_ms();
     let mut guard = state
         .isolation
@@ -272,16 +373,16 @@ async fn refresh_locked(
 }
 
 pub(crate) async fn refresh(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     selected: Option<Vec<String>>,
 ) -> Result<PrivacyProbeResult, RpcErr> {
     if selected.as_ref().is_some_and(|ids| {
         ids.iter()
-            .any(|id| !MANDATORY_PROBE_IDS.contains(&id.as_str()))
+            .any(|id| !self::ids(state).contains(&id.as_str()))
     }) {
         return Err((-32602, "unknown probe_id".into(), None));
     }
-    let _guard = tokio::time::timeout(PROBE_TIMEOUT, state.isolation.probe_gate.lock())
+    let _guard = tokio::time::timeout(probe_budget(state), state.isolation.probe_gate.lock())
         .await
         .map_err(|_| error("isolation probe wait timed out"))?;
     refresh_locked(state, selected.as_deref()).await
@@ -303,21 +404,24 @@ pub(crate) async fn begin_live(state: &Arc<DaemonState>, path: PathBuf) {
     });
 }
 
-pub(crate) async fn ensure(state: &DaemonState) -> Result<(), RpcErr> {
+pub(crate) async fn ensure(state: &Arc<DaemonState>) -> Result<(), RpcErr> {
     if state
         .panic_latched
         .load(std::sync::atomic::Ordering::SeqCst)
     {
         return Err(panic_error());
     }
-    if state.unsandboxed_dev_mode {
+    if state.is_dev() {
         return Ok(());
+    }
+    if state.l3_config().is_some() {
+        return admitted_manifest(state).await.map(|_| ());
     }
     let generation = state
         .isolation
         .full_generation
         .load(std::sync::atomic::Ordering::SeqCst);
-    let result = tokio::time::timeout(PROBE_TIMEOUT, async {
+    let result = tokio::time::timeout(probe_budget(state), async {
         let _guard = state.isolation.probe_gate.lock().await;
         if state
             .panic_latched
@@ -327,7 +431,7 @@ pub(crate) async fn ensure(state: &DaemonState) -> Result<(), RpcErr> {
         }
         let current = key(state)
             .await
-            .map_err(|_| probe_error(MANDATORY_PROBE_IDS.to_vec()))?;
+            .map_err(|_| probe_error(ids(state).to_vec()))?;
         let valid = state
             .isolation
             .cache
@@ -343,7 +447,7 @@ pub(crate) async fn ensure(state: &DaemonState) -> Result<(), RpcErr> {
         if !valid && !refreshed_while_waiting {
             refresh_locked(state, None)
                 .await
-                .map_err(|_| probe_error(MANDATORY_PROBE_IDS.to_vec()))?;
+                .map_err(|_| probe_error(ids(state).to_vec()))?;
         }
         let cache = state
             .isolation
@@ -357,7 +461,7 @@ pub(crate) async fn ensure(state: &DaemonState) -> Result<(), RpcErr> {
             return Ok(());
         }
         let at = now_ms();
-        let failed = MANDATORY_PROBE_IDS
+        let failed = ids(state)
             .iter()
             .filter(|id| {
                 !cache.as_ref().is_some_and(|c| {
@@ -375,7 +479,7 @@ pub(crate) async fn ensure(state: &DaemonState) -> Result<(), RpcErr> {
         Err(probe_error(failed))
     })
     .await
-    .unwrap_or_else(|_| Err(probe_error(MANDATORY_PROBE_IDS.to_vec())));
+    .unwrap_or_else(|_| Err(probe_error(ids(state).to_vec())));
     if state
         .panic_latched
         .load(std::sync::atomic::Ordering::SeqCst)
@@ -384,6 +488,33 @@ pub(crate) async fn ensure(state: &DaemonState) -> Result<(), RpcErr> {
     } else {
         result
     }
+}
+
+pub(crate) fn l3_evidence_current(state: &DaemonState, manifest: &str) -> bool {
+    state
+        .isolation
+        .cache
+        .read()
+        .expect("isolation cache")
+        .as_ref()
+        .is_some_and(|cache| {
+            cache.key.l3_manifest.as_deref() == Some(manifest)
+                && all_passed(cache, &cache.key, now_ms())
+        })
+}
+
+pub(crate) async fn admitted_manifest(state: &DaemonState) -> Result<String, RpcErr> {
+    let current = key(state).await.map_err(|_| probe_error(L3_IDS.to_vec()))?;
+    let cache = state.isolation.cache.read().expect("isolation cache");
+    if cache
+        .as_ref()
+        .is_some_and(|c| all_passed(c, &current, now_ms()))
+    {
+        return current
+            .l3_manifest
+            .ok_or_else(|| probe_error(L3_IDS.to_vec()));
+    }
+    Err(probe_error(L3_IDS.to_vec()))
 }
 
 fn probe_error(failed: Vec<&str>) -> RpcErr {
@@ -410,7 +541,7 @@ pub(crate) async fn capabilities(state: &DaemonState) -> Result<DaemonCapabiliti
         .read()
         .expect("isolation cache poisoned")
         .clone();
-    let fallback = if state.unsandboxed_dev_mode {
+    let fallback = if state.is_dev() {
         atomium_runtime::UnsandboxedDevBackend.probe().await
     } else {
         atomium_runtime::LinuxContainerStubBackend.probe().await
@@ -435,8 +566,12 @@ pub(crate) async fn capabilities(state: &DaemonState) -> Result<DaemonCapabiliti
         .into();
     backend.notes = vec!["Privacy enforcement is based on current per-probe evidence.".into()];
     backend.os_build = Some(current.os_build.clone());
-    backend.sbpl_template_digest = Some(current.template.clone());
-    if !state.unsandboxed_dev_mode && !info.as_ref().is_some_and(|info| info.all_mandatory_passed) {
+    if state.l3_config().is_some() {
+        backend = l3_report(&current);
+    } else {
+        backend.sbpl_template_digest = Some(current.template.clone());
+    }
+    if !state.is_dev() && !info.as_ref().is_some_and(|info| info.all_mandatory_passed) {
         backend.file_isolation = "unverified".into();
         backend.egress_enforcement = "unverified".into();
     }
@@ -447,7 +582,7 @@ pub(crate) async fn capabilities(state: &DaemonState) -> Result<DaemonCapabiliti
         .iter()
         .map(|m| (*m).into())
         .collect::<Vec<String>>();
-    let portals = if state.portals.shim.is_some() {
+    let portals = if state.l3_config().is_none() && state.portals.shim.is_some() {
         vec![atomium_protocol::PortalKind::UrlOpen]
     } else {
         vec![]
@@ -480,7 +615,7 @@ async fn matrix_with_mode(state: &DaemonState, mode: LaunchMode) -> Result<Priva
         .read()
         .expect("isolation cache poisoned");
     let valid = cache.as_ref().is_some_and(|c| all_passed(c, &current, at));
-    let definitions = [
+    let mut definitions = [
         ("host_files", Some("host_secret_read_denied")),
         ("keychain", None),
         ("tcc", None),
@@ -496,32 +631,63 @@ async fn matrix_with_mode(state: &DaemonState, mode: LaunchMode) -> Result<Priva
         ("host_username", None),
         ("timezone_lang", None),
     ];
-    let items = definitions.into_iter().map(|(id, probe)| {
-        let evidence = cache.as_ref().and_then(|cache| cache.evidence.iter().find(|evidence| Some(evidence.probe_id.as_str()) == probe));
-        let status = if matches!(id, "host_username" | "computer_name_scutil") || (id == "tcc" && !matches!(mode, LaunchMode::LaunchAgent)) {
-            PrivacyStatus::HostVisible
-        } else if id == "timezone_lang" {
-            PrivacyStatus::DefaultOnly
-        } else if valid && evidence.is_some_and(|evidence| evidence.passed) {
-            PrivacyStatus::Enforced
-        } else {
-            PrivacyStatus::Unverified
-        };
-        let note = if id == "timezone_lang" {
-            "仅环境变量级，按 Profile 设置，默认跟随本机"
-        } else if id == "tcc" {
-            "LaunchAgent classification alone does not establish TCC isolation; E5 evidence is required."
-        } else {
-            "Status follows current mandatory evidence and cache identity."
-        };
-        PrivacyItem {
-            item_id: id.into(),
-            status,
-            probe_id: probe.map(str::to_owned),
-            evidence_at_ms: evidence.and_then(|evidence| evidence.evidence_at_ms),
-            note: note.into(),
+    if state.l3_config().is_some() {
+        for (item, probe) in &mut definitions {
+            *probe = match *item {
+                "host_files" => Some("P02"),
+                "keychain"
+                | "clipboard"
+                | "hostname_model"
+                | "serial_uuid_iokit"
+                | "computer_name_scutil"
+                | "host_username" => Some("P03"),
+                "network_lan_localhost" => Some("P04"),
+                _ => None,
+            };
         }
-    }).collect();
+    }
+    let l3 = state.l3_config().is_some();
+    let items = definitions
+        .into_iter()
+        .map(|(id, probe)| {
+            let evidence = cache.as_ref().and_then(|cache| {
+                cache
+                    .evidence
+                    .iter()
+                    .find(|item| Some(item.probe_id.as_str()) == probe)
+            });
+            let host_visible = matches!(id, "host_username" | "computer_name_scutil")
+                || (id == "tcc" && !matches!(mode, LaunchMode::LaunchAgent));
+            let (status, note) = if !l3 && host_visible {
+                (
+                    PrivacyStatus::HostVisible,
+                    "Visible in this host launch mode.",
+                )
+            } else if !l3 && id == "timezone_lang" {
+                (
+                    PrivacyStatus::DefaultOnly,
+                    "仅环境变量级，按 Profile 设置，默认跟随本机",
+                )
+            } else if valid && evidence.is_some_and(|item| item.passed) {
+                (
+                    PrivacyStatus::Enforced,
+                    "Current mandatory measurements passed.",
+                )
+            } else {
+                (
+                    PrivacyStatus::Unverified,
+                    "Current mandatory measurements are incomplete.",
+                )
+            };
+            PrivacyItem {
+                item_id: id.into(),
+                status,
+                probe_id: probe.map(str::to_owned),
+                evidence_at_ms: evidence.and_then(|item| item.evidence_at_ms),
+                note: note.into(),
+            }
+        })
+        .collect();
     Ok(PrivacyMatrix {
         items,
         os_build: current.os_build,
@@ -539,6 +705,7 @@ mod tests {
             os_build: "test-os".into(),
             template: "sha256:test".into(),
             backend: "test:1".into(),
+            l3_manifest: None,
             control_socket: Some("/tmp/test.sock".into()),
         }
     }
@@ -566,6 +733,37 @@ mod tests {
                 .collect(),
             full_at: at,
         }
+    }
+
+    #[tokio::test]
+    async fn l3_start_rejects_expired_cache_without_replacing_evidence() {
+        let (root, state) = state();
+        let state = Arc::new(Arc::try_unwrap(state).ok().unwrap().with_l3_linux_vm(
+            atomium_runtime::L3VmConfig::from_manifest(crate::l3_tests::synthetic_manifest(&root)),
+        ));
+        *state.probe_outcome_injector.lock().unwrap() = Some(Default::default());
+        refresh(&state, None).await.unwrap();
+        state
+            .isolation
+            .cache
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .full_at -= CACHE_TTL_MS;
+        let generation = state
+            .isolation
+            .full_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(ensure(&state).await.unwrap_err().0, -32003);
+        assert_eq!(
+            state
+                .isolation
+                .full_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+            generation
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -687,6 +885,7 @@ mod tests {
         let dev = DaemonState::open(&root.join("state.sqlite"))
             .unwrap()
             .with_unsandboxed_dev_mode(true);
+        let dev = Arc::new(dev);
         let result = refresh(&dev, None).await.unwrap();
         assert!(!result.all_mandatory_passed);
         assert!(result.evidence.is_empty());

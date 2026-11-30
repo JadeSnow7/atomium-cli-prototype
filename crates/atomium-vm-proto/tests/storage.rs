@@ -53,6 +53,25 @@ fn artifact_seal_uses_original_fd_and_checks_copied_bytes() {
     assert!(!dir.path().join("kernel").exists());
 }
 #[test]
+fn revoked_seal_unlinks_the_partial_copy() {
+    let dir = Temp::new();
+    let path = dir.path().join("source");
+    let bytes = vec![1; 3 * 65536];
+    fs::write(&path, &bytes).unwrap();
+    let mut source = verify_opened_artifact(&path, digest(&bytes), bytes.len() as u64).unwrap();
+    let polls = std::cell::Cell::new(0);
+    let result = source.seal_while_active(dir.path(), OsStr::new("kernel"), &|| {
+        polls.set(polls.get() + 1);
+        if polls.get() == 3 {
+            return Err(std::io::Error::other("revoked"));
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(!dir.path().join("kernel").exists());
+}
+
+#[test]
 fn artifact_rejects_symlink_hardlink_mode_size_and_digest() {
     let dir = Temp::new();
     let p = dir.path().join("image");

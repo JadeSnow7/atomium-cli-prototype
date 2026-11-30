@@ -100,7 +100,8 @@ pub struct DaemonState {
     pub(crate) after_spawn_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     pub(crate) broker_lock: Mutex<()>,
     pub(crate) run_slot_semaphore: Arc<Semaphore>,
-    pub(crate) unsandboxed_dev_mode: bool,
+    pub(crate) backend: atomium_runtime::BackendConfig,
+    pub(crate) l3: crate::l3::Lifecycle,
 }
 
 impl DaemonState {
@@ -148,8 +149,12 @@ impl DaemonState {
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
             Err(error) => return Err(error.into()),
         }
+        let l3 = crate::l3::recover(runs_dir, &runs, panic_latched)?;
         let incomplete = runs.list_incomplete_runs_with_child()?;
         for item in incomplete {
+            if l3.get(&item.record.run_id).is_some() {
+                continue;
+            }
             if let Some(session_id) = &item.record.session_id {
                 runs.revoke_portal_sessions(&[(
                     item.record.run_id.clone(),
@@ -241,21 +246,43 @@ impl DaemonState {
             after_spawn_hook: Mutex::new(None),
             broker_lock: Mutex::new(()),
             run_slot_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RUNS)),
-            unsandboxed_dev_mode: false,
+            backend: atomium_runtime::BackendConfig::MacOsSeatbelt,
+            l3,
         })
     }
 
     /// 开发/测试专用：允许 runs.start 在没有隔离后端时直接以干净环境运行子进程。
     /// 只能由守护进程启动方开启（`ATOMIUM_DEV_UNSANDBOXED=1`），RPC 调用方无法请求。
     pub fn with_unsandboxed_dev_mode(mut self, enabled: bool) -> Self {
-        self.unsandboxed_dev_mode = enabled;
+        self.backend = if enabled {
+            atomium_runtime::BackendConfig::UnsandboxedDev
+        } else {
+            atomium_runtime::BackendConfig::MacOsSeatbelt
+        };
         self
+    }
+
+    pub fn with_l3_linux_vm(mut self, config: atomium_runtime::L3VmConfig) -> Self {
+        self.backend = atomium_runtime::BackendConfig::L3LinuxVm(config);
+        self
+    }
+    pub(crate) fn is_dev(&self) -> bool {
+        matches!(self.backend, atomium_runtime::BackendConfig::UnsandboxedDev)
+    }
+    pub(crate) fn l3_config(&self) -> Option<&atomium_runtime::L3VmConfig> {
+        match &self.backend {
+            atomium_runtime::BackendConfig::L3LinuxVm(c) => Some(c),
+            _ => None,
+        }
     }
 
     pub(crate) fn select_runtime_backend(
         &self,
     ) -> std::result::Result<Arc<dyn RuntimeBackend>, &'static str> {
-        atomium_runtime::select_runtime_backend(self.unsandboxed_dev_mode)
+        if self.l3_config().is_some() {
+            return Err("L3 requires a VM lifecycle handle");
+        }
+        atomium_runtime::select_runtime_backend(self.is_dev())
     }
 
     pub async fn register_pending_approval(&self, req: ApprovalRequest) {
@@ -480,6 +507,13 @@ pub async fn run_daemon() -> Result<()> {
             tracing::warn!("ATOMIUM_DEV_UNSANDBOXED=1: runs execute WITHOUT an isolation backend");
         }
         let mut state = state.with_unsandboxed_dev_mode(unsandboxed_dev_mode);
+        if let Some(path) = std::env::var_os("ATOMIUM_L3_MANIFEST") {
+            anyhow::ensure!(
+                !unsandboxed_dev_mode,
+                "conflicting daemon isolation settings"
+            );
+            state = state.with_l3_linux_vm(atomium_runtime::L3VmConfig::from_manifest(path.into()));
+        }
         let executable = std::env::current_exe()?.with_file_name("atomium-portal");
         match crate::portal::portal_parent(&state.runs_dir) {
             Err(error) => {
@@ -506,11 +540,7 @@ pub async fn run_daemon() -> Result<()> {
     let listener = bind_socket(&sock_path)?;
     crate::isolation::begin_live(&state, sock_path.clone()).await;
 
-    tracing::info!(
-        socket = %sock_path.display(),
-        db = %db_path.display(),
-        "atomiumd listening on 0600 unix socket"
-    );
+    tracing::info!("atomiumd listening on 0600 unix socket");
 
     serve_listener(listener, state).await
 }

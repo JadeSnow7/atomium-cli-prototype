@@ -4,6 +4,7 @@ Requires the aarch64-unknown-linux-musl Rust target, Apple SDK and a Swift build
 Run from the checkout root. An optional directory holds already downloaded .debs,
 named by their Debian basename. All generated media live in a private temporary root.
 """
+import argparse
 import gzip
 import hashlib
 import json
@@ -89,7 +90,7 @@ def make_image(root, fixture, guestd):
         order.append("/" + path)
 
     for name in ["virtio_pci", "virtio_mmio", "virtio_console", "vmw_vsock_virtio_transport",
-                 "virtio_blk", "crc32c_generic", "ext4"]:
+                 "virtio_blk", "virtio_rng", "crc32c_generic", "ext4"]:
         module(name)
     files["modules/order"] = (0o100644, ("\n".join(order) + "\n").encode())
     files["dev/console"] = (0o20600, b"")
@@ -133,7 +134,11 @@ def build_linux(env, root):
 
 
 def main():
-    cache = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else None
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lifecycle", action="store_true", help="run the daemon lifecycle acceptance suite")
+    parser.add_argument("cache", type=Path, nargs="?")
+    args = parser.parse_args()
+    cache = args.cache.resolve() if args.cache else None
     env = dict(os.environ, TMPDIR="/tmp")
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], env=env, text=True).strip())
     env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER",
@@ -145,6 +150,9 @@ def main():
         guestd = build_linux(env, root)
         initrd = make_image(root, extract(root, cache), guestd)
         helper_dir = REPO / "native-helpers/macos-vm-host"
+        if args.lifecycle:
+            subprocess.run(["swift", "build", "--disable-sandbox", "--package-path", helper_dir],
+                           env=env, check=True)
         bin_dir = subprocess.check_output(["swift", "build", "--disable-sandbox", "--package-path",
                                            helper_dir, "--show-bin-path"], env=env, text=True).strip()
         helper = root / "atomium-vm-host"
@@ -155,6 +163,35 @@ def main():
         subprocess.run(["codesign", "--verify", "--strict", helper], check=True)
         subprocess.run(["codesign", "-d", "--entitlements", "-", helper], check=True)
         print("kernel", KERNEL, "initrd", initrd, "guestd", sha(guestd), "helper", sha(helper), flush=True)
+        if args.lifecycle:
+            shutil.copyfile(guestd, root / "guestd")
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps(dict(kernel=KERNEL, initrd=initrd, guestd=sha(guestd), helper=sha(helper))))
+            env.update(L3_MANIFEST=str(manifest), L3_TEST_STDIN="1")
+            canary = os.urandom(24).hex().encode()
+            build = subprocess.check_output(
+                ["cargo", "test", "--locked", "-p", "atomiumd", "--lib", "--no-run",
+                 "--message-format=json"], env=env, cwd=REPO, text=True,
+            )
+            (executable,) = [a["executable"] for line in build.splitlines()
+                             if (a := json.loads(line)).get("executable")
+                             and a["target"]["name"] == "atomiumd" and a["profile"]["test"]]
+            # A timeout must reap the actual test parent so its helpers observe parent death.
+            result = subprocess.run(
+                [executable, "l3_tests::physical_", "--ignored", "--test-threads=1", "--nocapture"],
+                cwd=REPO, env=env, input=canary + b"\n", capture_output=True, timeout=600,
+            )
+            forbidden = [canary, os.fsencode(Path.home()), os.fsencode(Path.home().name)]
+            if any(value in stream for value in forbidden for stream in (result.stdout, result.stderr)):
+                raise RuntimeError("private material found in lifecycle test output")
+            if result.returncode == 0 and b"physical_lifecycle_log_capture" not in result.stderr:
+                raise RuntimeError("lifecycle log capture missing")
+            for line in result.stdout.splitlines() + result.stderr.splitlines():
+                if line.startswith((b"test l3_tests::", b"test result:", b"eight physical VMs,")):
+                    print(line.decode(errors="replace"))
+            if result.returncode:
+                raise RuntimeError(f"physical lifecycle suite exited {result.returncode}")
+            return
         env.update(L3_FIXTURE=str(root), L3_HELPER=str(helper), L3_KERNEL_SHA256=KERNEL, L3_INITRD_SHA256=initrd)
         subprocess.run(["cargo", "test", "--locked", "-p", "atomium-vm-proto", "--test", "macos_live",
                         "--", "--ignored", "--nocapture"], cwd=REPO, env=env, check=True, timeout=180)

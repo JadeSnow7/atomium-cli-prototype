@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use atomium_core::{
-    agy_oauth_writeback_identity_matches, decode_agy_oauth_for_file, process_start_time,
-    project_isolated_oauth_file, read_projected_oauth_file_confined, validate_agy_oauth_payload,
-    EncryptedVault, LeaseMode, LeaseRequest,
+    agy_oauth_writeback_identity_matches, decode_agy_oauth_for_file, project_isolated_oauth_file,
+    read_projected_oauth_file_confined, validate_agy_oauth_payload, EncryptedVault, LeaseMode,
+    LeaseRequest,
 };
 use atomium_protocol::{
     CredentialSpec, OAuthStorageMode, ProfileState, RunCancelRequest, RunRecord, RunStartRequest,
@@ -163,6 +163,36 @@ pub(crate) async fn handle_runs_start(
     state: &Arc<DaemonState>,
     req: RunStartRequest,
 ) -> std::result::Result<RunRecord, crate::rpc::RpcErr> {
+    if state.l3_config().is_some() && state.l3.full() {
+        let _gate = state.spawn_gate.lock().await;
+        if state
+            .panic_latched
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::isolation::panic_error());
+        }
+        if state.l3.full() {
+            return Err((-32016, "L3 VM or disk quota reached".into(), None));
+        }
+    }
+    if let Some(cfg) = state.l3_config() {
+        if state
+            .panic_latched
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::isolation::panic_error());
+        }
+        validate_run_request_security(&req).map_err(|(c, m)| (c, m, None))?;
+        let result = crate::l3::launch(state, cfg.clone(), req).await;
+        if result.is_err()
+            && state
+                .panic_latched
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::isolation::panic_error());
+        }
+        return result;
+    }
     crate::isolation::ensure(state).await?;
     let run_id = format!("run-{}", uuid::Uuid::now_v7());
     let (cancel, _) = watch::channel(false);
@@ -774,7 +804,7 @@ async fn start_after_probes(
         .await;
     }
 
-    let child_pgid = spawned.pgid;
+    let identity = spawned.pgid.zip(spawned.proc_start);
     record.status = TaskStatus::Running;
     record.updated_at_ms = now_ms();
     let mut terminal_rx = active_terminal.subscribe();
@@ -1200,7 +1230,6 @@ async fn start_after_probes(
         if interrupted() {
             return Ok(false);
         }
-        let identity = child_pgid.map(|pid| (pid, process_start_time(pid).unwrap_or(0)));
         let event = startup_state
             .runs
             .mark_running(&startup_record, identity, interrupted)?;
@@ -1260,6 +1289,9 @@ pub(crate) async fn handle_runs_cancel(
     state: &Arc<DaemonState>,
     req: RunCancelRequest,
 ) -> std::result::Result<RunRecord, (i32, String)> {
+    if let Some(vm) = state.l3.get(&req.run_id) {
+        return crate::l3::cancel(state, vm).await;
+    }
     let reason = req.reason.unwrap_or_else(|| "cancelled_by_user".into());
 
     let control = {
