@@ -1483,3 +1483,26 @@ async fn closure_grant_scope_credentials_rejected_at_control_rpc() {
     drop(db);
     f.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opener_and_probes_during_descriptor_handoff() {
+    let fixture = Fixture::new(None, false).await;
+    let traffic = crate::l3_tests::RightsTraffic::start();
+    fixture.grant(GrantMode::Allow, 3, &[]).await;
+    for _ in 0..3 {
+        let reply = invoke(
+            &fixture.state,
+            SESSION,
+            request("https://example.com/allowed", None),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reply.outcome, PortalOutcome::Opened));
+        #[cfg(target_os = "macos")]
+        atomium_runtime::probes::preflight_policy("(version 1)(allow default)")
+            .await
+            .unwrap();
+    }
+    drop(traffic);
+    fixture.cleanup().await;
+}

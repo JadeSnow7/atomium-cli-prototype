@@ -1231,10 +1231,9 @@ async fn begin_open(
             .take();
         rendezvous(hook).await;
     }
-    // E-33: this load is the sole panic/opener linearization point.
-    let latched = state.panic_latched.load(Ordering::SeqCst);
+    let timeout = command.timeout;
     #[cfg(test)]
-    {
+    let latch_at_hook = {
         let hook = state
             .portals
             .hooks
@@ -1242,10 +1241,38 @@ async fn begin_open(
             .expect("opener hooks")
             .after_check
             .take();
-        rendezvous(hook).await;
-    }
-    let timeout = command.timeout;
-    let child = if latched {
+        if hook.is_some() {
+            let latched = state.panic_latched.load(Ordering::SeqCst);
+            rendezvous(hook).await;
+            Some(latched)
+        } else {
+            None
+        }
+    };
+    let (latched, child) = {
+        let _fd_guard = atomium_vm_proto::rights::spawn_fd_lock();
+        #[cfg(test)]
+        let latched = latch_at_hook.unwrap_or_else(|| state.panic_latched.load(Ordering::SeqCst));
+        #[cfg(not(test))]
+        let latched = state.panic_latched.load(Ordering::SeqCst);
+        // E-33 linearizes here while descriptor adoption is excluded.
+        let child = if latched {
+            Err(crate::isolation::panic_error())
+        } else {
+            state
+                .portals
+                .opener
+                .as_ref()
+                .ok_or_else(|| error(-32000, "opener_unavailable"))
+                .and_then(|opener| {
+                    opener
+                        .spawn(command)
+                        .map_err(|_| error(-32000, "opener_spawn_failed"))
+                })
+        };
+        (latched, child)
+    };
+    if latched {
         session.decided(
             state,
             id,
@@ -1253,22 +1280,16 @@ async fn begin_open(
             PortalDecidedBy::Panic,
             false,
         );
-        Err(crate::isolation::panic_error())
-    } else {
-        let opener = state.portals.opener.as_ref().ok_or_else(|| {
-            session.decided(
-                state,
-                id,
-                PortalDecision::Denied,
-                PortalDecidedBy::Policy,
-                false,
-            );
-            error(-32000, "opener_unavailable")
-        })?;
-        opener
-            .spawn(command)
-            .map_err(|_| error(-32000, "opener_spawn_failed"))
-    };
+    } else if state.portals.opener.is_none() {
+        session.decided(
+            state,
+            id,
+            PortalDecision::Denied,
+            PortalDecidedBy::Policy,
+            false,
+        );
+        return Err(error(-32000, "opener_unavailable"));
+    }
     #[cfg(test)]
     {
         let hook = state

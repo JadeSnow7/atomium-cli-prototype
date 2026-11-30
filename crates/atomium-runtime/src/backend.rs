@@ -44,6 +44,13 @@ pub struct RuntimeSpawnSpec {
     pub lang: Option<String>,
 }
 
+pub(crate) async fn guarded_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = atomium_vm_proto::rights::with_spawn_guard(|| cmd.spawn())?;
+    child.wait_with_output().await
+}
+
 pub struct PreparedCommand {
     cmd: Command,
 }
@@ -54,16 +61,29 @@ impl PreparedCommand {
     }
 
     pub(crate) fn spawn(mut self) -> std::io::Result<SpawnedProcess> {
-        let child = self.cmd.spawn()?;
+        let child = atomium_vm_proto::rights::with_spawn_guard(|| self.cmd.spawn())?;
         let pgid = child.id().map(|pid| pid as i64);
-        Ok(SpawnedProcess { child, pgid })
+        Ok(SandboxInstance::new(child, pgid))
     }
 }
 
-pub struct SpawnedProcess {
-    pub child: Child,
+/// A host process group is identified when the child is adopted, before any asynchronous work.
+pub struct SandboxInstance<C> {
+    pub child: C,
     pub pgid: Option<i64>,
+    pub proc_start: Option<i64>,
 }
+impl<C> SandboxInstance<C> {
+    pub fn new(child: C, pgid: Option<i64>) -> Self {
+        let proc_start = pgid.and_then(atomium_core::process_start_time);
+        Self {
+            child,
+            pgid,
+            proc_start,
+        }
+    }
+}
+pub type SpawnedProcess = SandboxInstance<Child>;
 
 #[async_trait]
 pub trait RuntimeBackend: Send + Sync {
@@ -131,5 +151,32 @@ pub trait RuntimeBackend: Send + Sync {
     fn cleanup_run_env(&self, run_dir: &Path) -> bool {
         let _ = fs::remove_dir_all(run_dir);
         !run_dir.exists()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_spawn_waits_for_descriptor_adoption() {
+        let (ready, go) = mpsc::sync_channel(0);
+        let (done, spawned) = mpsc::sync_channel(1);
+        let handle = tokio::runtime::Handle::current();
+        let guard = atomium_vm_proto::rights::spawn_fd_lock();
+        let thread = std::thread::spawn(move || {
+            let _enter = handle.enter();
+            let cmd = PreparedCommand::new(Command::new("/usr/bin/true"));
+            ready.send(()).unwrap();
+            let child = cmd.spawn().unwrap().child;
+            done.send(()).unwrap();
+            handle.block_on(child.wait_with_output()).unwrap()
+        });
+        go.recv().unwrap();
+        let early = spawned.recv_timeout(Duration::from_millis(100)).is_ok();
+        drop(guard);
+        assert!(thread.join().unwrap().status.success());
+        assert!(!early, "agent spawned during descriptor adoption");
     }
 }

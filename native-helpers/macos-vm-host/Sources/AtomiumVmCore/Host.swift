@@ -82,7 +82,7 @@ public final class VmHost: NSObject, VZVirtualMachineDelegate, VZVirtioSocketLis
             }
             do {
                 try wire.send(type, generation: generation, connID: id, purpose: purpose, right: copied)
-                if terminateAfter { queue.async { [self] in stop() } }
+                if terminateAfter { queue.async { [self] in stop(notify: true) } }
             } catch { queue.async { [self] in stop() } }
         }
     }
@@ -90,6 +90,16 @@ public final class VmHost: NSObject, VZVirtualMachineDelegate, VZVirtioSocketLis
         dispatchPrecondition(condition: .onQueue(queue))
         guard !stopping, !closing, !cancellation.isCancelled else { return }
         if spec == nil {
+            // A revoked reservation can send Stop before the first Boot reaches this queue.
+            if frame.message.type == "stop" {
+                stopping = true
+                output.async { [self] in
+                    do { try wire.send("stopped", generation: frame.generation) }
+                    catch { queue.async { [self] in terminate(status: 1) }; return }
+                    queue.async { [self] in terminate() }
+                }
+                return
+            }
             guard frame.message.type == "boot", let boot = frame.message.spec,
                   boot.generation == frame.generation else { stop(); return }
             spec = boot

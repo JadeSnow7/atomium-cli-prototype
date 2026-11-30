@@ -81,11 +81,18 @@ pub(crate) async fn finish_record(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn panic(
     state: &Arc<DaemonState>,
     reason: Option<String>,
 ) -> Result<DaemonPanicResult, RpcErr> {
-    let started = Instant::now();
+    panic_at(state, reason, Instant::now()).await
+}
+pub(crate) async fn panic_at(
+    state: &Arc<DaemonState>,
+    reason: Option<String>,
+    started: Instant,
+) -> Result<DaemonPanicResult, RpcErr> {
     let deadline = started + Duration::from_secs(5) - Duration::from_millis(20);
     if reason.as_ref().is_some_and(|reason| reason.len() > 256) {
         return Err((-32602, "panic reason exceeds 256 bytes".into(), None));
@@ -96,7 +103,7 @@ pub(crate) async fn panic(
     )
     .await
     .map_err(|_| (-32000, "panic serialization deadline exceeded".into(), None))?;
-    let (pending, active, preflights) =
+    let (pending, active, preflights, vms) =
         tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
             let _spawn = state.spawn_gate.lock().await;
             let mut preflight_registry = state.preflight_runs.lock().await;
@@ -122,11 +129,19 @@ pub(crate) async fn panic(
                     )
                 })
                 .collect::<Vec<_>>();
-            (pending, active, preflights)
+            let vms = state.l3.snapshot();
+            for vm in &vms {
+                vm.stop(true, deadline);
+            }
+            (pending, active, preflights, vms)
         })
         .await
         .map_err(|_| (-32000, "panic snapshot deadline exceeded".into(), None))?;
 
+    let mut vm_waits = tokio::task::JoinSet::new();
+    for vm in vms {
+        vm_waits.spawn(async move { (vm.run_id().to_owned(), vm.enforce_stop(deadline).await) });
+    }
     let persisted_reason = reason.map(|reason| {
         let redacted = crate::redact::SecretRedactor::default().redact(&reason);
         format!(
@@ -274,6 +289,14 @@ pub(crate) async fn panic(
         } else if active_ids.contains(&id) {
             cleanup_unverified.push(id);
         }
+    }
+    while let Some(result) = vm_waits.join_next().await {
+        let (id, verified) =
+            result.map_err(|_| (-32000, "VM shutdown worker failed".into(), None))?;
+        if !verified {
+            cleanup_unverified.push(id.clone());
+        }
+        stopped_runs.push(id);
     }
     stopped_runs.sort();
     stopped_runs.dedup();

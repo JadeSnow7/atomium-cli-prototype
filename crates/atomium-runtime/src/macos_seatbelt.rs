@@ -357,7 +357,9 @@ pub async fn run_in_seatbelt(
     extra_env: &[(&str, &str)],
 ) -> Result<std::process::Output> {
     let mut cmd = build_seatbelt_command(cfg, program, args, extra_env)?;
-    cmd.output().await.context("failed to spawn sandbox-exec")
+    crate::backend::guarded_output(&mut cmd)
+        .await
+        .context("failed to spawn sandbox-exec")
 }
 
 pub struct MacOsSeatbeltBackend;

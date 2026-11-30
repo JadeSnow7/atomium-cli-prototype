@@ -29,12 +29,18 @@ fn check_file(file: &File, max: u64) -> io::Result<()> {
     }
     Ok(())
 }
-fn copy_hash(file: &mut File, max: u64, out: &mut impl Write) -> io::Result<[u8; 32]> {
+fn copy_hash(
+    file: &mut File,
+    max: u64,
+    out: &mut impl Write,
+    active: &impl Fn() -> io::Result<()>,
+) -> io::Result<[u8; 32]> {
     file.rewind()?;
     let mut sha = Sha256::new();
     let mut buffer = [0; 65536];
     let mut size = 0;
     loop {
+        active()?;
         let n = file.read(&mut buffer)?;
         if n == 0 {
             break;
@@ -93,6 +99,14 @@ pub fn verify_opened_artifact(
     expected: [u8; 32],
     max: u64,
 ) -> io::Result<VerifiedArtifact> {
+    verify_while_active(path, expected, max, &|| Ok(()))
+}
+pub fn verify_while_active(
+    path: &Path,
+    expected: [u8; 32],
+    max: u64,
+    active: &impl Fn() -> io::Result<()>,
+) -> io::Result<VerifiedArtifact> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("missing artifact parent"))?;
@@ -107,11 +121,16 @@ pub fn verify_opened_artifact(
         },
         false,
     )?;
-    verify(at(&dir, name, libc::O_RDONLY)?, expected, max)
+    verify(at(&dir, name, libc::O_RDONLY)?, expected, max, active)
 }
-fn verify(mut file: File, expected: [u8; 32], max: u64) -> io::Result<VerifiedArtifact> {
+fn verify(
+    mut file: File,
+    expected: [u8; 32],
+    max: u64,
+    active: &impl Fn() -> io::Result<()>,
+) -> io::Result<VerifiedArtifact> {
     check_file(&file, max)?;
-    if copy_hash(&mut file, max, &mut io::sink())? != expected {
+    if copy_hash(&mut file, max, &mut io::sink(), active)? != expected {
         return Err(invalid("artifact checksum mismatch"));
     }
     file.rewind()?;
@@ -125,8 +144,12 @@ pub struct SealedArtifact {
     path: PathBuf,
     parent: File,
     pin: File,
+    retained: bool,
 }
 impl SealedArtifact {
+    pub fn retain(mut self) {
+        self.retained = true;
+    }
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -148,7 +171,9 @@ fn unlink_owned(parent: &File, path: &Path, file: &File) -> io::Result<()> {
 }
 impl Drop for SealedArtifact {
     fn drop(&mut self) {
-        let _ = unlink_owned(&self.parent, &self.path, &self.pin);
+        if !self.retained {
+            let _ = unlink_owned(&self.parent, &self.path, &self.pin);
+        }
     }
 }
 impl VerifiedArtifact {
@@ -156,16 +181,30 @@ impl VerifiedArtifact {
         &self.file
     }
     pub fn seal(&mut self, private_dir: &Path, name: &OsStr) -> io::Result<SealedArtifact> {
+        self.seal_while_active(private_dir, name, &|| Ok(()))
+    }
+    pub fn seal_while_active(
+        &mut self,
+        private_dir: &Path,
+        name: &OsStr,
+        active: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<SealedArtifact> {
+        active()?;
         let parent = directory(private_dir, true)?;
         let path = private_dir.join(name);
         let mut out = at(&parent, name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)?;
         let result = (|| {
-            if copy_hash(&mut self.file, self.max, &mut out)? != self.digest {
+            if copy_hash(&mut self.file, self.max, &mut out, active)? != self.digest {
                 return Err(invalid("source changed during staging"));
             }
             out.set_permissions(Permissions::from_mode(0o400))?;
             out.sync_all()?;
-            let verified = verify(at(&parent, name, libc::O_RDONLY)?, self.digest, self.max)?;
+            let verified = verify(
+                at(&parent, name, libc::O_RDONLY)?,
+                self.digest,
+                self.max,
+                active,
+            )?;
             let a = out.metadata()?;
             let b = verified.file.metadata()?;
             if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
@@ -174,7 +213,12 @@ impl VerifiedArtifact {
             Ok(verified.file)
         })();
         match result {
-            Ok(pin) => Ok(SealedArtifact { path, parent, pin }),
+            Ok(pin) => Ok(SealedArtifact {
+                path,
+                parent,
+                pin,
+                retained: false,
+            }),
             Err(e) => {
                 unlink_owned(&parent, &path, &out)?;
                 Err(e)

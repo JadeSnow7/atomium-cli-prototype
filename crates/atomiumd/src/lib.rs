@@ -1,5 +1,6 @@
 mod instance_lock;
 mod isolation;
+mod l3;
 mod panic_control;
 mod portal;
 mod redact;
@@ -14,3 +15,6 @@ pub use transport::{
     bind_socket, handle_connection, handle_portal_connection, serve_listener,
     serve_portal_listener, MAX_RPC_FRAME_BYTES,
 };
+
+#[cfg(test)]
+mod l3_tests;

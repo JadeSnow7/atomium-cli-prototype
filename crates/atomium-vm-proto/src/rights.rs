@@ -121,11 +121,12 @@ union Control {
     bytes: [u8; 4096],
 }
 
-fn send_part(
+fn send_part<G>(
     fd: RawFd,
     data: &[u8],
     right: Option<BorrowedFd<'_>>,
     end: Instant,
+    admit: &mut impl FnMut() -> io::Result<G>,
 ) -> io::Result<usize> {
     loop {
         wait(fd, libc::POLLOUT, Some(end))?;
@@ -147,6 +148,7 @@ fn send_part(
                 (*c).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as _) as _;
                 ptr::write_unaligned(libc::CMSG_DATA(c).cast::<RawFd>(), right.as_raw_fd());
             }
+            let _permit = admit()?;
             libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
         };
         if n > 0 {
@@ -169,16 +171,37 @@ pub fn send<T: FdMessage>(
     msg: &T,
     fd: Option<BorrowedFd<'_>>,
 ) -> io::Result<()> {
+    send_until(socket, generation, msg, fd, Instant::now() + TIMEOUT)
+}
+pub fn send_until<T: FdMessage>(
+    socket: &mut UnixStream,
+    generation: u64,
+    msg: &T,
+    fd: Option<BorrowedFd<'_>>,
+    deadline: Instant,
+) -> io::Result<()> {
+    send_guarded(socket, generation, msg, fd, deadline, || Ok(()))
+}
+
+/// Recheck revocable write authority at each nonblocking sendmsg, outside the poll wait.
+pub fn send_guarded<T: FdMessage, G>(
+    socket: &mut UnixStream,
+    generation: u64,
+    msg: &T,
+    fd: Option<BorrowedFd<'_>>,
+    deadline: Instant,
+    mut admit: impl FnMut() -> io::Result<G>,
+) -> io::Result<()> {
     validate_fd(msg, fd)?;
     let body = encode(generation, msg)?;
     let header = (body.len() as u32).to_be_bytes();
-    let end = Instant::now() + TIMEOUT;
+    let end = deadline.min(Instant::now() + TIMEOUT);
     let sock = socket.as_raw_fd();
     let result = (|| {
-        send_part(sock, &header[..1], fd, end)?;
+        send_part(sock, &header[..1], fd, end, &mut admit)?;
         for mut remaining in [&header[1..], &body] {
             while !remaining.is_empty() {
-                let n = send_part(sock, remaining, None, end)?;
+                let n = send_part(sock, remaining, None, end, &mut admit)?;
                 remaining = &remaining[n..]
             }
         }
@@ -275,14 +298,34 @@ pub fn receive<T: FdMessage>(
     socket: &mut UnixStream,
     generation: u64,
 ) -> io::Result<(T, Option<OwnedFd>)> {
+    receive_with_deadline(socket, generation, None)
+}
+pub fn receive_until<T: FdMessage>(
+    socket: &mut UnixStream,
+    generation: u64,
+    deadline: Instant,
+) -> io::Result<(T, Option<OwnedFd>)> {
+    receive_with_deadline(socket, generation, Some(deadline))
+}
+fn receive_with_deadline<T: FdMessage>(
+    socket: &mut UnixStream,
+    generation: u64,
+    deadline: Option<Instant>,
+) -> io::Result<(T, Option<OwnedFd>)> {
     let sock = socket.as_raw_fd();
     let result = (|| {
         let mut fd = None;
         let mut header = [0u8; 4];
-        let (_, start) = receive_part(sock, &mut header[..1], None, true, &mut fd)?;
+        let (_, start) = receive_part(sock, &mut header[..1], deadline, true, &mut fd)?;
         let mut fill = |mut dest: &mut [u8]| -> io::Result<()> {
             while !dest.is_empty() {
-                let (n, _) = receive_part(sock, dest, Some(start + TIMEOUT), false, &mut fd)?;
+                let (n, _) = receive_part(
+                    sock,
+                    dest,
+                    Some(deadline.map_or(start + TIMEOUT, |d| d.min(start + TIMEOUT))),
+                    false,
+                    &mut fd,
+                )?;
                 dest = &mut dest[n..];
             }
             Ok(())

@@ -88,10 +88,9 @@ pub fn sbpl_template_digest() -> String {
 }
 
 pub async fn os_build() -> Result<String> {
-    let output = Command::new("/usr/bin/sw_vers")
-        .arg("-buildVersion")
-        .output()
-        .await?;
+    let output =
+        crate::backend::guarded_output(Command::new("/usr/bin/sw_vers").arg("-buildVersion"))
+            .await?;
     if !output.status.success() {
         bail!("sw_vers could not read OS build");
     }
@@ -153,7 +152,9 @@ impl PolicyPreflight {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         Ok(Self {
-            child: Some(command.spawn()?),
+            child: Some(atomium_vm_proto::rights::with_spawn_guard(|| {
+                command.spawn()
+            })?),
             fixture: Some(private),
             started: Instant::now(),
         })
@@ -245,10 +246,13 @@ fn socket_path_forms(configured: &Path, canonical: PathBuf) -> Vec<(String, Path
 async fn boxed(cfg: &SeatbeltConfig, program: &str, args: &[&str]) -> Result<Output> {
     let mut cmd = build_seatbelt_command(cfg, program, args, &[])?;
     cmd.kill_on_drop(true);
-    tokio::time::timeout(Duration::from_secs(3), cmd.output())
-        .await
-        .context("probe command timed out")?
-        .context("probe executable failed")
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::backend::guarded_output(&mut cmd),
+    )
+    .await
+    .context("probe command timed out")?
+    .context("probe executable failed")
 }
 
 fn evidence(id: &str, passed: bool, actual: String) -> ProbeEvidence {
@@ -452,11 +456,8 @@ else:
     }
     if selected.is_none_or(|ids| ids.iter().any(|id| id == MANDATORY_PROBE_IDS[2])) {
         let script = DIRECT_EGRESS_PROBE_SCRIPT;
-        let host = Command::new(py)
-            .args(["-c", script])
-            .env_clear()
-            .output()
-            .await;
+        let host =
+            crate::backend::guarded_output(Command::new(py).args(["-c", script]).env_clear()).await;
         let host_text = host
             .ok()
             .filter(|o| o.status.success())
@@ -628,7 +629,7 @@ else:
         schema_version: "atomium-capabilities-v1".into(),
         os: std::env::consts::OS.into(),
         os_version: {
-            let output = Command::new("/usr/bin/sw_vers").arg("-productVersion").output().await?;
+            let output = crate::backend::guarded_output(Command::new("/usr/bin/sw_vers").arg("-productVersion")).await?;
             if !output.status.success() { bail!("sw_vers could not read product version"); }
             String::from_utf8(output.stdout)?.trim().to_owned()
         },
@@ -700,12 +701,13 @@ mod tests {
         let wrapped = format!(
             "import socket\ndef _timeout(self, addr): raise socket.timeout('timed out')\nsocket.socket.connect = _timeout\n{DIRECT_EGRESS_PROBE_SCRIPT}"
         );
-        let output = Command::new(system_python)
-            .args(["-c", &wrapped])
-            .env_clear()
-            .output()
-            .await
-            .unwrap();
+        let output = crate::backend::guarded_output(
+            Command::new(system_python)
+                .args(["-c", &wrapped])
+                .env_clear(),
+        )
+        .await
+        .unwrap();
         assert!(
             output.status.success(),
             "stderr={}",
