@@ -1,3 +1,6 @@
+mod portal;
+pub use portal::*;
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use ts_rs::TS;
@@ -113,6 +116,9 @@ pub struct ApprovalRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TaskEvent {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub session_id: Option<String>,
     pub seq: i64,
     pub run_id: String,
     pub timestamp_ms: i64,
@@ -142,11 +148,34 @@ pub enum TaskEventPayload {
         approval_id: String,
         approved: bool,
     },
+    PortalRequested {
+        request_id: String,
+        session_id: String,
+        portal: PortalKind,
+        target: UrlTarget,
+        route: PortalRoute,
+        grant_id: Option<String>,
+    },
+    PortalDecided {
+        request_id: String,
+        decision: PortalDecision,
+        decided_by: PortalDecidedBy,
+        opened: bool,
+    },
+    GrantChanged {
+        grant_id: String,
+        session_id: String,
+        change: GrantChange,
+        uses_left: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct RunRecord {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub session_id: Option<String>,
     pub run_id: String,
     pub profile_id: String,
     pub agent_kind: String,

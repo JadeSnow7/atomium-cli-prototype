@@ -235,6 +235,7 @@ fn approval_request_and_task_event_all_payload_variants() {
 
     for (idx, (payload, expected_type)) in cases.into_iter().enumerate() {
         let event = TaskEvent {
+            session_id: None,
             seq: (idx + 1) as i64,
             run_id: "run-42".into(),
             timestamp_ms: 1_700_000_000_000 + idx as i64,
@@ -364,6 +365,7 @@ fn capabilities_report_and_probe_evidence_roundtrip() {
 #[test]
 fn run_and_subscription_rpc_types_roundtrip() {
     let rec = RunRecord {
+        session_id: None,
         run_id: "run-123".into(),
         profile_id: "acct_a".into(),
         agent_kind: "antigravity".into(),

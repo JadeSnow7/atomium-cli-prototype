@@ -50,6 +50,12 @@ impl RunStore {
                 child_pgid       INTEGER,
                 child_proc_start INTEGER
             );
+            CREATE TABLE IF NOT EXISTS portal_grants (
+                grant_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                grant_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_portal_grants_session ON portal_grants(session_id);
             CREATE INDEX IF NOT EXISTS idx_task_runs_created ON task_runs(created_at_ms DESC);
             CREATE TABLE IF NOT EXISTS host_slot_state (
                 slot_key      TEXT PRIMARY KEY,
@@ -152,11 +158,11 @@ impl RunStore {
                 let at = now_ms();
                 if log_truncated {
                     let note=serde_json::to_string(&atomium_protocol::TaskEventPayload::LogLine {stream:"atomium".into(),line:"daemon_panic: unread output truncated during bounded stdout/stderr shutdown".into()})?;
-                    tx.execute("INSERT INTO task_events(run_id,timestamp_ms,payload_json) VALUES(?1,?2,?3)",params![record.run_id,at,note])?;
+                    tx.execute("INSERT INTO task_events(run_id,timestamp_ms,payload_json,session_id) VALUES(?1,?2,?3,?4)",params![record.run_id,at,note,record.session_id])?;
                 }
                 tx.execute(
-                    "INSERT INTO task_events(run_id,timestamp_ms,payload_json) VALUES(?1,?2,?3)",
-                    params![record.run_id, at, payload_json],
+                    "INSERT INTO task_events(run_id,timestamp_ms,payload_json,session_id) VALUES(?1,?2,?3,?4)",
+                    params![record.run_id, at, payload_json, record.session_id],
                 )?;
                 (tx.last_insert_rowid(), at)
             }
@@ -164,6 +170,7 @@ impl RunStore {
         tx.commit()?;
         Ok((
             atomium_protocol::TaskEvent {
+                session_id: record.session_id.clone(),
                 seq,
                 run_id: record.run_id.clone(),
                 timestamp_ms,
@@ -171,6 +178,15 @@ impl RunStore {
             },
             prior.is_none(),
         ))
+    }
+
+    /// A delayed startup write cannot resurrect a run already finalized by panic.
+    pub fn mark_running(&self, record: &RunRecord) -> Result<bool> {
+        let conn = SecureSqliteConnection::open(&self.db_path)?;
+        Ok(conn.execute(
+            "UPDATE task_runs SET status='running', record_json=?2, updated_at_ms=?3 WHERE run_id=?1 AND status='prepared'",
+            params![record.run_id, serde_json::to_string(record)?, record.updated_at_ms],
+        )? == 1)
     }
 
     pub fn upsert(&self, record: &RunRecord) -> Result<()> {
@@ -480,6 +496,111 @@ impl ApprovalStore {
             }
         }
         Ok(matching)
+    }
+}
+
+impl RunStore {
+    pub fn portal_grants(&self, session_id: Option<&str>) -> Result<Vec<atomium_protocol::Grant>> {
+        let conn = SecureSqliteConnection::open_with_busy_timeout(
+            &self.db_path,
+            std::time::Duration::from_millis(100),
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT grant_json FROM portal_grants WHERE ?1 IS NULL OR session_id=?1 ORDER BY grant_id",
+        )?;
+        let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    pub fn write_portal_grants(
+        &self,
+        running_run: Option<&str>,
+        grants: &[atomium_protocol::Grant],
+    ) -> Result<bool> {
+        let mut conn = SecureSqliteConnection::open_with_busy_timeout(
+            &self.db_path,
+            std::time::Duration::from_millis(100),
+        )?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(run_id) = running_run {
+            let running: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_runs WHERE run_id=?1 AND status IN ('prepared','running'))",
+                [run_id],
+                |row| row.get(0),
+            )?;
+            if !running {
+                return Ok(false);
+            }
+        }
+        for grant in grants {
+            tx.execute(
+                "INSERT INTO portal_grants (grant_id, session_id, grant_json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(grant_id) DO UPDATE SET grant_json=excluded.grant_json",
+                params![
+                    grant.grant_id,
+                    grant.session_id,
+                    serde_json::to_string(grant)?
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn revoke_portal_sessions(
+        &self,
+        sessions: &[(String, String, Vec<atomium_protocol::TaskEventPayload>)],
+    ) -> Result<(u32, Vec<atomium_protocol::TaskEvent>)> {
+        use atomium_protocol::{Grant, GrantChange, TaskEventPayload};
+        let mut conn = SecureSqliteConnection::open_with_busy_timeout(
+            &self.db_path,
+            std::time::Duration::from_millis(100),
+        )?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let at = now_ms();
+        let mut count = 0;
+        let mut events = Vec::new();
+        for (run_id, session_id, pending_decisions) in sessions {
+            for payload in pending_decisions {
+                events.push(crate::LeaseManager::insert_event(
+                    &tx,
+                    run_id,
+                    Some(session_id),
+                    payload,
+                )?);
+            }
+            let grants = {
+                let mut query =
+                    tx.prepare("SELECT grant_json FROM portal_grants WHERE session_id=?1")?;
+                let rows = query.query_map([session_id], |row| row.get::<_, String>(0))?;
+                rows.map(|row| -> Result<Grant> { Ok(serde_json::from_str(&row?)?) })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            for mut grant in grants
+                .into_iter()
+                .filter(|grant| grant.revoked_at_ms.is_none())
+            {
+                grant.revoked_at_ms = Some(at);
+                tx.execute(
+                    "UPDATE portal_grants SET grant_json=?1 WHERE grant_id=?2",
+                    params![serde_json::to_string(&grant)?, grant.grant_id],
+                )?;
+                count += 1;
+                events.push(crate::LeaseManager::insert_event(
+                    &tx,
+                    run_id,
+                    Some(session_id),
+                    &TaskEventPayload::GrantChanged {
+                        grant_id: grant.grant_id,
+                        session_id: session_id.clone(),
+                        change: GrantChange::Revoked,
+                        uses_left: grant.uses_left,
+                    },
+                )?);
+            }
+        }
+        tx.commit()?;
+        Ok((count, events))
     }
 }
 
