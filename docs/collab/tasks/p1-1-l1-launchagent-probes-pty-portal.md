@@ -1,6 +1,6 @@
 # 任务 P1.1：L1 用户态 LaunchAgent、边界强探针、交互式 PTY 与每会话 `portal.sock`
 
-> 状态：**PR 1.1a（#8）已于 `93b6b09` 合入 `main @ 3431436`；Owner 并行执行 A3 E5-a；PR 1.1b 已在独立 worktree（`feat/p1-1b-portal-url-open`）开工**
+> 状态：**PR 1.1a（#8）已于 `93b6b09` 合入 `main @ 3431436`；PR 1.1b 阻断修复已通过本地门禁，等待本版本 R2 复核。E5-a 与 RA-6 证据登记按下文 Owner A2 授权后移**
 > 修订记录：r1 草案（`2e67aa1`）→ r2（Claude 技术负责人修订）：细化三个 PR 的边界与协议骨架，补齐 `url.open` 首期白名单方案、R2 拒绝验收、E1–E5 的通过/失败判据与工程约束，并把 A1 取舍与 Owner 决策分开列出 → r3（2026-11-27，Owner 拍板 O-1～O-4 并合入 Gemini 独立核查 4 项加固）：改用原子 `O_CLOEXEC` PTY 创建防跨会话 fd 泄露；缩短 portal socket 为 `<runs_dir>/p/<12位hex>.s` 兼容 32 字符用户名；收紧 `redirect_uri`/`scope` 固定与 `query_preview` 非公开键名脱敏；明确 `p/` 仅 `file-read-metadata` 与 `open` shim 拒绝非 URL 参数 → r4（2026-11-27，Claude 按 A1 裁决 Codex 在 `db82f2d` 提出的全部开工前偏差，并记录 Owner A2 批准的 O-8）：RA-1 预检前移与 live/离线探针分离（E-16、E-17）；熔断串行化、5 秒端到端口径、幂等比较规则与 DB+socket 双锁（E-18～E-20）；E5 去 Seatbelt/TCC 混杂（E-21）；门户授权线性化与 RB-5 / 协议 §8 统一（E-22、E-23）；URL 原始预检、高熵脱敏、无覆盖发布与 `BROWSER`/`default-run`（E-24～E-26）；`url.open` argv 凭据守卫（O-8、RB-6b）；严格扁平 DTO、PTY 与 `setsid` 解耦、RC-1/RC-4/F-p 口径（E-27～E-29）；文档同步清单（附录 G）→ r5（2026-11-27，Claude 按 A1 吸纳 Gemini r4 复核与 Codex r4 复核及 E1–E4 实测（`40bd539`、`1ab8620`）的待确认项，并记录 Owner A2 批准的 O-6）：O-6 落为既定剩余限制（RC-1、§5、附录 G）；RA-5/C.2 精确白名单优先、1.1a 熔断快拒与预检竞态、锁文件不 unlink、日志排空计入 5 秒、live 探针配置路径与规范路径分测（E-30、E-31）；B.2 撤销墓碑只针对 `Allow`、`opener_gate` 与 panic 锁存的唯一线性化点、O-8 覆盖 8–15 字节并在守卫前 `refresh`、shim 在双锁后重建（E-32～E-34）；LaunchAgent 路径预算按 E4 修正为 73/97 字节；SBPL 信号规则改为 `(target same-sandbox)`，并固定跨 PR 锁序 `spawn_gate → opener_gate → spawn_fd_lock`（E-35、E-36）。
 
 **风险档位**：R2　　**授权等级**：A1（增量协议与局部设计，见附录 E）＋ A2（O-1～O-3、O-6、O-8 已获 Owner 批准；O-5 经 E2 未触发；O-7 仅在 E5 触发时决定）＋ **含 A3 前置/实测项**（O-4：LaunchAgent 加载与 TCC 对照实测，Owner 已确认亲自执行）
@@ -235,11 +235,11 @@
 - 两个并发请求熔断八个忽略 `SIGTERM` 的运行。正常数据库端到端分别为 2049.50 ms（处理 8 个）与 2049.64 ms（处理 0 个），锁存写入成功，重启保留，可用 `panic_clear` 解除。持 SQLite 写锁时分别为 2890.28 ms 与 3298.13 ms，均如实返回 `latch_persisted=false`。处理八个运行的请求全部标记为 `CleanupUnverified`，运行读回一致。解锁后，每个运行恰好一条终止审计且租约全部释放。独立的 SQLite 锁延迟回归也验证了 RPC 在 5 秒内返回。摘要见 `out/p1-1a-validation/r2/{panic-busy-false,panic-busy-true}.json`。
   - **PR 1.1a 终审补修实测参数回填（`93b6b09`）**：为消除 CI 慢盘下 8 并发熔断 SQLite 抢锁与 `-wal`/`-shm` 权限硬化 `NotFound` TOCTOU，引入叶锁 `panic_finalize_gate` 串行化入库提交（队列等待预算 `1500 ms`、单次事务 `busy_timeout = 400 ms` ≤ 500 ms、遇外部写锁冷却 `200 ms` 让同波运行快速降级、`retry_cleanup` 首轮退避 `150 ms`）。说明：E-19 的「多个运行之间并发处理」覆盖进程组终止、管道排空与目录清理阶段；最后入库提交通过该叶锁串行化以防 8 路并发写入耗尽 `400 ms` 预算。`93b6b09` 本地全工作区 `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && TMPDIR=/tmp cargo test --workspace` 全数 **263** 项 Rust 测试通过（含新增 `concurrent_wal_open_close_does_not_fail_harden_toctou` 与 `eight_runs_with_busy_database_stay_within_five_seconds_and_recover`）。
 - stdout/stderr 持续写入且后代继承写句柄时，熔断端到端为 2024.33 ms，产生一条日志截断及一条终止审计。清理全部通过，日志和审计的合成凭据金丝雀零命中。摘要见 `out/p1-1a-validation/r2/panic-pipes.json`。
-- E5-a LaunchAgent 与 TCC 对照（A3，Owner 并行执行中）→ `<pending>`；E5-b `url.open` 拉起浏览器（A3，在 1.1b 之后）→ `<pending>`
+- E5-a LaunchAgent 与 TCC 对照按 2026-11-30 A2 授权留待独立补证卡。E5-b 真实浏览器唤起单列 [A3]，待 Owner 实测。
 - PR 1.1a（#8，`93b6b09`）CI Gate 运行链接（8/8 全部通过）：https://github.com/JadeSnow7/atomium-cli-prototype/actions/runs/46013618792/job/140556569848 ；PR 1.1b CI Gate 运行链接：`<pending>`
 
 
-#### PR 1.1b 本地实现验证
+#### PR 1.1b 首轮本地实现验证（历史记录）
 
 - macOS 26.7.3（`25G342`，arm64）原生环境。完整门禁退出 0，耗时 **56.80 s**。Rust 301 项、TS/JS 54 项、Python 21 项、Shell 检查 9 项、跨层 E2E 1 项均通过。协议同步额外导出 76 项绑定，零漂移。
 - 离线 doctor 退出 0，**10/10** 必选探针通过，耗时 **4.56 s**。本会话金丝雀可连，外会话与符号链接金丝雀连接均返回 `EPERM=1`。两份 doctor JSON 扫描实际硬件标识、本机路径与凭据形态，零命中。
@@ -248,13 +248,30 @@
 - RB-6b/RB-9 夹具注入 8、15、16、28 字节合成凭据，覆盖运行中的 Vault 投影更新。SQLite、WAL、tracing、RunRecord、`events.push` 与待批视图逐字节扫描均为零命中。批准路径使用 mock opener。上游认证材料由夹具注入，当前网关上游接口接收 TCP 地址。
 - 脱敏摘要在 `out/p1-1b-validation/summary.json` 和 `out/p1-1b-validation/doctor-scan.json`。RA-6 证据登记及 E5-b 的 LaunchAgent 浏览器唤起留待 Owner 流程。
 
+#### PR 1.1b 阻断修复（2026-11-30）
+
+`source_commit = 28ce14c31d2398f25abfc7da435348ad31d86f72`。本地分支 `fix/p1-1b-astra-ultra-closure` 基于 `main@0cc79c9` 合入 `feat/p1-1b-portal-url-open@d42f761`。`DEVELOPMENT-STATUS.md` 与该 main 基线逐字节一致。
+
+| 回归项 | 修复前的失败证据 | 修复后的断言 |
+| --- | --- | --- |
+| Grant 消费截止点与余量 | 路由选中合成 Allow 后暂停。跨过截止点再恢复，未观察到 Ask | 到期、另一消费者已用完两种场景均进入 Ask，mock opener 调用 0 次，事务未改写余量和期限 |
+| 控制面 `grants.create` | 旧实现触及夹具的 SQLite 写入拦截，返回 `-32000` | 40 个 Unix RPC 请求覆盖四种金丝雀长度、原始及一次百分号编码、五类 scope 字段。全部返回 `-32014 credential_in_grant`，每个请求一条原因码审计，Grant 数为 0。SQLite、WAL、事件流、tracing、RPC 响应均零命中 |
+| `runs.start` 终态与写入失败 | 熔断后启动仍返回 Running。分别注入进程身份和状态写入故障，两次都返回成功 | 启动 RPC 实现返回与 `runs.get` 一致的已持久化终态。写入故障返回 `-32000`，进程身份已消失，清理已核验 |
+| `allow_fragment` 兼容字段 | 显式 true 时触发自动允许 | 旧记录中的 true 对空 fragment 与非空 fragment 都转 Ask，无 fragment 的正向对照仍匹配 Allow |
+
+首批 6 项测试先在合并基线上全部取得红灯。另在移除启动等待前验证了正常早退无法完成；随后在已持久化终态上持有独立 SQLite 写锁，捕获到多余启动写入导致的 `-32000`。最终提交的 7 项定向测试全部通过。进程用例使用本地开发后端，凭据用例使用运行时合成材料，宿主上游集合由夹具注入。
+
+macOS 26.7.3（25G342，arm64）干净提交执行 `TMPDIR=/tmp pnpm run ci:local`，退出 0。Rust 工作区 340 项、TS/JS 54 项、Python 21 项、Shell 9 项和原生跨层 E2E 1 项通过。协议同步通过，包含 76 项绑定导出。执行 `TMPDIR=/tmp cargo run -p atomium-cli -- doctor --emit-evidence /tmp/p1-1b-doc-ev`，退出 0，10/10 探针通过，核对两份 JSON 后清理临时目录。本 worktree 的脱敏日志在 `out/p1-1b-closure/`，红灯对应 `red.log`、`early-red.log` 和 `terminal-read-red.log`，完整复跑对应 `code-28ce14c.log`。
+
+Owner 于 2026-11-30 正式批准 A2 范围调整。E5-a（LaunchAgent 实机 TCC 对照）与 RA-6 的 `(os_build, atomiumd cdhash)` 证据登记允许后移至独立补证卡。当前 `privacy.matrix` 的 TCC 项在 `launch_agent` 为 `unverified`，在 `terminal` 和 `unknown` 为 `host_visible`，三个模式均有本地断言。E5-b 真实浏览器唤起单列 [A3]，尚待 Owner 执行。
+
 ---
 
 ### 5. 未验证部分与剩余限制
 
-- **当前状态**（2026-11-28，PR 1.1a 已合入 `main`，PR 1.1b 已开工；按章程 §5.5 分开记录）：
+- **当前状态**（2026-11-30，按章程 §5.5 分开记录）：
   - **已合并（PR 1.1a）**：E1–E4 原生夹具实验、PR 1.1a 全量 CI Gate（`ubuntu-latest` + `macos-latest`，含 Linux 原生 `-32003` 与 dev 模式测试，8/8 通过 @ `93b6b09`）及 Claude + Gemini 双 R2 终审签字均已完成，合入 `main @ 34314360abda4f9c32e65ea27e8487076a291a59`。
-  - **尚未验证 / 留待后续**：Owner A3 并行执行中的 E5-a（LaunchAgent 与 TCC 对照，目标环境验证状态另计）、E5-b（1.1b 之后执行）、RA-6 的 `(os_build, atomiumd cdhash)` 证据登记与失效单测（待 E5-a 实测结果返回后在 PR 1.1b 合并前补齐）；PR 1.1b 与 PR 1.1c 实现；工程演进项 I-6（将 E-16 策略预检下沉为 `RuntimeBackend` trait 方法，Phase 2 前）与 I-7（探针去 `python3` 依赖改用自带 probe helper，P1.2/分发前）。
+  - **尚未验证 / 留待后续**：E5-a 与 RA-6 证据登记留待独立补证卡，配套失效行为随登记机制验证。E5-b 真实浏览器唤起待 Owner 执行 [A3]。PR 1.1b 本版本待 R2 独立复核与集成，PR 1.1c 待实现；工程演进项 I-6（将 E-16 策略预检下沉为 `RuntimeBackend` trait 方法，Phase 2 前）与 I-7（探针去 `python3` 依赖改用自带 probe helper，P1.2/分发前）。
 - **O-6 既定剩余限制**（Owner 已于 2026-11-27 批准）：macOS L1 无法可靠捕获双重 fork 后调用 `setsid`、并已重挂到 PID 1 的孤儿孙进程（E3 ⑥）。对前台/后台进程组及 daemon 可追踪的后代，仍按 `(pid, 开始时间)` 独立核验 `processes_verified`；该项未通过或目录清理未通过，运行标为 `CleanupUnverified`。影响面（**推断，未实测**）：逃逸进程继承同一份 SBPL 约束；网关撤销后，它唯一放行的出网目标 `localhost:<proxy_port>` 不再有本运行的认证代理；但它可能继续读写授权的工作区副本，直至自行退出。彻底解决依赖 Phase 2 的 L3 VM。随 PR 1.1c 同步到文档（附录 G）。
 - **O-8 之后的剩余风险**：守卫只能识别 daemon **已知**的凭据片段，也就是 Vault 投影材料和 `SecretRedactor` 中精确登记的值。Box 内自行生成或从别处获得的秘密无法识别。此外，规范 URL（已排除已知凭据）在 `/usr/bin/open` 存活期间（≤ 10 秒）仍然出现在它的 argv 中，同 UID 进程可以看到。
 - **按设计保留的边界**（如实标注，不纳入 P1.1）：
@@ -830,7 +847,7 @@ struct SessionStartRequest {               // 线格式完全扁平；Serde 不�
 
 ### 交付状态
 
-- [ ] 实现完成（PR 1.1a 已合并；PR 1.1b 进行中；PR 1.1c 待启动）
-- [ ] 目标环境验证通过（macOS 原生终端基线已跑；Owner A3 E5-a 并行实测中，E5-b 待 1.1b 后执行）
+- [ ] 实现完成（PR 1.1a 已合并；PR 1.1b 本地实现与自测完成，PR 1.1c 待启动）
+- [ ] 目标环境验证通过（macOS 原生终端基线已跑；E5-a 与 RA-6 登记后移至独立补证卡，E5-b 单列 [A3] 待实测）
 - [ ] 已合并（PR 1.1a `#8` 已合入 `main @ 34314360abda4f9c32e65ea27e8487076a291a59`，8/8 CI Gate + Claude/Gemini 双签；PR 1.1b / 1.1c 待合入）
 - [ ] 已发布（需 Owner 授权）
