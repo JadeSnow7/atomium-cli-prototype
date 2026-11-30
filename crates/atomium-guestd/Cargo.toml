@@ -1,0 +1,9 @@
+[package]
+name = "atomium-guestd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+atomium-vm-proto = { path = "../atomium-vm-proto" }
+libc.workspace = true

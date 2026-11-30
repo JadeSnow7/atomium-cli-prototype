@@ -4,6 +4,8 @@ members = [
     "crates/atomium-protocol",
     "crates/atomium-core",
     "crates/atomium-runtime",
+    "crates/atomium-vm-proto",
+    "crates/atomium-guestd",
     "crates/atomium-gateway",
     "crates/atomiumd",
     "crates/atomium-cli",

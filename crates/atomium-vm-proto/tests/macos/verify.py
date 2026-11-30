@@ -1,0 +1,164 @@
+"""Build and boot the pinned, credential-free L3-1 acceptance image on a physical Mac.
+
+Requires the aarch64-unknown-linux-musl Rust target, Apple SDK and a Swift build.
+Run from the checkout root. An optional directory holds already downloaded .debs,
+named by their Debian basename. All generated media live in a private temporary root.
+"""
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+REPO = Path(__file__).resolve().parents[4]
+TARGET = "aarch64-unknown-linux-musl"
+KERNEL = "0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65"
+BASE = "https://deb.debian.org/debian/pool/main/"
+PACKAGES = {
+    "l/linux-signed-arm64/linux-image-6.12.117+deb13-arm64_6.12.117-1_arm64.deb": "73805585385c78e048e63fdfba66da36bab724c2cdebd96a3055a8a4f1ae287a",
+    "b/busybox/busybox-static_1.37.0-6+b9_arm64.deb": "c833be48abfa16bc19c4966ec93e289ff1ce5d2f1476cad3a57bd105378cd15c",
+    "e/e2fsprogs/e2fsprogs_1.47.2-3+b12_arm64.deb": "ebd315c483853fafe877e39c1f49bf725834d7af7249a98b727f2ef4fe01a5c4",
+    "g/glibc/libc6_2.41-12+deb13u5_arm64.deb": "0966fc3da1a26cc57647c68b5736f791b6e7eb498173a7993f63b6c89b4ed4f5",
+    "e/e2fsprogs/libcom-err2_1.47.2-3+b12_arm64.deb": "1acba7e14a17a3f4b8008454e1a75840a5cdff4259d3c1d369092d82089ea0d8",
+    "e/e2fsprogs/libext2fs2t64_1.47.2-3+b12_arm64.deb": "303433a742ff98337ad93e58b7e92cef224a062f4cffcaf5f0e0cb657b732081",
+    "e/e2fsprogs/libss2_1.47.2-3+b12_arm64.deb": "73d1474f43f34e02e7171ac32ca8e84899c1dea61da5b7e42065f8c37376f452",
+    "u/util-linux/libblkid1_2.41.5-0+deb13u1_arm64.deb": "d7d122b4c7a0a8ae6135a1687c9c4ce80a88f9e498c01998f634dd32caab9016",
+    "u/util-linux/libuuid1_2.41.5-0+deb13u1_arm64.deb": "448ad6b190184dbff24508ef2eda88bd737a5ffc0f9750eb779fcf9885292bea",
+}
+
+
+def sha(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def extract(root, cache):
+    fixture = root / "packages"
+    fixture.mkdir()
+    for url, expected in PACKAGES.items():
+        name = Path(url).name
+        deb = cache / name if cache else root / name
+        if not cache:
+            subprocess.run(["curl", "-fsSL", "--max-time", "1200", BASE + url, "-o", deb], check=True)
+        if sha(deb) != expected:
+            raise ValueError("Debian package digest mismatch")
+        dest = fixture / name.split("_")[0]
+        dest.mkdir()
+        tar = next(m for m in subprocess.check_output(["tar", "tf", deb], text=True).splitlines()
+                   if m.startswith("data.tar"))
+        with subprocess.Popen(["tar", "xOf", deb, tar], stdout=subprocess.PIPE) as archive:
+            subprocess.run(["tar", "xf", "-", "-C", dest], stdin=archive.stdout, check=True)
+            if archive.wait():
+                raise RuntimeError("Debian archive extraction failed")
+    return fixture
+
+
+def make_image(root, fixture, guestd):
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(REPO / "docs/prototypes/l3-0/src"))
+    import image
+
+    image.T = root
+    kernel = next(fixture.glob("linux-image-*/boot/vmlinuz*"))
+    (root / "Image").write_bytes(image.kernel_bytes(kernel.read_bytes()))
+    if sha(root / "Image") != KERNEL:
+        raise ValueError("unexpected Linux Image")
+    package = kernel.parent.parent
+    modules = {p.name.split(".ko")[0].replace("-", "_"): p for p in package.rglob("*.ko*")}
+    builtins = {Path(s).name.split(".ko")[0].replace("-", "_") for s in
+                next(package.rglob("modules.builtin")).read_text().splitlines()}
+    files = {dirname: (0o40755, b"") for dirname in
+             ["proc", "sys", "dev", "run", "tmp", "home", "workspace", "etc", "bin", "modules", "lib"]}
+    order = []
+
+    def module(name):
+        name = name.replace("-", "_")
+        path = "modules/" + name + ".ko"
+        if name in builtins or path in files:
+            return
+        data = image.modbytes(modules[name])
+        dependencies = re.search(rb"(?:^|\0)depends=([^\0]*)\0", data)
+        for dep in filter(None, dependencies[1].decode().split(",")):
+            module(dep)
+        files[path] = (0o100644, data)
+        order.append("/" + path)
+
+    for name in ["virtio_pci", "virtio_mmio", "virtio_console", "vmw_vsock_virtio_transport",
+                 "virtio_blk", "crc32c_generic", "ext4"]:
+        module(name)
+    files["modules/order"] = (0o100644, ("\n".join(order) + "\n").encode())
+    files["dev/console"] = (0o20600, b"")
+    files["etc/hostname"] = (0o100644, b"atomium-guest\n")
+    files["etc/resolv.conf"] = (0o100644, b"")
+    files["etc/mke2fs.conf"] = (0o100644, (fixture / "e2fsprogs/etc/mke2fs.conf").read_bytes())
+    files["init"] = (0o100755, guestd.read_bytes())
+    files["bin/busybox"] = (0o100755, (fixture / "busybox-static/usr/bin/busybox").read_bytes())
+    libraries = {p.name: p for p in fixture.glob("*/usr/lib/aarch64-linux-gnu/*.so*") if p.is_file()}
+
+    def binary(name, path):
+        if name in files:
+            return
+        files[name] = (0o100755, path.read_bytes())
+        headers = subprocess.check_output(["objdump", "-p", path], text=True)
+        for dep in re.findall(r"(?m)^\s*NEEDED\s+(\S+)", headers):
+            binary("lib/" + dep, libraries[dep])
+
+    binary("lib/ld-linux-aarch64.so.1", libraries["ld-linux-aarch64.so.1"])
+    binary("bin/mke2fs", fixture / "e2fsprogs/usr/sbin/mke2fs")
+    image.pack("initrd.gz", files)
+    ramdisk = root / "initrd.gz"
+    ramdisk.write_bytes(gzip.compress(gzip.decompress(ramdisk.read_bytes()), compresslevel=2, mtime=0))
+    return sha(ramdisk)
+
+
+def build_linux(env, root):
+    flags = ["--release", "--target", TARGET, "--locked", "--message-format=json"]
+    def artifacts(args):
+        result = subprocess.check_output(["cargo", *args, *flags], cwd=REPO, env=env, text=True)
+        return {a["target"]["name"]: Path(a["executable"]) for line in result.splitlines()
+                if (a := json.loads(line)).get("executable")}
+
+    binary = artifacts(["build", "-p", "atomium-guestd"])["atomium-guestd"]
+    tests = artifacts(["test", "--lib", "--no-run", "-p", "atomium-guestd", "-p", "atomium-vm-proto"])
+    test_dir = root / "linux-tests"
+    test_dir.mkdir()
+    for name, path in tests.items():
+        shutil.copyfile(path, test_dir / name)
+    return binary
+
+
+def main():
+    cache = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else None
+    env = dict(os.environ, TMPDIR="/tmp")
+    sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], env=env, text=True).strip())
+    env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER",
+                   str(sysroot / "lib/rustlib/aarch64-apple-darwin/bin/rust-lld"))
+    env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
+                   f"--remap-path-prefix={Path.home()}=/build")
+    with tempfile.TemporaryDirectory(prefix="l3-1-verify-", dir="/tmp") as tmp:
+        root = Path(tmp).resolve()
+        guestd = build_linux(env, root)
+        initrd = make_image(root, extract(root, cache), guestd)
+        helper_dir = REPO / "native-helpers/macos-vm-host"
+        bin_dir = subprocess.check_output(["swift", "build", "--disable-sandbox", "--package-path",
+                                           helper_dir, "--show-bin-path"], env=env, text=True).strip()
+        helper = root / "atomium-vm-host"
+        shutil.copyfile(Path(bin_dir) / helper.name, helper)
+        helper.chmod(0o700)
+        subprocess.run(["codesign", "-s", "-", "--entitlements", helper_dir / "entitlements.plist",
+                        "--force", helper], check=True)
+        subprocess.run(["codesign", "--verify", "--strict", helper], check=True)
+        subprocess.run(["codesign", "-d", "--entitlements", "-", helper], check=True)
+        print("kernel", KERNEL, "initrd", initrd, "guestd", sha(guestd), "helper", sha(helper), flush=True)
+        env.update(L3_FIXTURE=str(root), L3_HELPER=str(helper), L3_KERNEL_SHA256=KERNEL, L3_INITRD_SHA256=initrd)
+        subprocess.run(["cargo", "test", "--locked", "-p", "atomium-vm-proto", "--test", "macos_live",
+                        "--", "--ignored", "--nocapture"], cwd=REPO, env=env, check=True, timeout=180)
+
+
+if __name__ == "__main__":
+    main()

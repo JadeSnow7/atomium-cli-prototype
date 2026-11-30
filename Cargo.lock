@@ -243,6 +243,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "atomium-guestd"
+version = "0.2.0"
+dependencies = [
+ "atomium-vm-proto",
+ "libc",
+]
+
+[[package]]
 name = "atomium-protocol"
 version = "0.2.0"
 dependencies = [
@@ -263,6 +271,17 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "atomium-vm-proto"
+version = "0.2.0"
+dependencies = [
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
