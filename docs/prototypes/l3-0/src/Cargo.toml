@@ -1,0 +1,13 @@
+[package]
+name = "l3-spike"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+[dependencies]
+libc = { path = "../tmp/vendor/libc" }
+[[bin]]
+name = "guestd-spike"
+path = "guest.rs"
+[[bin]]
+name = "control-spike"
+path = "control.rs"

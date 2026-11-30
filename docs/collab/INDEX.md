@@ -18,6 +18,10 @@
 | `GATEWAY` | 出网白名单、防走私、keep-alive 逐请求鉴权、在途撤销 | `crates/atomium-gateway/src/` | 沙箱独占代理网关实现 |
 | `CLI_UI` | `doctor`、`launchagent`、TS client、Tauri 面板、跨层 E2E | `crates/atomium-cli/` · `packages/` · `apps/desktop/` · `scripts/test_e2e_daemon_client.mjs` | 客户端入口、桌面控制面与端到端回归入口 |
 | `P1_1` | L1 LaunchAgent、强探针、PTY、`portal.sock`、`url.open`、`C.5` 锁序、`O-1..O-8`、`G` | [p1-1 任务卡与阶段规格](tasks/p1-1-l1-launchagent-probes-pty-portal.md) | P1.1 过渡期共享规格、附录 A/B/C/G 与既定裁决（原路径保留） |
+| `ADR_0001` | L3 主路线、防降级、只读抢救、P0 凭据 | [0001-l3-linux-vm-primary-isolation.md](adr/0001-l3-linux-vm-primary-isolation.md) | Phase 1 切向 L3 轻量 Linux VM、只读抢救与 P0 凭据 A2 裁决 |
+| `L3_SPEC` | fd 3 SCM_RIGHTS、VZ 连接表、8 台熔断、ext4 流、12 探针 | [l3-linux-vm-isolation.md](../plans/l3-linux-vm-isolation.md) | L3 阶段技术规格、B3–B8 硬契约、四层门禁与 `L3-0..L3-5` 拆卡 |
+| `L3_0` | macOS 26.7.3 真机 MicroVM E-L3-1..5 原型与实测数据 | [l3-0-macos-vm-spike.md](tasks/l3-0-macos-vm-spike.md) · `docs/prototypes/l3-0/` | L3-0 原型实验卡与可复取夹具/脱敏实测结果归档 |
+| `T0_A` | WorkspaceBroker Unicode 17 折叠、保留名与 openat 事务加固 | [t0-a-broker-path-and-fd-hardening.md](tasks/t0-a-broker-path-and-fd-hardening.md) | B1/B2 保留名拦截、目录 FD 锚定与导出恢复加固任务卡与证据 |
 | `S1_ARCHIVE` | 跨 UID 原生窗口、`L1-GUI`、`no-go`、`macos-box-host` | [s1-native-gui-box.md](../prototypes/s1-native-gui-box.md) · `native-helpers/macos-box-host/` | S1 实验历史证据与归档边界（非现行产品路线） |
 | `MILESTONE` | 阶段里程碑、CI Job 与历史实测归档 | [DEVELOPMENT-STATUS.md](../../DEVELOPMENT-STATUS.md) | **仅作集成后里程碑快照**，不作实时任务状态源 |
 
