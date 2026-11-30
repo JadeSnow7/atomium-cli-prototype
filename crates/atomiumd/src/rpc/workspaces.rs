@@ -25,6 +25,13 @@ pub(crate) fn broker_err_to_rpc(err: BrokerError) -> RpcErr {
             "actual_target_digest": actual_target_digest,
             "drifted_paths": drifted_paths,
         })),
+        BrokerError::ReservedPath(_) => Some(serde_json::json!({"kind": "reserved_path"})),
+        BrokerError::CaseFoldCollision(_) => {
+            Some(serde_json::json!({"kind": "case_fold_collision"}))
+        }
+        BrokerError::CaseOnlyRename(_) => {
+            Some(serde_json::json!({"kind": "case_only_rename_unsupported"}))
+        }
         _ => None,
     };
     (code, msg, data)
@@ -37,7 +44,7 @@ pub(crate) fn handle_workspaces_import(
     state
         .broker
         .import_and_record(Path::new(&req.source_dir), req.workspace_id, req.limits)
-        .map_err(|e| (e.rpc_code(), e.to_string(), None))
+        .map_err(broker_err_to_rpc)
 }
 
 pub(crate) fn handle_workspaces_list(
@@ -276,6 +283,12 @@ pub(crate) async fn handle_approvals_request(
     }
 
     let action_kind = req.action_kind.unwrap_or_else(|| "export_patch".into());
+    if action_kind == "export_patch" {
+        state
+            .broker
+            .validate_export_plan(&candidate, &workspace)
+            .map_err(broker_err_to_rpc)?;
+    }
     let target_dir = workspace.source_dir.clone();
     let summary = req.summary.unwrap_or_else(|| {
         format!(
@@ -439,6 +452,57 @@ mod workspace_freeze_review_tests {
     use tokio::sync::Notify;
 
     use crate::session_engine::handle_runs_start;
+
+    #[tokio::test]
+    async fn approval_checks_actual_parent_spelling_before_persisting() {
+        let root =
+            std::env::temp_dir().join(format!("atomium-approval-path-{}", uuid::Uuid::now_v7()));
+        let host = root.join("host");
+        fs::create_dir_all(host.join("SOURCE")).unwrap();
+        let state = DaemonState::open(&root.join("state.sqlite")).unwrap();
+        let ws = state.broker.import_and_record(&host, None, None).unwrap();
+        let work = Path::new(&ws.working_dir);
+        fs::create_dir(work.join("source")).unwrap();
+        fs::write(work.join("source/new"), b"fixture").unwrap();
+        let candidate = state
+            .broker
+            .freeze_candidate(&ws.workspace_id, None, None, None)
+            .unwrap()
+            .0;
+        let request = ApprovalCreateRequest {
+            candidate_id: candidate.candidate_id,
+            candidate_digest: candidate.candidate_digest,
+            run_id: None,
+            action_kind: None,
+            summary: None,
+        };
+        let err = handle_approvals_request(&state, request).await.unwrap_err();
+        assert_eq!(
+            (err.0, err.2),
+            (
+                -32012,
+                Some(serde_json::json!({"kind":"case_fold_collision"}))
+            )
+        );
+        assert!(state.approvals.list().unwrap().is_empty());
+        assert!(!host.join("SOURCE/new").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn broker_path_kinds_are_machine_readable() {
+        for (err, kind) in [
+            (BrokerError::ReservedPath("p".into()), "reserved_path"),
+            (
+                BrokerError::CaseOnlyRename("p".into()),
+                "case_only_rename_unsupported",
+            ),
+        ] {
+            let (code, _, data) = broker_err_to_rpc(err);
+            assert_eq!(code, -32012);
+            assert_eq!(data.unwrap()["kind"], kind);
+        }
+    }
 
     #[tokio::test]
     async fn freeze_rejects_workspace_lease_before_active_run_registration() {
