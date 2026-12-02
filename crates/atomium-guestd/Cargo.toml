@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 atomium-vm-proto = { path = "../atomium-vm-proto" }
 libc.workspace = true
+serde_json.workspace = true

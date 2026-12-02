@@ -246,7 +246,7 @@ extern "C" fn signal_forward(signal: i32) {
         }
     }
 }
-fn execute(argv: &[String]) -> io::Result<i32> {
+fn execute(argv: &[String], env: &std::collections::HashMap<String, String>) -> io::Result<i32> {
     if argv.is_empty() || argv.len() > 128 || argv.iter().map(String::len).sum::<usize>() > 32768 {
         return Err(io::Error::other("invalid argv"));
     }
@@ -259,8 +259,12 @@ fn execute(argv: &[String]) -> io::Result<i32> {
     command
         .args(&argv[1..])
         .env_clear()
+        .envs(env)
         .env("HOME", "/home/agent")
-        .env("PATH", "/bin:/usr/bin")
+        .env("PATH", "/opt/tools/bin:/bin:/usr/bin")
+        .env("HTTP_PROXY", "http://127.0.0.1:9180")
+        .env("BROWSER", "/bin/xdg-open")
+        .env("ATOMIUM_PORTAL_SOCKET", "/run/atomium/portal.sock")
         .env("HTTPS_PROXY", "http://127.0.0.1:9180")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .current_dir("/workspace/tree")
@@ -270,6 +274,13 @@ fn execute(argv: &[String]) -> io::Result<i32> {
     unsafe {
         command.pre_exec(move || {
             checked(libc::setpgid(0, 0))?;
+            checked(libc::setrlimit(
+                libc::RLIMIT_CORE,
+                &libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                },
+            ))?;
             restrict_agent(cap_last_cap)
         });
     }
@@ -293,6 +304,78 @@ fn execute(argv: &[String]) -> io::Result<i32> {
     }
     Ok(status.code().unwrap_or(128))
 }
+fn check_swap() -> io::Result<()> {
+    // Kernels built without swap support omit /proc/swaps entirely.
+    match fs::read_to_string("/proc/swaps") {
+        Ok(table) if table.lines().skip(1).next().is_none() => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(io::Error::other("guest swap is active")),
+        Err(e) => Err(e),
+    }
+}
+
+fn project_credential(relative: &str, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if relative.len() > 1024
+        || relative
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == ".." || c.chars().any(char::is_control))
+    {
+        return Err(io::Error::other("invalid projection path"));
+    }
+    // PID 1 runs this once, before any untrusted process. HOME itself is tmpfs.
+    let dir = "/run/atomium/cred";
+    fs::create_dir(dir)?;
+    busybox(&[
+        "mount",
+        "-t",
+        "tmpfs",
+        "-o",
+        "mode=0755,nodev,nosuid,noexec",
+        "tmpfs",
+        dir,
+    ])?;
+    let file = "/run/atomium/cred/snapshot";
+    {
+        let mut handle = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(file)?;
+        handle.write_all(contents)?;
+        unsafe {
+            checked(libc::fchown(handle.as_raw_fd(), 1000, 1000))?;
+        }
+    }
+    busybox(&["mount", "-o", "remount,ro,nodev,nosuid,noexec", dir])?;
+    if !read_only(c"/run/atomium/cred")? {
+        return Err(io::Error::other("writable projection"));
+    }
+    let target = Path::new("/home/agent").join(relative);
+    let parent = target.parent().expect("home path");
+    fs::create_dir_all(parent)?;
+    for dir in parent
+        .ancestors()
+        .take_while(|p| *p != Path::new("/home/agent"))
+    {
+        busybox(&["chown", "1000:1000", dir.to_str().expect("UTF-8 home")])?;
+    }
+    // The bind target cannot be unlinked or replaced by its owner while mounted.
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .open(&target)?;
+    let target = target.to_str().expect("UTF-8 projection path");
+    busybox(&["mount", "-o", "bind", file, target])?;
+    busybox(&["mount", "-o", "remount,bind,ro,nodev,nosuid,noexec", target])?;
+    match fs::OpenOptions::new().write(true).open(target) {
+        Err(e) if e.raw_os_error() == Some(libc::EROFS) => Ok(()),
+        _ => Err(io::Error::other("projection write was not read-only")),
+    }
+}
+
 fn mount_workspace(config: &BootConfig, generation: u64, initialize: bool) -> io::Result<bool> {
     if generation != config.disk_generation || initialize && !config.initialize {
         return Err(io::Error::other("disk authority mismatch"));
@@ -416,6 +499,7 @@ fn inspect_storage() -> io::Result<GuestToHost> {
 }
 #[derive(Default)]
 struct WorkspaceState {
+    executed: bool,
     mounted: bool,
     imported: bool,
     frozen: bool,
@@ -526,14 +610,28 @@ fn serve(
             )?;
             GuestToHost::StreamComplete { sha256: digest }
         }
-        HostToGuest::RunExec { argv }
+        HostToGuest::ProjectCredential {
+            relative_home_path,
+            size,
+        } if config.mode == VmMode::Run && state.imported && !state.executed && !state.frozen => {
+            use std::io::Read;
+            if !(1..=atomium_vm_proto::MAX_PROJECTION_BYTES).contains(&(size as usize)) {
+                return Err(io::Error::other("projection size rejected"));
+            }
+            let mut contents = vec![0; size as usize];
+            TimedSocket::new(&socket, Duration::from_secs(5)).read_exact(&mut contents)?;
+            project_credential(&relative_home_path, &contents)?;
+            GuestToHost::Ok
+        }
+        HostToGuest::RunExec { argv, env }
             if state.imported
                 && !state.frozen
                 && !QUIESCING.load(Ordering::SeqCst)
                 && config.mode == VmMode::Run =>
         {
+            state.executed = true;
             GuestToHost::Exit {
-                status: execute(&argv)?,
+                status: execute(&argv, &env)?,
             }
         }
         HostToGuest::RunProbe
@@ -542,7 +640,10 @@ fn serve(
                 && !QUIESCING.load(Ordering::SeqCst)
                 && config.mode == VmMode::Run =>
         {
-            let status = execute(&["/init".into(), "--isolation-probe".into()])?;
+            let status = execute(
+                &["/init".into(), "--isolation-probe".into()],
+                &Default::default(),
+            )?;
             if status != 0 {
                 return Err(io::Error::other("isolation probe failed"));
             }
@@ -579,8 +680,57 @@ fn serve(
         )
     }
 }
+fn open_device_url() -> io::Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut args = std::env::args().skip(1);
+    let url = args
+        .next()
+        .ok_or_else(|| io::Error::other("missing device URL"))?;
+    if args.next().is_some() || url.len() > 4096 || !url.starts_with("https://") {
+        return Err(io::Error::other("invalid device URL"));
+    }
+    let mut socket = UnixStream::connect("/run/atomium/portal.sock")?;
+    socket.set_read_timeout(Some(Duration::from_secs(132)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    serde_json::to_writer(
+        &mut socket,
+        &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"portals.invoke",
+        "params":{"action":{"portal":"url.open","params":{"url":url}}}}),
+    )?;
+    socket.write_all(b"\n")?;
+    let mut reply = String::new();
+    BufReader::new(socket).take(65537).read_line(&mut reply)?;
+    if reply.len() > 65536 || !reply.ends_with('\n') {
+        return Err(io::Error::other("incomplete portal reply"));
+    }
+    let reply: serde_json::Value = serde_json::from_str(&reply)?;
+    if reply["id"] != 1 || reply["result"]["outcome"] != "opened" {
+        return Err(io::Error::other("device URL denied"));
+    }
+    Ok(())
+}
+
 pub fn main_entry() -> io::Result<()> {
+    if std::env::args_os()
+        .next()
+        .as_deref()
+        .and_then(|p| Path::new(p).file_name())
+        .is_some_and(|name| name == "xdg-open")
+    {
+        return open_device_url();
+    }
     if std::env::args().nth(1).as_deref() == Some("--isolation-probe") {
+        let mut limit = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        unsafe {
+            checked(libc::getrlimit(libc::RLIMIT_CORE, &mut limit))?;
+        }
+        if limit.rlim_max != 0 || !read_only(c"/")? {
+            return Err(io::Error::other("guest core or root policy"));
+        }
+        check_swap()?;
         crate::validate_agent_status(&fs::read_to_string("/proc/self/status")?)?;
         let ring = unsafe {
             libc::syscall(
@@ -625,9 +775,11 @@ pub fn main_entry() -> io::Result<()> {
         "/tmp",
         "/home",
         "/workspace",
+        "/opt/tools",
     ] {
         fs::create_dir_all(path)?;
     }
+    std::os::unix::fs::symlink("/init", "/bin/xdg-open")?;
     // Mount syscalls avoid userspace mount-table discovery before proc exists.
     unsafe {
         checked(libc::mount(
@@ -651,7 +803,33 @@ pub fn main_entry() -> io::Result<()> {
     for module in fs::read_to_string("/modules/order")?.lines() {
         busybox(&["insmod", module])?;
     }
-    let config = Arc::new(BootConfig::parse(&fs::read_to_string("/proc/cmdline")?)?);
+    let cmdline = fs::read_to_string("/proc/cmdline")?;
+    let config = Arc::new(BootConfig::parse(&cmdline)?);
+    check_swap()?;
+    if let Some(index) = cmdline
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("atomium.tools="))
+    {
+        let device = match (config.mode, index) {
+            (VmMode::Run, "1") => "/dev/vdb",
+            (VmMode::Run, "2") => "/dev/vdc",
+            (VmMode::Run, "3") => "/dev/vdd",
+            (VmMode::Run, "4") => "/dev/vde",
+            _ => return Err(io::Error::other("invalid tools attachment")),
+        };
+        busybox(&[
+            "mount",
+            "-t",
+            "ext4",
+            "-o",
+            "ro,noload,nodev,nosuid",
+            device,
+            "/opt/tools",
+        ])?;
+        if !read_only(c"/opt/tools")? {
+            return Err(io::Error::other("writable tools"));
+        }
+    }
     for path in ["/run", "/tmp", "/home"] {
         busybox(&["mount", "-t", "tmpfs", "-o", "nodev,nosuid", "tmpfs", path])?;
     }
@@ -743,6 +921,7 @@ mod tests {
         assert_eq!(
             request(
                 HostToGuest::RunExec {
+                    env: Default::default(),
                     argv: vec!["/bin/true".into()]
                 },
                 false

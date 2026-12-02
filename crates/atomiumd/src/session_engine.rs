@@ -444,6 +444,9 @@ async fn start_after_probes(
                 });
             }
         }
+        CredentialSpec::Injected { .. } => {
+            return Err((-32003, "injection requires L3".into()).into())
+        }
         CredentialSpec::ApiKey { .. } | CredentialSpec::Adc { .. } => {
             lease_reqs.push(LeaseRequest {
                 resource_key: format!("profile:{}:cred", profile.id),
@@ -491,6 +494,7 @@ async fn start_after_probes(
         if *pending_cancel.borrow() { anyhow::bail!("daemon panic latched"); }
         // 2. Project OAuth credentials into isolated $HOME (0600 decoded JSON) or HostKeychainSlot.
         let (projection, initial_ver, secret_redactor) = match &profile.credential {
+            CredentialSpec::Injected { .. } => anyhow::bail!("injection requires L3"),
             CredentialSpec::OauthSnapshot {
                 vault_blob_id,
                 mode,
@@ -799,7 +803,7 @@ async fn start_after_probes(
             &run_id,
             &session_id,
             req.timeout_ms.map(|ms| now_ms().saturating_add(ms)),
-            bound,
+            crate::portal::Endpoint::Socket(bound),
             crate::portal::PortalCredentials {
                 redactor: log_redactor.clone(),
                 home: run_home.clone(),

@@ -30,6 +30,14 @@ pub(crate) fn handle_profiles_list(state: &DaemonState) -> Result<Vec<IdentityPr
 }
 
 pub(crate) fn handle_profiles_upsert(state: &DaemonState, profile: &IdentityProfile) -> Result<()> {
+    if let CredentialSpec::Injected {
+        upstream_origin,
+        inject,
+        ..
+    } = &profile.credential
+    {
+        atomium_gateway::egress::l3::validate_injection(upstream_origin, inject, false)?;
+    }
     state.profiles.upsert(profile)
 }
 

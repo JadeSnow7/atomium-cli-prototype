@@ -515,25 +515,29 @@ pub async fn run_daemon() -> Result<()> {
             );
             state = state.with_l3_linux_vm(atomium_runtime::L3VmConfig::from_manifest(path.into()));
         }
-        let executable = std::env::current_exe()?.with_file_name("atomium-portal");
-        match crate::portal::portal_parent(&state.runs_dir) {
-            Err(error) => {
-                state.portals.unavailable = Some(if error.1 == "portal_dir_insecure" {
-                    "portal_dir_insecure"
-                } else {
-                    "portal_path_too_long"
-                });
+        if state.l3_config().is_some() {
+            state.portals.opener = Some(Arc::new(crate::portal::SystemOpener));
+        } else {
+            let executable = std::env::current_exe()?.with_file_name("atomium-portal");
+            match crate::portal::portal_parent(&state.runs_dir) {
+                Err(error) => {
+                    state.portals.unavailable = Some(if error.1 == "portal_dir_insecure" {
+                        "portal_dir_insecure"
+                    } else {
+                        "portal_path_too_long"
+                    });
+                }
+                Ok(_) => match crate::portal::Shim::install(&state.runs_dir, &executable) {
+                    Ok(shim) => {
+                        state.portals.shim = Some(shim);
+                        state.portals.opener = Some(Arc::new(crate::portal::SystemOpener));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        state.portals.unavailable = Some("atomium-portal binary missing");
+                    }
+                    Err(_) => anyhow::bail!("portal shim could not be installed safely"),
+                },
             }
-            Ok(_) => match crate::portal::Shim::install(&state.runs_dir, &executable) {
-                Ok(shim) => {
-                    state.portals.shim = Some(shim);
-                    state.portals.opener = Some(Arc::new(crate::portal::SystemOpener));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    state.portals.unavailable = Some("atomium-portal binary missing");
-                }
-                Err(_) => anyhow::bail!("portal shim could not be installed safely"),
-            },
         }
         Arc::new(state)
     };

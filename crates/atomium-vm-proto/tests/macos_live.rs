@@ -363,6 +363,7 @@ fn production_boot_handoff_freeze_and_rescue() -> io::Result<()> {
     for suite in suites {
         assert_eq!(
             host.guest(HostToGuest::RunExec {
+                env: Default::default(),
                 argv: vec![format!("./{suite}"), "--test-threads=1".into()]
             })?,
             GuestToHost::Exit { status: 0 },
@@ -379,6 +380,7 @@ fn production_boot_handoff_freeze_and_rescue() -> io::Result<()> {
     );
     assert_eq!(
         host.guest(HostToGuest::RunExec {
+            env: Default::default(),
             argv: vec!["/bin/busybox".into(), "true".into()]
         })?,
         GuestToHost::Exit { status: 0 }

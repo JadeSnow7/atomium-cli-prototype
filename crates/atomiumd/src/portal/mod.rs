@@ -37,7 +37,7 @@ fn not_found() -> RpcErr {
 
 pub(crate) struct OpenerCommand {
     program: &'static str,
-    args: [String; 2],
+    pub(crate) args: [String; 2],
     env: [(&'static str, std::ffi::OsString); 2],
     timeout: Duration,
     stdin_null: bool,
@@ -170,11 +170,17 @@ impl Listener {
     }
 }
 
+pub(crate) enum Endpoint {
+    Socket(BoundPortal),
+    Vm(Arc<crate::l3::SandboxInstance>),
+}
+
 struct Session {
     run_id: String,
     session_id: String,
     end_ms: Option<i64>,
-    listener: Listener,
+    listener: Option<Listener>,
+    vm: Option<Arc<crate::l3::SandboxInstance>>,
     credentials: PortalCredentials,
     pending: HashMap<String, Pending>,
     attempts: VecDeque<Instant>,
@@ -380,10 +386,10 @@ pub(crate) async fn publish(
     run_id: &str,
     session_id: &str,
     end_ms: Option<i64>,
-    bound: BoundPortal,
+    bound: Endpoint,
     credentials: PortalCredentials,
     profile: &IdentityProfile,
-) {
+) -> bool {
     let grants = template_grants(profile, session_id, now_ms(), end_ms);
     let wrote_grants = if !grants.is_empty() {
         let store = state.runs().clone();
@@ -404,12 +410,15 @@ pub(crate) async fn publish(
         false
     };
     let mut gate = state.portals.gate.lock().await;
-    let is_active = state
-        .active_runs
-        .lock()
-        .await
-        .get(run_id)
-        .is_some_and(|run| !run.cancel_in_progress);
+    let is_active = match &bound {
+        Endpoint::Socket(_) => state
+            .active_runs
+            .lock()
+            .await
+            .get(run_id)
+            .is_some_and(|run| !run.cancel_in_progress),
+        Endpoint::Vm(vm) => vm.admit(|| ()).is_ok(),
+    };
     if !is_active || state.panic_latched.load(Ordering::SeqCst) {
         drop(gate);
         drop(bound);
@@ -426,13 +435,21 @@ pub(crate) async fn publish(
                 tracing::warn!("failed to revoke aborted portal template grants");
             }
         }
-        return;
+        return false;
     }
+    let (listener, vm) = match bound {
+        Endpoint::Socket(b) => (
+            Some(Listener::serve(b, state.clone(), session_id.into())),
+            None,
+        ),
+        Endpoint::Vm(vm) => (None, Some(vm)),
+    };
     let session = Session {
         run_id: run_id.into(),
         session_id: session_id.into(),
         end_ms,
-        listener: Listener::serve(bound, state.clone(), session_id.into()),
+        listener,
+        vm,
         credentials,
         pending: HashMap::new(),
         attempts: VecDeque::new(),
@@ -462,6 +479,7 @@ pub(crate) async fn publish(
             }
         }
     }
+    true
 }
 
 pub(crate) async fn close(
@@ -470,6 +488,13 @@ pub(crate) async fn close(
     by: PortalDecidedBy,
 ) -> (u32, u32) {
     let mut gate = state.portals.gate.lock().await;
+    // Global panic owns its decisions and counters once the latch has been set.
+    if run_id.is_some()
+        && matches!(by, PortalDecidedBy::Policy)
+        && state.panic_latched.load(Ordering::SeqCst)
+    {
+        return (0, 0);
+    }
     let ids = gate
         .values()
         .filter(|session| run_id.is_none_or(|id| session.run_id == id))
@@ -477,8 +502,12 @@ pub(crate) async fn close(
         .collect::<Vec<_>>();
     let mut listeners = JoinSet::new();
     let mut sessions = Vec::with_capacity(ids.len());
+    let mut closed = 0;
     for id in ids {
         let session = gate.remove(&id).expect("registered portal");
+        if let Some(vm) = &session.vm {
+            closed += vm.closed_portals();
+        }
         let decisions = session
             .pending
             .into_iter()
@@ -497,10 +526,11 @@ pub(crate) async fn close(
             })
             .collect();
         sessions.push((session.run_id, id, decisions));
-        listeners.spawn(session.listener.shutdown());
+        if let Some(listener) = session.listener {
+            listeners.spawn(listener.shutdown());
+        }
     }
     drop(gate);
-    let mut closed = 0;
     while let Some(Ok(count)) = listeners.join_next().await {
         closed += count;
     }
@@ -838,7 +868,7 @@ fn credential_redactor(
     let mut current = credentials
         .redactor
         .lock()
-        .expect("run redactor lock poisoned");
+        .map_err(|_| error(-32014, "policy_denied"))?;
     if current
         .refresh(&credentials.home, credentials.projection.as_deref())
         .is_err()
@@ -855,9 +885,16 @@ fn credential_redactor(
         .portals
         .upstream_credentials
         .lock()
-        .expect("upstream credential guard poisoned");
+        .map_err(|_| error(-32014, "policy_denied"))?;
     let mut redactor = current.redactor.clone();
     redactor.extend_known_credentials(&upstream);
+    redactor.extend_known_credentials(
+        &*state
+            .l3
+            .known_credentials
+            .lock()
+            .map_err(|_| error(-32014, "policy_denied"))?,
+    );
     Ok(redactor)
 }
 
@@ -870,12 +907,10 @@ fn refresh_guard(
     state: &DaemonState,
     session: &Session,
     url: &ValidUrl,
-    raw: Option<&str>,
 ) -> RpcResult<crate::redact::SecretRedactor> {
     let redactor = credential_redactor(state, session)?;
-    if raw
+    if [url.raw.as_str(), url.canonical.as_str()]
         .into_iter()
-        .chain([url.canonical.as_str()])
         .any(|value| contains_credential(&redactor, value))
     {
         session.policy_denied(state, "portal_credential_in_url", "credential_in_url")?;
@@ -896,6 +931,15 @@ pub(crate) async fn invoke(
     }
     session.admit(state)?;
     let PortalAction::UrlOpen { url: raw } = req.action;
+    let redactor = credential_redactor(state, session)?;
+    let check_url = |v: &str| -> RpcResult<()> {
+        if contains_credential(&redactor, v) {
+            session.policy_denied(state, "portal_credential_in_url", "credential_in_url")?;
+            return Err(error(-32014, "credential_in_url"));
+        }
+        Ok(())
+    };
+    check_url(&raw)?;
     let url = ValidUrl::parse(&raw).map_err(|reason| {
         if session
             .policy_denied(state, "portal_invalid_url", reason)
@@ -905,7 +949,7 @@ pub(crate) async fn invoke(
         }
         error(-32602, "portal_invalid_url")
     })?;
-    let redactor = refresh_guard(state, session, &url, Some(&raw))?;
+    check_url(url.canonical.as_str())?;
     let target = url.target(&redactor);
     let now = now_ms();
     let grants = state
@@ -1165,8 +1209,8 @@ async fn begin_open(
         );
         return Err(not_found());
     }
-    if grant.is_none() {
-        refresh_guard(state, session, url, None).inspect_err(|_| {
+    {
+        refresh_guard(state, session, url).inspect_err(|_| {
             session.decided(
                 state,
                 id,
@@ -1249,7 +1293,18 @@ async fn begin_open(
             None
         }
     };
-    let (latched, child) = {
+    let spawn = || {
+        let known = state
+            .l3
+            .known_credentials
+            .lock()
+            .map_err(|_| error(-32014, "policy_denied"))?;
+        if [url.raw.as_str(), url.canonical.as_str()]
+            .into_iter()
+            .any(|v| contains_credential(&known, v))
+        {
+            return Err(error(-32014, "credential_in_url"));
+        }
         let _fd_guard = atomium_vm_proto::rights::spawn_fd_lock();
         #[cfg(test)]
         let latched = latch_at_hook.unwrap_or_else(|| state.panic_latched.load(Ordering::SeqCst));
@@ -1270,8 +1325,13 @@ async fn begin_open(
                         .map_err(|_| error(-32000, "opener_spawn_failed"))
                 })
         };
-        (latched, child)
+        Ok((latched, child))
     };
+    let (latched, child) = if let Some(vm) = &session.vm {
+        vm.admit(spawn).map_err(|_| not_found())?
+    } else {
+        spawn()
+    }?;
     if latched {
         session.decided(
             state,

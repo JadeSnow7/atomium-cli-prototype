@@ -132,6 +132,10 @@ def build_linux(env, root):
         executable = test_dir / name
         shutil.copyfile(path, executable)
         executable.chmod(0o700)
+    probe = artifacts(["build", "-p", "atomium-guestd", "--example", "l3_acceptance"])["l3_acceptance"]
+    tools = root / "tools-tree" / "bin"
+    tools.mkdir(parents=True)
+    shutil.copy(probe, tools / "l3-acceptance")
     return binary
 
 
@@ -170,7 +174,13 @@ def main():
         if args.lifecycle:
             shutil.copyfile(guestd, root / "guestd")
             manifest = root / "manifest.json"
-            manifest.write_text(json.dumps(dict(kernel=KERNEL, initrd=initrd, guestd=sha(guestd), helper=sha(helper))))
+            tools = root / "tools.img"
+            with tools.open("xb") as disk:
+                disk.truncate(8 << 20)
+            subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", root / "tools-tree", tools],
+                           env=env, check=True)
+            manifest.write_text(json.dumps(dict(kernel=KERNEL, initrd=initrd, guestd=sha(guestd),
+                                                helper=sha(helper), tools=sha(tools))))
             env.update(L3_MANIFEST=str(manifest), L3_TEST_STDIN="1")
             canary = os.urandom(24).hex().encode()
             build = subprocess.check_output(

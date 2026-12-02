@@ -9,6 +9,7 @@ use crate::redact::{shannon_entropy_bits_per_byte, SecretRedactor};
 pub(super) const PUBLIC_QUERY: [&str; 4] = ["client_id", "redirect_uri", "response_type", "scope"];
 
 pub(super) struct ValidUrl {
+    pub(super) raw: String,
     pub(super) canonical: Url,
     encoded_path: bool,
 }
@@ -52,6 +53,7 @@ impl ValidUrl {
             return Err("host_or_port");
         }
         Ok(Self {
+            raw: raw.into(),
             canonical,
             encoded_path,
         })

@@ -100,6 +100,10 @@ PresenceProof {
 
 ### 4.3 v1.2 → v1.3 增量变更日志
 
+#### L3-4
+
+`IdentityProfile.credential` 支持 `kind: "injected"`、Vault 引用 `vault_blob_id`、唯一 HTTPS 源站 `upstream_origin` 和 `inject`。注入方式为 `{"kind":"bearer"}` 或 `{"kind":"header","name":"x-api-key"}`。宿主只对绑定会话的本地 Base URL 请求代填，阻断重定向；旧凭据类型保留原线格式。L3 的隔离文件以只读 tmpfs 投影，Guest 可读取，宿主禁用写回。
+
 #### PR 1.1a
 
 - 新增 `daemon.capabilities`、`privacy.matrix`、`privacy.probe`、`daemon.panic` 和 `daemon.panic_clear`。`daemon.capabilities` 返回 `protocol_version = "1.3"`，在 `methods` 中列出这五个方法，在 `deprecated` 中列出 `subscriptions.activate`。本阶段 `portals` 为空数组。`PortalKind` 预先定义 `"url.open"` 的线格式。
@@ -229,7 +233,7 @@ struct PrivacyItem { item_id: String, status: PrivacyStatus, probe_id: Option<St
 struct DeviceRecord { device_id: String, display_name: String, platform: String, public_key_b64: String, paired_at_ms: i64 }
 ```
 
-**`CredentialSpec` 规划扩展**：新增宿主侧注入变体 `Injected { vault_blob_id, upstream_origin, inject: InjectionMode }`，其中 `upstream_origin` 在服务端静态锁死唯一目标源站（禁止客户端篡改 `Host` 或经 `3xx` 跨域重定向外带凭据），宿主对 OAuth 维护 Singleflight 单飞刷新锁。`OauthSnapshot`（`IsolatedFile`）保留用于不支持自定义 Base URL 的客户端；`OAuthStorageMode::HostKeychainSlot` 在迁移完成后移除。
+L3-4 已实现 §4.3 的固定源代填。不支持自定义 Base URL 的客户端可使用只读的 `OauthSnapshot::IsolatedFile` 投影。宿主 OAuth 单飞刷新及移除 `HostKeychainSlot` 属于后续迁移。
 
 **`TaskEventPayload` 规划新增事件**：`SessionStateChanged`、`PortalRequested`、`PortalDecided`、`EgressDecision { host, port, route_id, decision, bytes_up, bytes_down }`、`DlpRedacted { rule_id, count }`、`PrivacyProbeResult`。事件 envelope 增加可选的 `box_id`、`session_id`（`run_id` 保留兼容）。
 
