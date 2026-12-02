@@ -85,12 +85,14 @@ impl Drop for BridgePermit {
     }
 }
 fn bridge_permit() -> Option<BridgePermit> {
-    BRIDGES
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-            (n < 32).then_some(n + 1)
-        })
-        .ok()
-        .map(|_| BridgePermit)
+    let mut n = BRIDGES.load(Ordering::SeqCst);
+    while n < 32 {
+        match BRIDGES.compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(BridgePermit),
+            Err(current) => n = current,
+        }
+    }
+    None
 }
 fn bridges() -> io::Result<()> {
     let proxy = TcpListener::bind("127.0.0.1:9180")?;
