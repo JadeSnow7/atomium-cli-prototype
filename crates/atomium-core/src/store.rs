@@ -478,7 +478,7 @@ impl ApprovalStore {
     pub fn insert(&self, req: &ApprovalRequest) -> Result<()> {
         let conn = SecureSqliteConnection::open(&self.db_path)?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        let json = serde_json::to_string(req)?;
+        let json = crate::private_paths::to_string(req)?;
         conn.execute(
             r#"INSERT INTO pending_approvals (approval_id, run_id, candidate_digest, request_json, created_at_ms)
                VALUES (?1, ?2, ?3, ?4, ?5)
@@ -505,7 +505,7 @@ impl ApprovalStore {
         let mut rows = stmt.query(params![approval_id])?;
         if let Some(row) = rows.next()? {
             let json: String = row.get(0)?;
-            Ok(Some(serde_json::from_str(&json)?))
+            Ok(Some(crate::private_paths::from_str(&json)?))
         } else {
             Ok(None)
         }
@@ -518,7 +518,7 @@ impl ApprovalStore {
         let items = stmt
             .query_map([], |r| {
                 let json: String = r.get(0)?;
-                serde_json::from_str::<ApprovalRequest>(&json).map_err(|e| {
+                crate::private_paths::from_str::<ApprovalRequest>(&json).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
                         0,
                         rusqlite::types::Type::Text,

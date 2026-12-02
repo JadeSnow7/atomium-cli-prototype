@@ -9,6 +9,7 @@ pub mod artifact;
 pub mod rights;
 pub mod timed_socket;
 pub mod workspace;
+pub mod workspace_names;
 
 pub const VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 64 * 1024;
@@ -107,6 +108,7 @@ pub enum HostToGuest {
     InspectStorage,
     ImportStream,
     ExportStream,
+    Quiesce,
     RunExec {
         argv: Vec<String>,
     },

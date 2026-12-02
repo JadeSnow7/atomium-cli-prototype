@@ -281,6 +281,13 @@ enum RunCommands {
 
 #[derive(Subcommand)]
 enum WorkspaceCommands {
+    RetainedList,
+    Rescue {
+        retained_disk_id: String,
+    },
+    RetainedDiscard {
+        retained_disk_id: String,
+    },
     /// Import a host directory into the Workspace Broker and compute baseline_digest
     Import {
         source_dir: PathBuf,
@@ -296,7 +303,9 @@ enum WorkspaceCommands {
     /// List imported workspace snapshots
     List,
     /// Show a single workspace snapshot by workspace_id
-    Get { workspace_id: String },
+    Get {
+        workspace_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -813,6 +822,33 @@ async fn main() -> Result<()> {
                     let res =
                         rpc_call_expect_ok(&sock, "workspaces.import", serde_json::to_value(req)?)
                             .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                WorkspaceCommands::RetainedList => {
+                    let res = rpc_call_expect_ok(
+                        &sock,
+                        "workspaces.retained_list",
+                        serde_json::json!({}),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                WorkspaceCommands::Rescue { retained_disk_id } => {
+                    let res = rpc_call_expect_ok(
+                        &sock,
+                        "workspaces.rescue",
+                        serde_json::json!({ "retained_disk_id": retained_disk_id }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                WorkspaceCommands::RetainedDiscard { retained_disk_id } => {
+                    let res = rpc_call_expect_ok(
+                        &sock,
+                        "workspaces.retained_discard",
+                        serde_json::json!({ "retained_disk_id": retained_disk_id }),
+                    )
+                    .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
                 WorkspaceCommands::List => {

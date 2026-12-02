@@ -20,6 +20,7 @@ import type {
   ApprovalResolveRequest,
   CandidateFreezeRequest,
   CandidateSnapshot,
+  RetainedDisk,
   ExportResult,
   JsonRpcRequest,
   JsonRpcResponse,
@@ -262,6 +263,19 @@ export class AtomiumClient {
 
   async getWorkspace(workspaceId: string): Promise<WorkspaceSnapshot> {
     return this.call<WorkspaceSnapshot>("workspaces.get", { workspace_id: workspaceId });
+  }
+
+  async listRetainedDisks(): Promise<RetainedDisk[]> {
+    const { disks } = await this.call<{ disks: RetainedDisk[] }>("workspaces.retained_list");
+    return disks;
+  }
+
+  async rescueWorkspace(retainedDiskId: string): Promise<CandidateSnapshot> {
+    return this.call("workspaces.rescue", { retained_disk_id: retainedDiskId });
+  }
+
+  async discardRetainedDisk(retainedDiskId: string): Promise<{ discarded: boolean }> {
+    return this.call("workspaces.retained_discard", { retained_disk_id: retainedDiskId });
   }
 
   async freezeCandidate(req: CandidateFreezeRequest): Promise<CandidateSnapshot> {

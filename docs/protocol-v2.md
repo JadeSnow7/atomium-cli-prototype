@@ -121,6 +121,18 @@ PresenceProof {
 - `runs.start` 将进程身份与 Running 状态一并提交。子进程先结束时返回已持久化的终态记录；启动持久化失败时等待进程回收与清理核验，再返回 `-32000`。
 - `events.push` 新增 `portal_requested`、`portal_decided` 和 `grant_changed`。完整 URL 用于内存裁决及已授权 opener，持久审计记录脱敏的 `UrlTarget`，其中 `url_digest` 格式为 `sha256:<64 位小写十六进制>`。
 
+#### L3-3 工作区冻结与保留盘
+
+以下方法仅在宿主控制面可用，均以 daemon 签发的标识定位资源。
+
+| 方法 | 参数 | 返回值与行为 |
+| --- | --- | --- |
+| `workspaces.retained_list` | `{}` | `{disks: RetainedDisk[]}`，列出盘、工作区、运行、基线、逻辑大小、保留和过期时间（Unix 毫秒）、隔离与提取状态。旧盘可缺工作区绑定。 |
+| `workspaces.rescue` | `{retained_disk_id}` | 原地占用该盘已有槽位，只读提取并返回已持久化的 `CandidateSnapshot`。熔断锁存保持有效。同盘忙或终止待核实返回 `-32009`。 |
+| `workspaces.retained_discard` | `{retained_disk_id}` | 复核终止与盘身份后销毁，返回 `{discarded:true}`。未知 ID 返回 `-32004`。 |
+
+`candidates.freeze` 在 L3 上封存指定运行，返回本次或该运行已完成的正常冻结候选。保留盘须显式抢救。私有 ATW2 文件记录以 0 或 1 表示执行位，清单绑定权限与内容。任一污染条目令整流失败。正常候选的 `crash_consistent_only` 为 false，旧记录缺省也按 false 解读。抢救候选为 true，附 `retained_disk_id` 和源盘 SHA-256，可能包含未完成写入。用户审阅后通过 `approvals.request`、`approvals.resolve` 明确批准，抢救导出须同时提供候选、基线和补丁摘要。
+
 ## 5. v2 规划类型草案（随 Phase 1–4 验证落地）
 
 以下用 Rust 风格伪代码描述规划结构；实际落地时写入 `atomium-protocol` 并通过 `pnpm run gen:protocol` 导出 TS 绑定，遵循 §1 与 §9 兼容演进规则。

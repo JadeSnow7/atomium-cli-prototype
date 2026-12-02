@@ -140,6 +140,7 @@ impl DaemonState {
                     .join("broker")
             });
         let broker = WorkspaceBroker::open(db_path, &broker_dir)?;
+        broker.recover_unpublished_trees()?;
         let vault = EncryptedVault::with_provider(vault_dir, master_key_provider)?;
 
         // 1. Terminate any orphaned run process groups left behind by a crashed daemon BEFORE
@@ -149,7 +150,7 @@ impl DaemonState {
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
             Err(error) => return Err(error.into()),
         }
-        let l3 = crate::l3::recover(runs_dir, &runs, panic_latched)?;
+        let l3 = crate::l3::recover(runs_dir, &runs, &broker, panic_latched)?;
         let incomplete = runs.list_incomplete_runs_with_child()?;
         for item in incomplete {
             if l3.get(&item.record.run_id).is_some() {
@@ -537,6 +538,7 @@ pub async fn run_daemon() -> Result<()> {
         Arc::new(state)
     };
 
+    crate::l3::start_reaper(&state);
     let listener = bind_socket(&sock_path)?;
     crate::isolation::begin_live(&state, sock_path.clone()).await;
 

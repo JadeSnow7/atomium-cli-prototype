@@ -140,26 +140,30 @@ fn bounded_stream_rejects_invalid_names_types_order_and_lengths() {
         ".GiT",
         ".eNv",
         ".env.local",
+        "a:b",
+        "back\\slash",
+        "control\u{1}",
         "unlisted/child",
         &"a".repeat(1025),
         &vec!["a"; 33].join("/"),
     ] {
-        let mut b = b"ATW1".to_vec();
+        let mut b = b"ATW2".to_vec();
         record(&mut b, b'D', name);
         invalid_record(&b);
     }
     for kind in *b"LBSP" {
-        let mut b = b"ATW1".to_vec();
+        let mut b = b"ATW2".to_vec();
         record(&mut b, kind, "x");
         invalid_record(&b)
     }
-    let mut b = b"ATW1".to_vec();
+    let mut b = b"ATW2".to_vec();
     record(&mut b, b'D', "a");
     record(&mut b, b'D', "a");
     invalid_record(&b);
     for (size, chunk) in [(MAX_FILE + 1, 1), (64, 0), (1, 2), (MAX_FILE, 65537)] {
-        let mut b = b"ATW1".to_vec();
+        let mut b = b"ATW2".to_vec();
         record(&mut b, b'F', "a");
+        b.push(0);
         b.extend(size.to_be_bytes());
         b.extend((chunk as u32).to_be_bytes());
         invalid_record(&b);
@@ -178,13 +182,94 @@ fn target_volume_name_collisions_cannot_merge_two_entries() {
     if !folds {
         return;
     } // Exact duplicates are checked on every volume.
-    let mut wire = b"ATW1".to_vec();
+    let mut wire = b"ATW2".to_vec();
     record(&mut wire, b'D', "work");
     record(&mut wire, b'D', "WORK");
     assert_eq!(
         decode_into(&mut Cursor::new(wire), dst.path())
             .unwrap_err()
             .kind(),
-        std::io::ErrorKind::AlreadyExists
+        std::io::ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn executable_bit_roundtrips_and_changes_the_receipt() {
+    let src = Temp::new();
+    let script = src.path().join("script");
+    fs::write(&script, b"fixture").unwrap();
+    let plain = encode_from(&mut Vec::new(), src.path()).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o6755)).unwrap();
+    let mut wire = Vec::new();
+    let executable = encode_from(&mut wire, src.path()).unwrap();
+    assert_ne!(plain, executable);
+    let dst = Temp::new();
+    assert_eq!(decode_into(&mut &wire[..], dst.path()).unwrap(), executable);
+    assert_eq!(
+        fs::metadata(dst.path().join("script"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+}
+
+#[test]
+fn canonical_sibling_order_and_full_unicode_fold_are_required() {
+    let src = Temp::new();
+    let mut seed = Vec::new();
+    encode_from(&mut seed, src.path()).unwrap();
+    for (first, second) in [("z", "a"), ("STRASSE", "Straße"), ("K", "K")] {
+        let mut wire = seed[..4].to_vec();
+        record(&mut wire, b'D', first);
+        record(&mut wire, b'D', second);
+        invalid_record(&wire);
+    }
+}
+
+#[test]
+fn hardlinks_and_fifos_are_refused_without_opening_them() {
+    let src = Temp::new();
+    let f = src.path().join("file");
+    fs::write(&f, b"x").unwrap();
+    fs::hard_link(&f, src.path().join("alias")).unwrap();
+    assert!(encode_from(&mut Vec::new(), src.path()).is_err());
+    fs::remove_file(src.path().join("alias")).unwrap();
+    let path =
+        std::ffi::CString::new(src.path().join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert!(encode_from(&mut Vec::new(), src.path()).is_err());
+}
+
+#[test]
+fn receiver_enforces_caller_limits_and_checks_secrets_before_writing_the_file() {
+    let src = Temp::new();
+    let dst = Temp::new();
+    let value = format!("fixture-{:?}", std::time::SystemTime::now());
+    fs::write(src.path().join("file"), value.as_bytes()).unwrap();
+    let mut wire = Vec::new();
+    encode_from(&mut wire, src.path()).unwrap();
+    for limits in [
+        Limits::new(0, u64::MAX, u64::MAX),
+        Limits::new(u32::MAX, 1, u64::MAX),
+        Limits::new(u32::MAX, u64::MAX, 1),
+        Limits::default(),
+    ] {
+        assert!(
+            decode_checked(&mut &wire[..], dst.path(), limits, |bytes| bytes
+                .windows(value.len())
+                .any(|s| s == value.as_bytes()))
+            .is_err()
+        );
+        assert!(!dst.path().join("file").exists());
+    }
+}
+
+#[test]
+fn executable_flag_is_a_strict_boolean() {
+    let mut bytes = b"ATW2".to_vec();
+    record(&mut bytes, b'F', "script");
+    bytes.push(2);
+    invalid_record(&bytes);
 }

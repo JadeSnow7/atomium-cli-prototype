@@ -488,6 +488,9 @@ fn broker_and_approval_m3_types_roundtrip() {
     assert_json_roundtrip(&freeze);
 
     let cand = CandidateSnapshot {
+        crash_consistent_only: false,
+        retained_disk_id: None,
+        source_disk_sha256: None,
         candidate_id: "cand-1".into(),
         workspace_id: "ws-1".into(),
         run_id: Some("run-1".into()),
@@ -519,6 +522,20 @@ fn broker_and_approval_m3_types_roundtrip() {
         created_at_ms: 1001,
     };
     let v_cand = assert_json_roundtrip(&cand);
+    let mut legacy = v_cand.clone();
+    for key in [
+        "crash_consistent_only",
+        "retained_disk_id",
+        "source_disk_sha256",
+    ] {
+        legacy.as_object_mut().unwrap().remove(key);
+    }
+    let restored: CandidateSnapshot = serde_json::from_value(legacy).unwrap();
+    assert!(
+        !restored.crash_consistent_only
+            && restored.retained_disk_id.is_none()
+            && restored.source_disk_sha256.is_none()
+    );
     assert_eq!(v_cand["status"], "frozen");
     assert_eq!(v_cand["diff"]["entries"][0]["kind"], "modified");
 

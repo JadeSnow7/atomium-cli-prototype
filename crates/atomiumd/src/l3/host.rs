@@ -205,10 +205,21 @@ impl L3LinuxVmBackend {
         vm: &SandboxInstance,
         spec: VmSpec,
         baseline: &Path,
+        files: &[atomium_protocol::SnapshotFileEntry],
         started: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        // Initializing a fresh 1 GiB workspace includes a full-device zero scan.
         let end = Instant::now() + Duration::from_secs(90);
+        self.boot_ready(vm, spec, end, started)?;
+        self.import_baseline(vm, baseline, files, end)
+    }
+
+    pub fn boot_ready(
+        &mut self,
+        vm: &SandboxInstance,
+        spec: VmSpec,
+        end: Instant,
+        started: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
         ensure!(
             self.request(vm, HostToHelper::Boot { spec }, end)?.0 == HelperToHost::Started,
             "boot rejected"
@@ -227,6 +238,15 @@ impl L3LinuxVmBackend {
                 _ => bail!("guest handshake failed"),
             }
         }
+        Ok(())
+    }
+    fn import_baseline(
+        &mut self,
+        vm: &SandboxInstance,
+        baseline: &Path,
+        files: &[atomium_protocol::SnapshotFileEntry],
+        end: Instant,
+    ) -> Result<()> {
         let unix_seconds = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs()
@@ -248,7 +268,20 @@ impl L3LinuxVmBackend {
         );
         let (mut stream, id) = self.open(vm, Purpose::Storage, end)?;
         self.send_guest(vm, &stream, &HostToGuest::ImportStream, None)?;
-        let hash = atomium_vm_proto::workspace::encode_from(&mut stream, baseline)?;
+        let mut expected = files.iter();
+        let hash = atomium_vm_proto::workspace::encode_verified(
+            &mut stream,
+            baseline,
+            |path, size, executable, hash| {
+                expected.next().is_some_and(|f| {
+                    f.relative_path == path
+                        && f.size_bytes == size
+                        && f.executable == executable
+                        && f.sha256 == hex::encode(hash)
+                })
+            },
+        )?;
+        ensure!(expected.next().is_none(), "missing baseline record");
         ensure!(
             read_frame::<GuestToHost>(&mut stream, self.generation)?
                 == GuestToHost::StreamComplete { sha256: hash },
@@ -266,6 +299,81 @@ impl L3LinuxVmBackend {
         );
         Ok(())
     }
+    pub fn mount_extract(
+        &mut self,
+        vm: &SandboxInstance,
+        disk_generation: u64,
+        end: Instant,
+    ) -> Result<()> {
+        ensure!(
+            self.guest(
+                vm,
+                HostToGuest::MountWorkspace {
+                    disk_generation,
+                    initialize: false
+                },
+                end
+            )? == GuestToHost::StorageReady { read_only: true },
+            "read-only mount refused"
+        );
+        ensure!(
+            self.guest(vm, HostToGuest::InspectStorage, end)?
+                == GuestToHost::StorageStatus {
+                    root_read_only: true,
+                    block_read_only: true,
+                    mount_read_only: true,
+                    noload: true,
+                    write_errno: libc::EROFS
+                },
+            "read-only inspection refused"
+        );
+        Ok(())
+    }
+
+    pub fn export(
+        &mut self,
+        vm: &SandboxInstance,
+        path: &Path,
+        limits: atomium_vm_proto::workspace::Limits,
+        end: Instant,
+        contains: impl Fn(&[u8]) -> bool,
+    ) -> Result<()> {
+        let (stream, id) = self.open(vm, Purpose::Storage, end)?;
+        self.send_guest(vm, &stream, &HostToGuest::ExportStream, None)?;
+        #[cfg(all(test, target_os = "macos"))]
+        if self
+            .state
+            .l3
+            .hooks
+            .pause_stream
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.state.l3.hooks.stream_entered.notify_one();
+            while self
+                .state
+                .l3
+                .hooks
+                .pause_stream
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                vm.admit(|| ())?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut timed = atomium_vm_proto::timed_socket::TimedSocket::new(
+            &stream,
+            end.saturating_duration_since(Instant::now()),
+        );
+        let sha256 =
+            atomium_vm_proto::workspace::decode_checked(&mut timed, path, limits, contains)?;
+        ensure!(
+            read_frame::<GuestToHost>(&mut timed, self.generation)?
+                == GuestToHost::StreamComplete { sha256 },
+            "storage receipt mismatch"
+        );
+        self.release(vm, id, stream, end)
+    }
+
     pub fn execute(
         &mut self,
         vm: &SandboxInstance,
@@ -277,7 +385,21 @@ impl L3LinuxVmBackend {
         let (mut stream, id) = self.open(vm, Purpose::Control, deadline)?;
         self.send_guest(vm, &stream, &HostToGuest::RunExec { argv }, Some(manifest))?;
         started()?;
-        wait_read(&stream, deadline, || vm.revoked())?;
+        let mut quiesced = false;
+        poll_read(&stream, deadline, || {
+            ensure!(!vm.revoked(), "generation revoked");
+            if !quiesced && vm.freeze_requested() {
+                let (mut storage, id) = self.open(vm, Purpose::Storage, deadline)?;
+                self.send_guest(vm, &storage, &HostToGuest::Quiesce, None)?;
+                ensure!(
+                    read_frame::<GuestToHost>(&mut storage, self.generation)? == GuestToHost::Ok,
+                    "quiesce failed"
+                );
+                self.release(vm, id, storage, deadline)?;
+                quiesced = true;
+            }
+            Ok(())
+        })?;
         let reply = read_frame(&mut stream, self.generation)?;
         self.release(vm, id, stream, deadline)?;
         match reply {
@@ -306,7 +428,7 @@ impl L3LinuxVmBackend {
         );
         crate::l3_tests::check_private_output(&bytes, canary);
     }
-    pub fn stop(&mut self, deadline: Instant, workspace: &Path) -> Termination {
+    pub fn stop(&mut self, deadline: Instant, workspace: &Path, extraction: bool) -> Termination {
         if self.xpc.is_none() {
             self.xpc = observe_xpc(workspace);
         }
@@ -340,7 +462,8 @@ impl L3LinuxVmBackend {
             };
             if let Ok(Some(status)) = status {
                 let a = !atomium_runtime::process_group_alive(pid.into());
-                let b = (stopped && status.success()) || observed_gone(self.xpc, workspace);
+                let b =
+                    (stopped && status.success()) || observed_gone(self.xpc, workspace, extraction);
                 if a && b || Instant::now() >= deadline {
                     return Termination::new(self.generation, a, b);
                 }
@@ -363,10 +486,21 @@ impl L3LinuxVmBackend {
 }
 
 fn wait_read(stream: &UnixStream, end: Instant, revoked: impl Fn() -> bool) -> Result<()> {
-    loop {
+    poll_read(stream, end, || {
         if revoked() {
-            return Err(interrupted());
+            Err(interrupted())
+        } else {
+            Ok(())
         }
+    })
+}
+fn poll_read(
+    stream: &UnixStream,
+    end: Instant,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    loop {
+        check()?;
         let left = end.saturating_duration_since(Instant::now());
         ensure!(!left.is_zero(), "VM operation deadline");
         let mut fd = libc::pollfd {
@@ -468,20 +602,20 @@ pub(super) fn observe_xpc(workspace: &Path) -> Option<Identity> {
 pub(super) fn observe_xpc(_: &Path) -> Option<Identity> {
     None
 }
-pub(super) fn observed_gone(xpc: Option<Identity>, workspace: &Path) -> bool {
+pub(super) fn observed_gone(xpc: Option<Identity>, workspace: &Path, extraction: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
-        xpc.is_some_and(Identity::gone) && media_unheld(workspace).unwrap_or(false)
+        xpc.is_some_and(Identity::gone) && media_unheld(workspace, extraction).unwrap_or(false)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (xpc, workspace);
+        let _ = (xpc, workspace, extraction);
         false
     }
 }
 
 #[cfg(target_os = "macos")]
-fn media_unheld(workspace: &Path) -> io::Result<bool> {
+fn media_unheld(workspace: &Path, extraction: bool) -> io::Result<bool> {
     let dir = workspace.parent().expect("VM lease directory");
     for name in [
         "workspace.ext4",
@@ -491,6 +625,9 @@ fn media_unheld(workspace: &Path) -> io::Result<bool> {
         "home",
         "atomium-vm-host",
     ] {
+        if extraction && matches!(name, "overlay" | "home") {
+            continue;
+        }
         let path = dir.join(name);
         if !std::fs::symlink_metadata(&path)?.is_file()
             || !holders(&path).is_some_and(|pids| pids.is_empty())

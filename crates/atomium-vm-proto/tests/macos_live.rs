@@ -16,7 +16,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{DirBuilderExt, OpenOptionsExt},
+            fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
             net::UnixStream,
             process::CommandExt,
         },
@@ -348,25 +348,19 @@ fn production_boot_handoff_freeze_and_rescue() -> io::Result<()> {
     let src = dest.join("source");
     new_private(&src)?;
     fs::write(src.join("sample"), b"synthetic workspace contents")?;
+    fs::set_permissions(src.join("sample"), fs::Permissions::from_mode(0o600))?;
     // Run the actual musl library test executables in the candidate guest.
     // This also exercises Linux kernel-delivered MSG_CTRUNC independently of Darwin.
     let suites = ["atomium_vm_proto", "atomium_guestd"];
     for suite in suites {
         fs::copy(root.join("linux-tests").join(suite), src.join(suite))?;
+        assert_eq!(
+            fs::metadata(src.join(suite))?.permissions().mode() & 0o7777,
+            0o700
+        );
     }
     let hash = host.import(&src)?;
     for suite in suites {
-        assert_eq!(
-            host.guest(HostToGuest::RunExec {
-                argv: vec![
-                    "/bin/busybox".into(),
-                    "chmod".into(),
-                    "700".into(),
-                    suite.into()
-                ]
-            })?,
-            GuestToHost::Exit { status: 0 }
-        );
         assert_eq!(
             host.guest(HostToGuest::RunExec {
                 argv: vec![format!("./{suite}"), "--test-threads=1".into()]
@@ -392,6 +386,16 @@ fn production_boot_handoff_freeze_and_rescue() -> io::Result<()> {
     let frozen = dest.join("frozen");
     new_private(&frozen)?;
     assert_eq!(host.export(&frozen)?, hash);
+    assert_eq!(
+        fs::metadata(frozen.join("sample"))?.permissions().mode() & 0o7777,
+        0o600
+    );
+    for suite in suites {
+        assert_eq!(
+            fs::metadata(frozen.join(suite))?.permissions().mode() & 0o7777,
+            0o700
+        );
+    }
     host.stop(&baseline, true)?;
     drop(host);
     let prior = digest(&disk)?;
@@ -428,6 +432,16 @@ fn production_boot_handoff_freeze_and_rescue() -> io::Result<()> {
     let rescued = dest.join("rescued");
     new_private(&rescued)?;
     assert_eq!(host.export(&rescued)?, hash);
+    assert_eq!(
+        fs::metadata(rescued.join("sample"))?.permissions().mode() & 0o7777,
+        0o600
+    );
+    for suite in suites {
+        assert_eq!(
+            fs::metadata(rescued.join(suite))?.permissions().mode() & 0o7777,
+            0o700
+        );
+    }
     assert_eq!(
         fs::read(rescued.join("sample"))?,
         fs::read(src.join("sample"))?
