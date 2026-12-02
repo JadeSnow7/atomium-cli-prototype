@@ -129,13 +129,17 @@ def build_linux(env, root):
     test_dir = root / "linux-tests"
     test_dir.mkdir()
     for name, path in tests.items():
-        shutil.copyfile(path, test_dir / name)
+        executable = test_dir / name
+        shutil.copyfile(path, executable)
+        executable.chmod(0o700)
     return binary
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lifecycle", action="store_true", help="run the daemon lifecycle acceptance suite")
+    parser.add_argument("--fixture-parent", type=Path, default=Path("/tmp"),
+                        help="private fixture volume with room for the eight logical disk reservations")
     parser.add_argument("cache", type=Path, nargs="?")
     args = parser.parse_args()
     cache = args.cache.resolve() if args.cache else None
@@ -145,7 +149,7 @@ def main():
                    str(sysroot / "lib/rustlib/aarch64-apple-darwin/bin/rust-lld"))
     env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
                    f"--remap-path-prefix={Path.home()}=/build")
-    with tempfile.TemporaryDirectory(prefix="l3-1-verify-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="l3-1-verify-", dir=args.fixture_parent) as tmp:
         root = Path(tmp).resolve()
         guestd = build_linux(env, root)
         initrd = make_image(root, extract(root, cache), guestd)
@@ -170,7 +174,7 @@ def main():
             env.update(L3_MANIFEST=str(manifest), L3_TEST_STDIN="1")
             canary = os.urandom(24).hex().encode()
             build = subprocess.check_output(
-                ["cargo", "test", "--locked", "-p", "atomiumd", "--lib", "--no-run",
+                ["cargo", "--config", "profile.test.package.sha2.opt-level=3", "test", "--locked", "-p", "atomiumd", "--lib", "--no-run",
                  "--message-format=json"], env=env, cwd=REPO, text=True,
             )
             (executable,) = [a["executable"] for line in build.splitlines()
@@ -187,7 +191,7 @@ def main():
             if result.returncode == 0 and b"physical_lifecycle_log_capture" not in result.stderr:
                 raise RuntimeError("lifecycle log capture missing")
             for line in result.stdout.splitlines() + result.stderr.splitlines():
-                if line.startswith((b"test l3_tests::", b"test result:", b"eight physical VMs,")):
+                if line.startswith((b"test l3_tests::", b"test result:", b"eight physical VMs,", b"retained source disk sha256=")):
                     print(line.decode(errors="replace"))
             if result.returncode:
                 raise RuntimeError(f"physical lifecycle suite exited {result.returncode}")

@@ -2,6 +2,7 @@ pub mod broker;
 pub mod keychain;
 pub mod lease;
 pub mod oauth_codec;
+pub mod private_paths;
 pub mod profile;
 pub mod sqlite_security;
 pub mod store;

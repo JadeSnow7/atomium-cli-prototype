@@ -9,7 +9,7 @@ use std::{
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
-            fs::FileTypeExt,
+            fs::{DirBuilderExt, FileTypeExt},
             net::{UnixListener, UnixStream},
             process::CommandExt,
         },
@@ -236,6 +236,7 @@ pub fn restrict_agent(cap_last_cap: u32) -> io::Result<()> {
     }
     Ok(())
 }
+static QUIESCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CHILD: AtomicI32 = AtomicI32::new(0);
 extern "C" fn signal_forward(signal: i32) {
     let pid = CHILD.load(Ordering::SeqCst);
@@ -274,6 +275,9 @@ fn execute(argv: &[String]) -> io::Result<i32> {
     }
     let mut child = command.spawn()?;
     CHILD.store(child.id() as _, Ordering::SeqCst);
+    if QUIESCING.load(Ordering::SeqCst) {
+        signal_forward(libc::SIGKILL);
+    }
     let status = child.wait()?;
     // Descendants remain in this process group after the direct child exits.
     unsafe {
@@ -419,7 +423,7 @@ struct WorkspaceState {
 fn serve(
     socket: fs::File,
     config: &BootConfig,
-    state: &mut WorkspaceState,
+    state: &Mutex<WorkspaceState>,
     storage: bool,
 ) -> io::Result<()> {
     let mut stream = TimedSocket::new(&socket, Duration::from_secs(300));
@@ -427,6 +431,13 @@ fn serve(
         &mut TimedSocket::new(&socket, Duration::from_secs(5)),
         config.generation,
     )?;
+    if storage && request == HostToGuest::Quiesce && config.mode == VmMode::Run {
+        // RunExec owns the waitpid/state lock. Fence future spawns before interrupting it.
+        QUIESCING.store(true, Ordering::SeqCst);
+        signal_forward(libc::SIGKILL);
+        return write_frame(&mut stream, config.generation, &GuestToHost::Ok);
+    }
+    let mut state = state.lock().expect("workspace lock");
     if storage
         != matches!(
             request,
@@ -463,7 +474,7 @@ fn serve(
                 && config.mode == VmMode::Run =>
         {
             let staging = Path::new("/workspace/importing");
-            fs::create_dir(staging)?;
+            fs::DirBuilder::new().mode(0o700).create(staging)?;
             let imported = (|| -> io::Result<String> {
                 let digest = atomium_vm_proto::workspace::decode_into(&mut stream, staging)?;
                 busybox(&["chown", "-R", "1000:1000", "/workspace/importing"])?;
@@ -492,6 +503,7 @@ fn serve(
                 }
                 stop_writers()?;
                 unsafe {
+                    libc::sync();
                     checked(libc::mount(
                         c"/dev/vda".as_ptr(),
                         c"/workspace".as_ptr(),
@@ -515,13 +527,21 @@ fn serve(
             GuestToHost::StreamComplete { sha256: digest }
         }
         HostToGuest::RunExec { argv }
-            if state.imported && !state.frozen && config.mode == VmMode::Run =>
+            if state.imported
+                && !state.frozen
+                && !QUIESCING.load(Ordering::SeqCst)
+                && config.mode == VmMode::Run =>
         {
             GuestToHost::Exit {
                 status: execute(&argv)?,
             }
         }
-        HostToGuest::RunProbe if state.imported && !state.frozen && config.mode == VmMode::Run => {
+        HostToGuest::RunProbe
+            if state.imported
+                && !state.frozen
+                && !QUIESCING.load(Ordering::SeqCst)
+                && config.mode == VmMode::Run =>
+        {
             let status = execute(&["/init".into(), "--isolation-probe".into()])?;
             if status != 0 {
                 return Err(io::Error::other("isolation probe failed"));
@@ -680,7 +700,7 @@ pub fn main_entry() -> io::Result<()> {
             if serve(
                 stream.try_clone().expect("clone control"),
                 &config,
-                &mut mounted.lock().expect("workspace lock"),
+                &mounted,
                 port == STORAGE_PORT,
             )
             .is_err()
@@ -711,9 +731,9 @@ mod tests {
         let config = BootConfig::parse(
             "atomium.mode=run atomium.generation=7 atomium.disk_generation=7 atomium.initialize=1",
         )?;
-        let mut state = WorkspaceState::default();
+        let state = Mutex::new(WorkspaceState::default());
         let fd: std::os::fd::OwnedFd = guest.into();
-        serve(fs::File::from(fd), &config, &mut state, storage)?;
+        serve(fs::File::from(fd), &config, &state, storage)?;
         read_frame(&mut host, 7)
     }
     #[test]

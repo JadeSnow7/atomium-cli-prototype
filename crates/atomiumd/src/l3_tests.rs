@@ -97,6 +97,214 @@ fn independent_evidence_is_bound_to_generation_and_both_observations() {
 }
 
 #[cfg(target_os = "macos")]
+fn retention_journal(state: &DaemonState) -> (String, PathBuf, serde_json::Value) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let id = format!("l3-{}", uuid::Uuid::now_v7());
+    let dir = state.runs_dir.join(&id);
+    fs::create_dir(&dir).unwrap();
+    let disk = dir.join("workspace.ext4");
+    fs::write(&disk, b"synthetic retained disk").unwrap();
+    fs::write(dir.join("atomium-vm-host"), b"synthetic helper").unwrap();
+    let metadata = fs::metadata(&disk).unwrap();
+    let journal = serde_json::json!({
+        "generation": 1, "helper": {"pid": i32::MAX, "start": 1}, "xpc": null,
+        "disk": [metadata.dev(), metadata.ino(), metadata.len()],
+        "boot_permitted": false, "phase": "Running", "retain": true,
+        "proof": null, "retained_at_ms": null, "created_at_ms": 1,
+        "manifest": "synthetic-pinned-manifest"
+    });
+    fs::write(
+        dir.join("lease.json"),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(dir.join("lease.json"), fs::Permissions::from_mode(0o600)).unwrap();
+    (id, dir, journal)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_does_not_restart_retention_after_interrupted_stop() {
+    for nested in [false, true] {
+        let root = private_root();
+        let state = DaemonState::open(&root.join("state.sqlite")).unwrap();
+        let (_, dir, mut journal) = retention_journal(&state);
+        if nested {
+            let original = journal.clone();
+            journal["original"] = original;
+            journal["generation"] = 2.into();
+            journal["phase"] = "Extracting".into();
+        }
+        let path = dir.join("lease.json");
+        fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+        crate::l3::recover(&state.runs_dir, &state.runs, &state.broker, true).unwrap();
+        let retained = dir.exists();
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+        assert!(!retained, "recovery restarted the expired retention window");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_without_committed_final_credentials_disables_rescue() {
+    for nested in [false, true] {
+        for (committed, proof, marker) in [
+            (false, false, Some(false)),
+            (false, true, Some(false)),
+            (true, true, Some(true)),
+            (true, true, None),
+        ] {
+            let root = private_root();
+            let state = DaemonState::open(&root.join("state.sqlite")).unwrap();
+            let (_, dir, mut journal) = retention_journal(&state);
+            journal["retained_at_ms"] = crate::state::now_ms().into();
+            if let Some(marker) = marker {
+                journal["credential_guard_committed"] = marker.into();
+            }
+            if committed {
+                journal["phase"] = "Retained".into();
+            }
+            if proof {
+                journal["proof"] = serde_json::json!({
+                    "generation": 1, "group_empty": true, "vz_stopped": true
+                });
+            }
+            if nested {
+                let original = journal.clone();
+                journal["original"] = original;
+                journal["generation"] = 2.into();
+                journal["proof"] = serde_json::Value::Null;
+                journal["phase"] = "Extracting".into();
+            }
+            fs::write(
+                dir.join("lease.json"),
+                serde_json::to_vec(&journal).unwrap(),
+            )
+            .unwrap();
+            crate::l3::recover(&state.runs_dir, &state.runs, &state.broker, true).unwrap();
+            let recovered: serde_json::Value =
+                serde_json::from_reader(fs::File::open(dir.join("lease.json")).unwrap()).unwrap();
+            let can_rescue = recovered["manifest"].is_string();
+            drop(state);
+            fs::remove_dir_all(root).unwrap();
+            assert_eq!(
+                can_rescue, committed,
+                "uncommitted credential guard survived recovery"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_retention_uses_creation_bounds_and_preserves_existing_starts() {
+    const TTL: i64 = 24 * 60 * 60 * 1000;
+    for case in ["created", "birth", "record", "unknown", "existing"] {
+        let root = private_root();
+        let state = DaemonState::open(&root.join("state.sqlite")).unwrap();
+        let (id, dir, mut journal) = retention_journal(&state);
+        let now = crate::state::now_ms();
+        let mut at = now;
+        match case {
+            "created" => journal["created_at_ms"] = (now - TTL / 2).into(),
+            "birth" => {
+                journal.as_object_mut().unwrap().remove("created_at_ms");
+                at = now + TTL + 1;
+            }
+            "record" => {
+                journal.as_object_mut().unwrap().remove("created_at_ms");
+                let record = serde_json::from_value(serde_json::json!({
+                    "run_id": id, "profile_id": "synthetic", "agent_kind": "codex",
+                    "program": "synthetic", "args": [], "status": "running",
+                    "cleanup_verified": false, "token_refreshed": false,
+                    "created_at_ms": 1, "updated_at_ms": now
+                }))
+                .unwrap();
+                state.runs.upsert(&record).unwrap();
+            }
+            "unknown" => {
+                journal.as_object_mut().unwrap().remove("created_at_ms");
+                at = 0;
+            }
+            "existing" => journal["retained_at_ms"] = now.into(),
+            _ => unreachable!(),
+        }
+        fs::write(
+            dir.join("lease.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        crate::l3::recover_at(&state.runs_dir, &state.runs, &state.broker, true, at).unwrap();
+        if matches!(case, "created" | "existing") {
+            let recovered: serde_json::Value =
+                serde_json::from_reader(fs::File::open(dir.join("lease.json")).unwrap()).unwrap();
+            let start = recovered["retained_at_ms"].as_i64().unwrap();
+            assert_eq!(
+                start,
+                if case == "created" {
+                    now - TTL / 2
+                } else {
+                    now
+                }
+            );
+            crate::l3::recover_at(
+                &state.runs_dir,
+                &state.runs,
+                &state.broker,
+                true,
+                start + TTL,
+            )
+            .unwrap();
+        }
+        let retained = dir.exists();
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            !retained,
+            "retention failed to expire at the conservative deadline for {case}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn expired_recovery_remains_quarantined_until_the_disk_is_unheld() {
+    let root = private_root();
+    let state = DaemonState::open(&root.join("state.sqlite")).unwrap();
+    let (id, dir, _) = retention_journal(&state);
+    let disk = dir.join("workspace.ext4");
+    let held = fs::File::open(&disk).unwrap();
+    let registry = crate::l3::recover_at(
+        &state.runs_dir,
+        &state.runs,
+        &state.broker,
+        true,
+        crate::state::now_ms(),
+    )
+    .unwrap();
+    assert!(registry.get(&id).is_some());
+    let journal: serde_json::Value =
+        serde_json::from_reader(fs::File::open(dir.join("lease.json")).unwrap()).unwrap();
+    assert_eq!(journal["phase"], "CleanupUnverified");
+    assert_eq!(journal["retained_at_ms"], 1);
+    assert_eq!(fs::read(&disk).unwrap(), b"synthetic retained disk");
+    drop(held);
+    let registry = crate::l3::recover_at(
+        &state.runs_dir,
+        &state.runs,
+        &state.broker,
+        true,
+        crate::state::now_ms(),
+    )
+    .unwrap();
+    assert!(registry.get(&id).is_none());
+    assert!(!dir.exists());
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
 fn physical_root() -> PathBuf {
     use std::os::unix::fs::DirBuilderExt;
     let manifest = PathBuf::from(std::env::var_os("L3_MANIFEST").expect("physical fixture"));
@@ -168,6 +376,22 @@ pub(super) fn check_private_output(bytes: &[u8], canary: &[u8]) {
 }
 
 #[cfg(target_os = "macos")]
+fn physical_canary() -> String {
+    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VALUE
+        .get_or_init(|| {
+            if std::env::var_os("L3_TEST_STDIN").is_some() {
+                let mut value = String::new();
+                std::io::stdin().read_line(&mut value).unwrap();
+                value.trim_end().to_owned()
+            } else {
+                atomium_core::EncryptedVault::digest_hex(uuid::Uuid::now_v7().as_bytes())
+            }
+        })
+        .clone()
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires the signed helper and pinned physical Mac fixture"]
 async fn physical_eight_vms_parallel_panic() {
@@ -182,13 +406,7 @@ async fn physical_eight_vms_parallel_panic() {
             .unwrap();
         tracing::info!("physical_lifecycle_log_capture");
     }
-    let canary = if std::env::var_os("L3_TEST_STDIN").is_some() {
-        let mut value = String::new();
-        std::io::stdin().read_line(&mut value).unwrap();
-        value.trim_end().to_owned()
-    } else {
-        atomium_core::EncryptedVault::digest_hex(uuid::Uuid::now_v7().as_bytes())
-    };
+    let canary = physical_canary();
     assert!(canary.len() >= 16);
     *state.l3.hooks.canary.lock().unwrap() = Some(canary.as_bytes().to_vec());
     let scan = |bytes: &[u8]| check_private_output(bytes, canary.as_bytes());
@@ -206,8 +424,16 @@ async fn physical_eight_vms_parallel_panic() {
     let traffic = RightsTraffic::start();
     let mut ids = Vec::new();
     let mut errors = Vec::new();
-    for _ in 0..MAX_L3_VMS {
-        let req=serde_json::from_value(serde_json::json!({"profile_id":"test","program":"/bin/busybox","args":["sh","-c","exec /bin/busybox sleep 600",canary]})).unwrap();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let ws = state.broker.import_and_record(&source, None, None).unwrap();
+    for slot in 0..MAX_L3_VMS {
+        let script = if slot == 0 {
+            "echo recovered > new-file && /bin/busybox chmod 700 new-file && /bin/busybox sync && exec /bin/busybox sleep 600"
+        } else {
+            "exec /bin/busybox sleep 600"
+        };
+        let req=serde_json::from_value(serde_json::json!({"profile_id":"test","program":"/bin/busybox","args":["sh","-c",script,canary],"workspace_id":(slot==0).then_some(&ws.workspace_id)})).unwrap();
         match crate::session_engine::handle_runs_start(&state, req).await {
             Ok(record) => ids.push(record.run_id),
             Err(e) => {
@@ -262,6 +488,7 @@ async fn physical_eight_vms_parallel_panic() {
     assert!(elapsed <= Duration::from_secs(5));
     assert_eq!(value["result"]["cleanup_unverified"], serde_json::json!([]));
     assert_eq!(value["result"]["stopped_runs"].as_array().unwrap().len(), 8);
+    let retained = ids[0].clone();
     for id in ids {
         let dir = state.runs_dir.join(&id);
         assert!(state.runs.get(&id).unwrap().unwrap().cleanup_verified);
@@ -297,6 +524,35 @@ async fn physical_eight_vms_parallel_panic() {
             .load(std::sync::atomic::Ordering::SeqCst),
         8
     );
+    assert!(state.l3.full());
+    let source_hash = {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        std::io::copy(
+            &mut fs::File::open(state.runs_dir.join(&retained).join("workspace.ext4")).unwrap(),
+            &mut hash,
+        )
+        .unwrap();
+        hex::encode(hash.finalize())
+    };
+    let rescued = workspace_rpc(
+        &state,
+        "workspaces.rescue",
+        serde_json::json!({"retained_disk_id":retained}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(rescued["source_disk_sha256"], source_hash);
+    eprintln!("retained source disk sha256={source_hash}");
+    assert_eq!(rescued["crash_consistent_only"], true);
+    assert!(!state.l3.full() && !state.runs_dir.join(&retained).exists());
+    assert!(!source.join("new-file").exists());
+    approve_recovery(&state, &rescued).await;
+    assert_eq!(fs::read(source.join("new-file")).unwrap(), b"recovered\n");
+    for name in ["state.sqlite", "state.sqlite-wal"] {
+        scan(&fs::read(root.join(name)).unwrap());
+    }
     drop(wal);
     eprintln!(
         "eight physical VMs, panic RPC elapsed_ms={}",
@@ -571,5 +827,524 @@ impl Drop for RightsTraffic {
         for thread in self.threads.drain(..) {
             thread.join().unwrap();
         }
+    }
+}
+
+async fn workspace_rpc(
+    state: &Arc<DaemonState>,
+    method: &str,
+    params: serde_json::Value,
+) -> atomium_protocol::JsonRpcResponse {
+    let req = serde_json::from_value(
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+    )
+    .unwrap();
+    crate::dispatch(&req, state).await.0
+}
+
+#[tokio::test]
+async fn retained_controls_reject_unknown_paths_and_unknown_disks() {
+    use serde_json::json;
+    let root = private_root();
+    let state = Arc::new(DaemonState::open(&root.join("state.sqlite")).unwrap());
+    let reply = workspace_rpc(&state, "workspaces.retained_list", json!({})).await;
+    assert_eq!(reply.result, Some(json!({"disks":[]})));
+    for method in ["workspaces.retained_discard", "workspaces.rescue"] {
+        assert_eq!(
+            workspace_rpc(
+                &state,
+                method,
+                json!({"retained_disk_id":"unknown","source_dir":"/tmp"})
+            )
+            .await
+            .error
+            .unwrap()
+            .code,
+            -32602
+        );
+        assert_eq!(
+            workspace_rpc(&state, method, json!({"retained_disk_id":"unknown"}))
+                .await
+                .error
+                .unwrap()
+                .code,
+            -32004
+        );
+    }
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extraction_reuses_one_of_eight_slots_and_rejects_a_second_owner() {
+    let slots = Lifecycle::default();
+    for n in 0..8 {
+        let vm = slots.reserve(n.to_string()).unwrap();
+        slots.phase(&vm, VmPhase::Retained).unwrap();
+    }
+    let old = slots.get("0").unwrap();
+    let new = slots.claim_retained(&old, VmPhase::Extracting).unwrap();
+    assert!(!Arc::ptr_eq(&new, &old));
+    assert!(slots.full());
+    assert!(slots.claim_retained(&old, VmPhase::Extracting).is_err());
+    assert!(slots.claim_retained(&new, VmPhase::Extracting).is_err());
+    assert!(slots.reserve("ninth".into()).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a signed physical Mac fixture"]
+async fn physical_workspace_freeze_and_rescue_review() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    for rescue in [false, true] {
+        let root = physical_root();
+        let state = physical_state(&root).await;
+        let host = root.join("source");
+        fs::create_dir(&host).unwrap();
+        fs::write(host.join("script"), b"baseline").unwrap();
+        fs::set_permissions(host.join("script"), fs::Permissions::from_mode(0o700)).unwrap();
+        let ws = state.broker.import_and_record(&host, None, None).unwrap();
+        let program = if rescue {
+            "test -x script && echo changed > script && /bin/busybox sync && exec /bin/busybox sleep 120"
+        } else {
+            "test -x script && echo changed > script"
+        };
+        let req=serde_json::from_value(json!({"profile_id":"test","workspace_id":ws.workspace_id,"program":"/bin/busybox","args":["sh","-c",program]})).unwrap();
+        let run = crate::session_engine::handle_runs_start(&state, req)
+            .await
+            .unwrap();
+        let vm = state.l3.get(&run.run_id);
+        let candidate = if rescue {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            crate::panic_control::panic(&state, None).await.unwrap();
+            let disks = workspace_rpc(&state, "workspaces.retained_list", json!({}))
+                .await
+                .result
+                .unwrap();
+            let disk = &disks["disks"][0];
+            assert_eq!(disk["run_id"], run.run_id);
+            let reply = workspace_rpc(
+                &state,
+                "workspaces.rescue",
+                json!({"retained_disk_id":disk["retained_disk_id"]}),
+            )
+            .await;
+            assert!(state
+                .panic_latched
+                .load(std::sync::atomic::Ordering::SeqCst));
+            reply.result.unwrap()
+        } else {
+            if let Some(vm) = vm {
+                assert!(
+                    vm.wait(std::time::Instant::now() + std::time::Duration::from_secs(30))
+                        .await
+                );
+            }
+            workspace_rpc(
+                &state,
+                "candidates.freeze",
+                json!({"workspace_id":ws.workspace_id,"run_id":run.run_id}),
+            )
+            .await
+            .result
+            .unwrap()
+        };
+        assert_eq!(candidate["crash_consistent_only"], rescue);
+        assert_eq!(fs::read(host.join("script")).unwrap(), b"baseline");
+        let pending=workspace_rpc(&state,"approvals.request",json!({"candidate_id":candidate["candidate_id"],"candidate_digest":candidate["candidate_digest"]})).await.result.unwrap();
+        let result=workspace_rpc(&state,"approvals.resolve",json!({"approval_id":pending["approval_id"],"candidate_digest":candidate["candidate_digest"],"baseline_digest":candidate["baseline_digest"],"patch_digest":candidate["patch_digest"],"approved":true})).await;
+        assert!(result.error.is_none());
+        assert_eq!(fs::read(host.join("script")).unwrap(), b"changed\n");
+        assert_ne!(
+            fs::metadata(host.join("script"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o100,
+            0
+        );
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn approve_recovery(state: &Arc<DaemonState>, c: &serde_json::Value) {
+    use serde_json::json;
+    let req = json!({"candidate_id":c["candidate_id"],"candidate_digest":c["candidate_digest"]});
+    let mut spoof = req.clone();
+    spoof["run_id"] = json!("other");
+    assert_eq!(
+        workspace_rpc(state, "approvals.request", spoof)
+            .await
+            .error
+            .unwrap()
+            .code,
+        -32011
+    );
+    let a = workspace_rpc(state, "approvals.request", req)
+        .await
+        .result
+        .unwrap();
+    let mut bind = json!({"approval_id":a["approval_id"],"approved":true,"candidate_digest":c["candidate_digest"]});
+    assert_eq!(
+        workspace_rpc(state, "approvals.resolve", bind.clone())
+            .await
+            .error
+            .unwrap()
+            .code,
+        -32001
+    );
+    bind["baseline_digest"] = c["baseline_digest"].clone();
+    bind["patch_digest"] = c["patch_digest"].clone();
+    assert!(workspace_rpc(state, "approvals.resolve", bind)
+        .await
+        .result
+        .is_some());
+}
+
+#[cfg(target_os = "macos")]
+async fn workspace_writer(state: &Arc<DaemonState>, ws: &str, script: &str) -> String {
+    let req=serde_json::from_value(serde_json::json!({"profile_id":"test","workspace_id":ws,"program":"/bin/busybox","args":["sh","-ec",script]})).unwrap();
+    crate::session_engine::handle_runs_start(state, req)
+        .await
+        .unwrap()
+        .run_id
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the signed physical Mac fixture"]
+async fn physical_in_place_freeze_releases_broker_during_receipt() {
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+    for cancel in [false, true] {
+        let root = physical_root();
+        let state = physical_state(&root).await;
+        let source = root.join("src");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("old"), b"obsolete").unwrap();
+        let ws = state.broker.import_and_record(&source, None, None).unwrap();
+        let old = state
+            .broker
+            .freeze_candidate(&ws.workspace_id, None, None, None)
+            .unwrap()
+            .0;
+        let approval = workspace_rpc(
+            &state,
+            "approvals.request",
+            json!({"candidate_id":old.candidate_id,"candidate_digest":old.candidate_digest}),
+        )
+        .await;
+        assert!(approval.error.is_none());
+        let id = workspace_writer(
+            &state,
+            &ws.workspace_id,
+            "echo replacement > new && /bin/busybox rm old && exec /bin/busybox sleep 120",
+        )
+        .await;
+        state.l3.hooks.pause_stream.store(true, Ordering::SeqCst);
+        let d = state.clone();
+        let ws_id = ws.workspace_id;
+        let cancel_id = id.clone();
+        let freeze = tokio::spawn(async move {
+            workspace_rpc(
+                &d,
+                "candidates.freeze",
+                json!({"workspace_id":ws_id,"run_id":id}),
+            )
+            .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            state.l3.hooks.stream_entered.notified(),
+        )
+        .await
+        .unwrap();
+        assert!(state.broker_lock.try_lock().is_ok());
+        assert_eq!(state.broker.list_candidates(None).unwrap().len(), 1);
+        if cancel {
+            let cancelled = workspace_rpc(&state, "runs.cancel", json!({"run_id":cancel_id})).await;
+            assert!(cancelled.error.is_none());
+            assert!(freeze.await.unwrap().error.is_some());
+            assert_eq!(state.broker.list_candidates(None).unwrap().len(), 1);
+            assert_eq!(state.approvals.list().unwrap().len(), 1);
+            assert!(state.leases.list_active_leases().unwrap().is_empty());
+            assert!(source.join("old").exists());
+            drop(state);
+            fs::remove_dir_all(root).unwrap();
+            continue;
+        }
+        state.l3.hooks.pause_stream.store(false, Ordering::SeqCst);
+        let c = freeze.await.unwrap().result.unwrap();
+        assert_eq!(c["diff"]["added_files"], 1);
+        assert_eq!(c["diff"]["deleted_files"], 1);
+        assert!(state.leases.list_active_leases().unwrap().is_empty());
+        assert_eq!(c["crash_consistent_only"], false);
+        assert!(state.approvals.list().unwrap().is_empty());
+        assert_eq!(
+            state
+                .broker
+                .get_candidate(&old.candidate_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            atomium_protocol::CandidateStatus::Invalidated
+        );
+        assert!(source.join("old").exists());
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the signed physical Mac fixture"]
+async fn physical_polluted_and_corrupt_disks_refuse_the_entire_stream() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    for case in [
+        "reserved", "symlink", "content", "name", "combined", "corrupt",
+    ] {
+        let root = physical_root();
+        let state = physical_state(&root).await;
+        let source = root.join("src");
+        fs::create_dir(&source).unwrap();
+        let ws = state.broker.import_and_record(&source, None, None).unwrap();
+        let canary = physical_canary();
+        *state.l3.hooks.canary.lock().unwrap() = Some(canary.as_bytes().to_vec());
+        let guard = if case == "name" {
+            &state.l3.known_credentials
+        } else {
+            &state.portals.upstream_credentials
+        };
+        guard
+            .lock()
+            .unwrap()
+            .add_known_credential(canary.as_bytes());
+        let script=match case {
+            "reserved"=>"mkdir_cmd=/bin/busybox; $mkdir_cmd mkdir -p .GIT/hooks; echo inert > .GIT/hooks/pre-commit".into(),
+            "symlink"=>"/bin/busybox ln -s legitimate alias".into(),
+            "content"=>format!("a={}; b={}; echo \"$a$b\" > injected-entry",&canary[..16],&canary[16..]),
+            "name"=>format!("a={}; b={}; echo sample > \"$a$b\"",&canary[..16],&canary[16..]),
+            "combined"=>format!("/bin/busybox mkdir -p .GIT/hooks; echo inert > .GIT/hooks/pre-commit; /bin/busybox ln -s legitimate alias; a={}; b={}; echo \"$a$b\" > injected-entry", &canary[..16], &canary[16..]),
+            _=>":".into()
+        };
+        let cmd = format!(
+            "echo valid > legitimate; {script}; /bin/busybox sync; exec /bin/busybox sleep 120"
+        );
+        let request = workspace_writer(&state, &ws.workspace_id, &cmd).await;
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        crate::panic_control::panic(&state, None).await.unwrap();
+        let disk = state.runs_dir.join(&request).join("workspace.ext4");
+        if case == "corrupt" {
+            let f = fs::OpenOptions::new().write(true).open(&disk).unwrap();
+            let len = f.metadata().unwrap().len();
+            f.set_len(0).unwrap();
+            f.set_len(len).unwrap();
+            f.sync_all().unwrap();
+        }
+        let hash = || {
+            let mut sha = Sha256::new();
+            std::io::copy(&mut fs::File::open(&disk).unwrap(), &mut sha).unwrap();
+            sha.finalize()
+        };
+        let before = hash();
+        let wal =
+            atomium_core::sqlite_security::SecureSqliteConnection::open(root.join("state.sqlite"))
+                .unwrap();
+        wal.execute_batch("BEGIN;SELECT * FROM task_events;")
+            .unwrap();
+        // A retained source keeps its credential exclusion after the daemon loses its memory.
+        let state = if case == "name" {
+            drop(state);
+            Arc::new(
+                DaemonState::open(&root.join("state.sqlite"))
+                    .unwrap()
+                    .with_l3_linux_vm(L3VmConfig::from_manifest(PathBuf::from(
+                        std::env::var_os("L3_MANIFEST").unwrap(),
+                    ))),
+            )
+        } else {
+            state
+        };
+        *state.l3.hooks.canary.lock().unwrap() = Some(canary.as_bytes().to_vec());
+        let params = json!({"retained_disk_id":request});
+        let reply = workspace_rpc(&state, "workspaces.rescue", params.clone()).await;
+        assert_eq!(reply.error.as_ref().unwrap().code, -32012);
+        assert_eq!(hash(), before);
+        assert!(state.broker.list_candidates(None).unwrap().is_empty());
+        assert!(state.approvals.list().unwrap().is_empty());
+        let check = |b: &[u8]| {
+            for needle in [canary.as_bytes(), b"injected-entry", b"pre-commit"] {
+                assert!(
+                    !b.windows(needle.len()).any(|s| s == needle),
+                    "raw input leaked"
+                );
+            }
+        };
+        for file in ["state.sqlite", "state.sqlite-wal"] {
+            check(&fs::read(root.join(file)).unwrap());
+        }
+        check(&serde_json::to_vec(&reply).unwrap());
+        check(&serde_json::to_vec(&state.runs.list().unwrap()).unwrap());
+        check(&serde_json::to_vec(&state.leases.query_events_after(0).unwrap()).unwrap());
+        drop(wal);
+        assert_eq!(
+            workspace_rpc(&state, "workspaces.retained_discard", params)
+                .await
+                .result
+                .unwrap()["discarded"],
+            true
+        );
+        assert!(!disk.exists());
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the signed physical Mac fixture"]
+async fn physical_extraction_revocation_and_expiry() {
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    for case in ["panic", "expired_before", "expired_during", "held"] {
+        let root = physical_root();
+        let state = physical_state(&root).await;
+        let source = root.join("src");
+        fs::create_dir(&source).unwrap();
+        let ws = state.broker.import_and_record(&source, None, None).unwrap();
+        let id = workspace_writer(&state, &ws.workspace_id, "exec /bin/busybox sleep 120").await;
+        let params = json!({"retained_disk_id":id});
+        assert_eq!(
+            workspace_rpc(&state, "workspaces.rescue", params.clone())
+                .await
+                .error
+                .unwrap()
+                .code,
+            -32009
+        );
+        crate::panic_control::panic(&state, None).await.unwrap();
+        let disk = state.runs_dir.join(&id).join("workspace.ext4");
+        match case {
+            "held" => {
+                let held = fs::File::open(&disk).unwrap();
+                assert_eq!(
+                    workspace_rpc(&state, "workspaces.rescue", params.clone())
+                        .await
+                        .error
+                        .unwrap()
+                        .code,
+                    -32009
+                );
+                assert_eq!(
+                    workspace_rpc(&state, "workspaces.retained_discard", params.clone())
+                        .await
+                        .error
+                        .unwrap()
+                        .code,
+                    -32009
+                );
+                assert!(disk.exists());
+                assert!(workspace_rpc(&state, "workspaces.retained_list", json!({}))
+                    .await
+                    .result
+                    .unwrap()["disks"][0]["cleanup_unverified"]
+                    .as_bool()
+                    .unwrap());
+                drop(state);
+                let state = Arc::new(DaemonState::open(&root.join("state.sqlite")).unwrap());
+                assert_eq!(
+                    workspace_rpc(&state, "workspaces.retained_discard", params.clone())
+                        .await
+                        .error
+                        .unwrap()
+                        .code,
+                    -32009
+                );
+                drop(held);
+                drop(state);
+                let state = Arc::new(DaemonState::open(&root.join("state.sqlite")).unwrap());
+                assert!(workspace_rpc(&state, "workspaces.retained_discard", params)
+                    .await
+                    .result
+                    .is_some());
+                assert!(!disk.exists());
+                drop(state);
+                fs::remove_dir_all(root).unwrap();
+                continue;
+            }
+            "expired_before" => {
+                state
+                    .l3
+                    .hooks
+                    .clock_advance_ms
+                    .store(86_400_001, Ordering::SeqCst);
+                assert!(workspace_rpc(&state, "workspaces.rescue", params)
+                    .await
+                    .error
+                    .is_some());
+                assert!(!disk.exists());
+            }
+            _ => {
+                state.l3.hooks.pause_stream.store(true, Ordering::SeqCst);
+                let daemon = state.clone();
+                let req = params.clone();
+                let rescue =
+                    tokio::spawn(
+                        async move { workspace_rpc(&daemon, "workspaces.rescue", req).await },
+                    );
+                tokio::time::timeout(
+                    Duration::from_secs(90),
+                    state.l3.hooks.stream_entered.notified(),
+                )
+                .await
+                .unwrap();
+                let info = workspace_rpc(&state, "workspaces.retained_list", json!({}))
+                    .await
+                    .result
+                    .unwrap();
+                let lease: serde_json::Value = serde_json::from_reader(
+                    fs::File::open(state.runs_dir.join(&id).join("lease.json")).unwrap(),
+                )
+                .unwrap();
+                assert_ne!(lease["generation"], lease["original"]["generation"]);
+                assert_eq!(lease["disk_generation"], lease["original"]["generation"]);
+                assert_eq!(info["disks"][0]["extracting"], true);
+                for m in ["workspaces.rescue", "workspaces.retained_discard"] {
+                    assert_eq!(
+                        workspace_rpc(&state, m, params.clone())
+                            .await
+                            .error
+                            .unwrap()
+                            .code,
+                        -32009
+                    );
+                }
+                if case == "panic" {
+                    let t = Instant::now();
+                    let receipt = crate::panic_control::panic(&state, None).await.unwrap();
+                    assert!(t.elapsed() <= Duration::from_secs(5));
+                    assert!(receipt.cleanup_unverified.is_empty());
+                    assert!(disk.exists());
+                } else {
+                    state
+                        .l3
+                        .hooks
+                        .clock_advance_ms
+                        .store(86_400_001, Ordering::SeqCst);
+                    crate::l3::reap_expired(&state).await;
+                    assert!(!disk.exists());
+                }
+                assert!(rescue.await.unwrap().error.is_some());
+            }
+        }
+        assert!(state.broker.list_candidates(None).unwrap().is_empty());
+        assert!(state.panic_latched.load(Ordering::SeqCst));
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
     }
 }

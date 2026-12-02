@@ -1,5 +1,11 @@
 //! VM leases outlive a control connection and survive a daemon restart.
 mod host;
+mod retained;
+mod workspace;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use retained::reap_expired;
+pub(crate) use retained::{retained_rpc, start_reaper};
+pub(crate) use workspace::freeze_l3;
 
 use crate::{
     rpc::RpcErr,
@@ -56,6 +62,22 @@ impl Termination {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Journal {
+    #[serde(default)]
+    created_at_ms: Option<i64>,
+    #[serde(default)]
+    credential_guard_committed: Option<bool>,
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    baseline_digest: Option<String>,
+    #[serde(default)]
+    manifest: Option<String>,
+    #[serde(default)]
+    disk_generation: Option<u64>,
+    #[serde(default)]
+    original: Option<Box<Journal>>,
+    #[serde(default)]
+    last_generation: Option<u64>,
     generation: u64,
     helper: Option<Identity>,
     xpc: Option<Identity>,
@@ -67,6 +89,16 @@ struct Journal {
     retained_at_ms: Option<i64>,
 }
 impl Journal {
+    fn restore_retention_start(&mut self, bound: i64) {
+        let bound = self
+            .created_at_ms
+            .map_or(bound, |created| created.min(bound));
+        self.retained_at_ms.get_or_insert(bound);
+        if let Some(original) = self.original.as_mut() {
+            original.restore_retention_start(bound);
+        }
+    }
+
     fn write(&self, dir: &Path) -> Result<()> {
         let tmp = dir.join("lease.tmp");
         let mut f = OpenOptions::new()
@@ -84,13 +116,21 @@ impl Journal {
         Ok(())
     }
     fn disk_matches(&self, dir: &Path) -> bool {
-        fs::symlink_metadata(dir.join("workspace.ext4"))
-            .is_ok_and(|m| m.is_file() && self.disk == Some((m.dev(), m.ino(), m.len())))
+        fs::symlink_metadata(dir.join("workspace.ext4")).is_ok_and(|m| {
+            m.is_file()
+                && m.nlink() == 1
+                && m.uid() == unsafe { libc::geteuid() }
+                && m.len() <= 1 << 30
+                && self.disk == Some((m.dev(), m.ino(), m.len()))
+        })
     }
 }
 struct Inner {
     phase: VmPhase,
     stop: Option<(bool, Instant)>,
+    stopped_at_ms: Option<i64>,
+    workspace_id: Option<String>,
+    freeze: Option<atomium_protocol::WorkspaceImportLimits>,
     streams: HashMap<u64, UnixStream>,
     helper: Option<(
         Identity,
@@ -112,6 +152,9 @@ impl SandboxInstance {
             inner: Mutex::new(Inner {
                 phase,
                 stop: None,
+                stopped_at_ms: None,
+                workspace_id: None,
+                freeze: None,
                 streams: HashMap::new(),
                 helper: None,
             }),
@@ -131,12 +174,18 @@ impl SandboxInstance {
         );
         Ok(f())
     }
+    fn freeze_requested(&self) -> bool {
+        self.inner.lock().unwrap().freeze.is_some()
+    }
     fn permit<'a>(
         &self,
         state: &'a DaemonState,
     ) -> std::io::Result<tokio::sync::MutexGuard<'a, ()>> {
         let gate = state.spawn_gate.blocking_lock();
-        if state.panic_latched.load(Ordering::SeqCst) || self.revoked() {
+        let inner = self.inner.lock().unwrap();
+        if inner.stop.is_some()
+            || (state.panic_latched.load(Ordering::SeqCst) && inner.phase != VmPhase::Extracting)
+        {
             return Err(std::io::Error::other("VM generation revoked"));
         }
         Ok(gate)
@@ -155,7 +204,11 @@ impl SandboxInstance {
     }
     pub(super) fn stop(&self, panic: bool, deadline: Instant) {
         let mut inner = self.inner.lock().unwrap();
+        if matches!(inner.phase, VmPhase::Retained | VmPhase::Finalizing) {
+            return;
+        }
         let (keep, end) = inner.stop.unwrap_or((false, deadline));
+        inner.stopped_at_ms.get_or_insert_with(now_ms);
         inner.stop = Some((keep || panic, end.min(deadline)));
         self.stopping.notify_one();
     }
@@ -211,6 +264,9 @@ impl SandboxInstance {
 #[cfg(all(test, target_os = "macos"))]
 #[derive(Default)]
 pub(super) struct Hooks {
+    pub clock_advance_ms: std::sync::atomic::AtomicI64,
+    pub pause_stream: std::sync::atomic::AtomicBool,
+    pub stream_entered: tokio::sync::Notify,
     pub pause_before_exec: std::sync::atomic::AtomicBool,
     pub missing_vz: std::sync::atomic::AtomicBool,
     pub missing_group: std::sync::atomic::AtomicBool,
@@ -223,11 +279,22 @@ pub(super) struct Hooks {
 }
 #[derive(Default)]
 pub(crate) struct Lifecycle {
+    pub(crate) known_credentials: Mutex<crate::redact::SecretRedactor>,
     #[cfg(all(test, target_os = "macos"))]
     pub(super) hooks: Hooks,
     entries: Mutex<HashMap<String, Arc<SandboxInstance>>>,
 }
 impl Lifecycle {
+    fn retention_now(&self) -> i64 {
+        #[cfg(all(test, target_os = "macos"))]
+        {
+            now_ms().saturating_add(self.hooks.clock_advance_ms.load(Ordering::SeqCst))
+        }
+        #[cfg(not(all(test, target_os = "macos")))]
+        {
+            now_ms()
+        }
+    }
     pub(crate) fn full(&self) -> bool {
         self.entries.lock().unwrap().len() >= MAX_L3_VMS
     }
@@ -244,6 +311,25 @@ impl Lifecycle {
             VmPhase::Preparing,
         ));
         entries.insert(id, vm.clone());
+        Ok(vm)
+    }
+    pub(crate) fn claim_retained(
+        &self,
+        old: &Arc<SandboxInstance>,
+        phase: VmPhase,
+    ) -> Result<Arc<SandboxInstance>> {
+        let mut entries = self.entries.lock().unwrap();
+        ensure!(
+            entries.get(&old.id).is_some_and(|v| Arc::ptr_eq(v, old))
+                && old.inner.lock().unwrap().phase == VmPhase::Retained,
+            "disk busy"
+        );
+        let generation = old
+            .generation
+            .checked_add(1)
+            .context("generation exhausted")?;
+        let vm = Arc::new(SandboxInstance::new(old.id.clone(), generation, phase));
+        entries.insert(old.id.clone(), vm.clone());
         Ok(vm)
     }
     pub(crate) fn phase(&self, vm: &SandboxInstance, phase: VmPhase) -> Result<()> {
@@ -291,7 +377,11 @@ fn clean(dir: &Path, journal: &mut Journal, keep: bool) -> Result<()> {
     if keep && journal.disk.is_some() {
         journal.retain = true;
         journal.phase = VmPhase::Retained;
-        journal.retained_at_ms.get_or_insert_with(now_ms);
+        journal.retained_at_ms.get_or_insert_with(|| {
+            journal
+                .created_at_ms
+                .unwrap_or_else(|| now_ms().saturating_sub(retained::TTL_MS))
+        });
         journal.write(dir)?;
         for entry in fs::read_dir(dir)? {
             let e = entry?;
@@ -305,7 +395,16 @@ fn clean(dir: &Path, journal: &mut Journal, keep: bool) -> Result<()> {
             }
         }
     } else {
-        fs::remove_dir_all(dir)?
+        let root = dir.parent().context("missing lease parent")?;
+        let id = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid lease name")?;
+        let trash = root.join(format!("discarding-{id}"));
+        fs::rename(dir, &trash)?;
+        File::open(root)?.sync_all()?;
+        fs::remove_dir_all(trash)?;
+        File::open(root)?.sync_all()?;
     }
     Ok(())
 }
@@ -318,12 +417,28 @@ fn guarded_dir_name(id: &str) -> bool {
 pub(crate) fn recover(
     root: &Path,
     runs: &atomium_core::RunStore,
+    broker: &atomium_core::WorkspaceBroker,
     latched: bool,
+) -> Result<Lifecycle> {
+    recover_at(root, runs, broker, latched, now_ms())
+}
+
+pub(crate) fn recover_at(
+    root: &Path,
+    runs: &atomium_core::RunStore,
+    broker: &atomium_core::WorkspaceBroker,
+    latched: bool,
+    at: i64,
 ) -> Result<Lifecycle> {
     let registry = Lifecycle::default();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let id = entry.file_name().to_string_lossy().into_owned();
+        if id.strip_prefix("discarding-").is_some_and(guarded_dir_name) {
+            ensure!(entry.file_type()?.is_dir(), "invalid pending retirement");
+            fs::remove_dir_all(entry.path())?;
+            continue;
+        }
         if !guarded_dir_name(&id) {
             continue;
         }
@@ -352,6 +467,48 @@ pub(crate) fn recover(
             "invalid VM lease metadata"
         );
         let mut j: Journal = serde_json::from_reader(file)?;
+        // A crash can precede persistence of the stop timestamp. Creation always
+        // precedes that stop, while a rewritten journal's mtime can follow it.
+        let created_ms = |m: &fs::Metadata| {
+            m.created()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis()
+                .try_into()
+                .ok()
+        };
+        let bound = [
+            j.created_at_ms,
+            runs.get(&id)?.map(|record| record.created_at_ms),
+            created_ms(&fs::metadata(&dir)?),
+            fs::symlink_metadata(dir.join("workspace.ext4"))
+                .ok()
+                .and_then(|m| created_ms(&m)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|created| *created <= at)
+        .min()
+        .unwrap_or_else(|| at.saturating_sub(retained::TTL_MS));
+        j.restore_retention_start(bound);
+        let mut source = &mut j;
+        while let Some(ref mut original) = source.original {
+            source = original;
+        }
+        // Final credential exclusions precede the durable termination proof.
+        // An interrupted supervisor cannot attest that its exclusion set is complete.
+        if source
+            .proof
+            .is_none_or(|proof| proof.generation != source.generation)
+            || !source
+                .credential_guard_committed
+                .unwrap_or(source.phase == VmPhase::Retained)
+        {
+            source.manifest = None;
+        } else {
+            source.credential_guard_committed = Some(true);
+        }
         if j.boot_permitted && j.xpc.is_none() && j.disk_matches(&dir) {
             j.xpc = host::observe_xpc(&dir.join("workspace.ext4"));
         }
@@ -374,8 +531,10 @@ pub(crate) fn recover(
             Some(h) => h.gone() && !atomium_runtime::process_group_alive(h.pid.into()),
             None => !j.boot_permitted && (j.disk.is_none() || host::unheld(&helper_image)),
         };
-        let independent_observation =
-            || j.disk_matches(&dir) && host::observed_gone(j.xpc, &dir.join("workspace.ext4"));
+        let independent_observation = || {
+            j.disk_matches(&dir)
+                && host::observed_gone(j.xpc, &dir.join("workspace.ext4"), j.original.is_some())
+        };
         let mut b = !j.boot_permitted || independent_observation();
         if a && !b && j.xpc.is_some() && j.proof.is_none_or(|proof| !proof.verified(j.generation)) {
             let end = Instant::now() + Duration::from_millis(500);
@@ -384,12 +543,30 @@ pub(crate) fn recover(
                 b = independent_observation();
             }
         }
-        let verified = (j.disk.is_none() || j.disk_matches(&dir))
-            && (j.proof.is_some_and(|p| p.verified(j.generation)) || a && b);
+        let persisted = j.proof.is_some_and(|p| p.verified(j.generation));
+        let free =
+            j.disk.is_none() || (j.disk_matches(&dir) && host::unheld(&dir.join("workspace.ext4")));
+        let verified = free && a && (b || persisted && j.xpc.is_none_or(Identity::gone));
         let keep = j.retain || latched || j.boot_permitted;
         if verified {
             j.proof = Some(Termination::new(j.generation, true, true));
-            clean(&dir, &mut j, keep)?;
+            if let Some(original) = j.original.take() {
+                j = *original;
+            }
+            let expired = j
+                .retained_at_ms
+                .is_some_and(|start| at >= start.saturating_add(retained::TTL_MS));
+            let rescued = if let Some(ws) = &j.workspace_id {
+                broker.list_candidates(Some(ws))?.iter().any(|c| {
+                    c.crash_consistent_only
+                        && c.retained_disk_id.as_deref() == Some(&id)
+                        && c.baseline_digest == j.baseline_digest.as_deref().unwrap_or("")
+                        && Path::new(&c.frozen_dir).is_dir()
+                })
+            } else {
+                false
+            };
+            clean(&dir, &mut j, keep && !expired && !rescued)?;
         } else {
             j.phase = VmPhase::CleanupUnverified;
             j.retain = true;
@@ -406,7 +583,11 @@ pub(crate) fn recover(
             runs.upsert(&rec)?;
         }
         if dir.exists() {
-            let vm = Arc::new(SandboxInstance::new(id.clone(), j.generation, j.phase));
+            let vm = Arc::new(SandboxInstance::new(
+                id.clone(),
+                j.last_generation.unwrap_or(j.generation),
+                j.phase,
+            ));
             vm.done.send_replace(Some(verified));
             registry.entries.lock().unwrap().insert(id, vm);
         }
@@ -499,13 +680,16 @@ pub(crate) async fn launch(
         return Err((-32002, "inactive profile".into(), None));
     }
     // Gateway, projections and Broker publication have separate acceptance gates.
-    if req.workspace_id.is_some()
-        || !req.env.is_empty()
+    if !req.env.is_empty()
         || req.upstream_proxy_addr.is_some()
         || !req.allowed_egress_hosts.is_empty()
     {
         return Err(unavailable());
     }
+    let workspace = match &req.workspace_id {
+        Some(id) => Some(workspace::Writer::acquire(state, &vm, id).await?),
+        None => None,
+    };
     let at = now_ms();
     let record = RunRecord {
         session_id: Some(format!("ses-{}", uuid::Uuid::now_v7())),
@@ -538,6 +722,7 @@ pub(crate) async fn launch(
             cfg,
             manifest,
             Some(Run {
+                workspace,
                 request: req,
                 record,
                 started: Some(tx),
@@ -552,6 +737,7 @@ pub(crate) async fn launch(
 }
 
 struct Run {
+    workspace: Option<workspace::Writer>,
     request: RunStartRequest,
     record: RunRecord,
     started: Option<oneshot::Sender<Result<RunRecord>>>,
@@ -599,7 +785,19 @@ fn supervise(
     mut run: Option<Run>,
 ) -> bool {
     let dir = state.runs_dir.join(&vm.id);
+    let workspace = run
+        .as_ref()
+        .and_then(|r| r.workspace.as_ref())
+        .map(|w| w.snapshot.clone());
     let mut journal = Journal {
+        created_at_ms: Some(now_ms()),
+        credential_guard_committed: Some(false),
+        workspace_id: workspace.as_ref().map(|ws| ws.workspace_id.clone()),
+        baseline_digest: workspace.as_ref().map(|ws| ws.baseline_digest.clone()),
+        manifest: Some(manifest.clone()),
+        disk_generation: Some(vm.generation),
+        original: None,
+        last_generation: None,
         generation: vm.generation,
         helper: None,
         xpc: None,
@@ -611,6 +809,7 @@ fn supervise(
         retained_at_ms: None,
     };
 
+    let mut candidate = None;
     let mut backend = None;
     let mut owned = false;
     let mut published = false;
@@ -619,6 +818,18 @@ fn supervise(
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         owned = true;
         journal.write(&dir)?;
+        let ids: Vec<_> = state.l3.entries.lock().unwrap().keys().cloned().collect();
+        let mut required = 0;
+        for id in ids {
+            let disk = state.runs_dir.join(id).join("workspace.ext4");
+            let used = match fs::symlink_metadata(disk) {
+                Ok(m) if m.is_file() => m.blocks().saturating_mul(512),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                _ => anyhow::bail!("disk quota unverifiable"),
+            };
+            required += (1u64 << 30).saturating_sub(used);
+        }
+        atomium_runtime::l3::check_workspace_capacity(&dir, required)?;
         let media = cfg.prepare(&dir, vm.generation, &manifest, || {
             if vm.revoked() {
                 return Err(std::io::Error::other("VM generation revoked"));
@@ -645,8 +856,20 @@ fn supervise(
         journal.boot_permitted = true;
         journal.write(&dir)?;
         let empty = dir.join("baseline");
-        fs::create_dir(&empty)?;
-        host.boot(&vm, spec, &empty, |host| {
+        let baseline = if let Some(ws) = &workspace {
+            Path::new(&ws.baseline_dir)
+        } else {
+            fs::create_dir(&empty)?;
+            &empty
+        };
+        let files = workspace.as_ref().map_or(&[][..], |ws| ws.files.as_slice());
+        if let Some(ws) = &workspace {
+            ensure!(
+                atomium_core::compute_tree_digest(files) == ws.baseline_digest,
+                "baseline identity mismatch"
+            );
+        }
+        host.boot(&vm, spec, baseline, files, |host| {
             host.xpc = host::observe_xpc(&dir.join("workspace.ext4"));
             journal.xpc = host.xpc;
             journal.write(&dir)?;
@@ -675,7 +898,7 @@ fn supervise(
                 req.timeout_ms.unwrap_or(86400000) as u64
             ))
             .context("invalid deadline")?;
-        host.execute(&vm, argv, end, &manifest, || {
+        let status = host.execute(&vm, argv, end, &manifest, || {
             state.runs.upsert(record)?;
             published = true;
             state.l3.phase(&vm, VmPhase::Running)?;
@@ -701,7 +924,17 @@ fn supervise(
                 state.l3.hooks.executed.notify_one();
             }
             Ok(())
-        })
+        })?;
+        if let Some(ws) = &workspace {
+            candidate = Some(workspace::receive(
+                &state,
+                &vm,
+                ws,
+                host,
+                Instant::now() + atomium_vm_proto::workspace::STREAM_TIMEOUT,
+            )?);
+        }
+        Ok(status)
     })();
     let (keep, deadline) = vm
         .inner
@@ -723,7 +956,7 @@ fn supervise(
     }
     let proof = backend.as_mut().map_or_else(
         || Termination::new(vm.generation, true, true),
-        |h| h.stop(deadline, &dir.join("workspace.ext4")),
+        |h| h.stop(deadline, &dir.join("workspace.ext4"), false),
     );
     if let Some(host) = &backend {
         journal.xpc = host.xpc;
@@ -745,10 +978,17 @@ fn supervise(
         proof.group_empty && !state.l3.hooks.missing_group.load(Ordering::SeqCst),
         proof.vz_stopped && !state.l3.hooks.missing_vz.load(Ordering::SeqCst),
     );
+    let mut work = work;
+    if let Some(prepared) = candidate.filter(|_| proof.verified(vm.generation)) {
+        if workspace::publish(&state, &vm, prepared, false).is_err() {
+            work = Err(anyhow::anyhow!("workspace publication rejected"));
+        }
+    }
     let keep = {
         let _gate = state.spawn_gate.blocking_lock();
         let mut inner = vm.inner.lock().unwrap();
-        let retain = run.is_some()
+        let retain = inner.phase != VmPhase::Finalizing
+            && run.is_some()
             && (keep
                 || inner.stop.is_some_and(|r| r.0)
                 || state.panic_latched.load(Ordering::SeqCst));
@@ -757,6 +997,25 @@ fn supervise(
         }
         retain
     };
+    journal.retained_at_ms = vm.inner.lock().unwrap().stopped_at_ms;
+    if keep {
+        if let Some(ws) = &workspace {
+            if state
+                .broker
+                .save_vm_credential_guard(
+                    &ws.workspace_id,
+                    &vm.id,
+                    &workspace::fingerprints(&state, &vm.id),
+                )
+                .is_err()
+            {
+                // Failure to preserve the exclusion set leaves only verified disposal available.
+                journal.manifest = None;
+            } else {
+                journal.credential_guard_committed = Some(true);
+            }
+        }
+    }
     journal.proof = Some(proof);
     journal.retain = keep;
     let verified =
@@ -777,7 +1036,7 @@ fn supervise(
         let record = &mut run.record;
         record.status = if !verified {
             TaskStatus::CleanupUnverified
-        } else if keep || vm.revoked() {
+        } else if keep || vm.revoked() || (vm.freeze_requested() && work.is_ok()) {
             TaskStatus::Stopped
         } else if matches!(work, Ok(0)) {
             TaskStatus::Completed
@@ -787,10 +1046,12 @@ fn supervise(
         record.cleanup_verified = verified;
         record.reason = if keep {
             Some("daemon_panic".into())
+        } else if vm.revoked() {
+            Some("cancelled".into())
         } else {
             None
         };
-        record.exit_code = work.ok();
+        record.exit_code = if vm.revoked() { None } else { work.ok() };
         record.updated_at_ms = now_ms();
         let finish = || -> Result<bool> {
             if !published {

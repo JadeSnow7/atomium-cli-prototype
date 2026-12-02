@@ -455,7 +455,7 @@ impl LeaseManager {
         payload: &TaskEventPayload,
     ) -> Result<TaskEvent> {
         let timestamp_ms = Self::now_ms();
-        let payload_json = serde_json::to_string(payload)?;
+        let payload_json = crate::private_paths::to_string(payload)?;
         conn.execute(
             "INSERT INTO task_events (run_id, timestamp_ms, payload_json, session_id) VALUES (?1, ?2, ?3, ?4)",
             params![run_id, timestamp_ms, payload_json, session_id],
@@ -466,7 +466,7 @@ impl LeaseManager {
             seq,
             run_id: run_id.to_string(),
             timestamp_ms,
-            payload: payload.clone(),
+            payload: serde_json::from_str(&payload_json)?,
         })
     }
 

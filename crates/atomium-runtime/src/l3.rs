@@ -104,6 +104,34 @@ impl L3VmConfig {
         expected_manifest: &str,
         active: impl Fn() -> io::Result<()>,
     ) -> Result<L3Media> {
+        self.prepare_media(private, generation, expected_manifest, None, active)
+    }
+
+    pub fn prepare_extract(
+        &self,
+        private: &Path,
+        generation: u64,
+        expected_manifest: &str,
+        original_disk_generation: u64,
+        active: impl Fn() -> io::Result<()>,
+    ) -> Result<L3Media> {
+        self.prepare_media(
+            private,
+            generation,
+            expected_manifest,
+            Some(original_disk_generation),
+            active,
+        )
+    }
+
+    fn prepare_media(
+        &self,
+        private: &Path,
+        generation: u64,
+        expected_manifest: &str,
+        retained: Option<u64>,
+        active: impl Fn() -> io::Result<()>,
+    ) -> Result<L3Media> {
         ensure!(cfg!(target_os = "macos"), "VZ unavailable");
         let (manifest, identity) = self.read()?;
         ensure!(identity == expected_manifest, "manifest changed");
@@ -185,21 +213,30 @@ impl L3VmConfig {
             256 << 20,
             &active,
         )?;
+        if let Some(disk_generation) = retained {
+            return Ok(L3Media {
+                helper,
+                pins,
+                spec: VmSpec {
+                    mode: VmMode::ReadOnlyExtract,
+                    generation,
+                    kernel,
+                    initrd,
+                    disks: vec![DiskAttachmentSpec {
+                        role: DiskRole::Workspace,
+                        path: private.join("workspace.ext4"),
+                        read_only: true,
+                        initialize: false,
+                        generation: disk_generation,
+                        sha256: None,
+                    }],
+                },
+            });
+        }
         let tools = manifest
             .tools
             .map(|hash| seal("tools.img", &hash))
             .transpose()?;
-        let mut usage = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        use std::os::fd::AsRawFd;
-        let directory = File::open(private)?;
-        if unsafe { libc::fstatvfs(directory.as_raw_fd(), usage.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let usage = unsafe { usage.assume_init() };
-        ensure!(
-            u128::from(usage.f_bavail) * u128::from(usage.f_frsize) >= (1 << 30),
-            "insufficient workspace disk capacity"
-        );
         let mut disks = Vec::new();
         for (name, role, bytes) in [
             ("workspace.ext4", DiskRole::Workspace, 1 << 30),
@@ -245,6 +282,21 @@ impl L3VmConfig {
             pins,
         })
     }
+}
+
+pub fn check_workspace_capacity(root: &Path, required: u64) -> Result<()> {
+    let mut usage = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    use std::os::fd::AsRawFd;
+    let directory = File::open(root)?;
+    if unsafe { libc::fstatvfs(directory.as_raw_fd(), usage.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let usage = unsafe { usage.assume_init() };
+    ensure!(
+        u128::from(usage.f_bavail) * u128::from(usage.f_frsize) >= u128::from(required),
+        "insufficient workspace disk capacity"
+    );
+    Ok(())
 }
 
 pub struct L3Media {

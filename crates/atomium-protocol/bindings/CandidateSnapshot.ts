@@ -3,4 +3,4 @@ import type { CandidateDiffSummary } from "./CandidateDiffSummary";
 import type { CandidateStatus } from "./CandidateStatus";
 import type { SnapshotFileEntry } from "./SnapshotFileEntry";
 
-export type CandidateSnapshot = { candidate_id: string, workspace_id: string, run_id: string | null, frozen_dir: string, baseline_digest: string, candidate_digest: string, patch_digest: string, status: CandidateStatus, file_count: number, total_bytes: bigint, files: Array<SnapshotFileEntry>, diff: CandidateDiffSummary, created_at_ms: bigint, };
+export type CandidateSnapshot = { crash_consistent_only: boolean, retained_disk_id: string | null, source_disk_sha256: string | null, candidate_id: string, workspace_id: string, run_id: string | null, frozen_dir: string, baseline_digest: string, candidate_digest: string, patch_digest: string, status: CandidateStatus, file_count: number, total_bytes: bigint, files: Array<SnapshotFileEntry>, diff: CandidateDiffSummary, created_at_ms: bigint, };

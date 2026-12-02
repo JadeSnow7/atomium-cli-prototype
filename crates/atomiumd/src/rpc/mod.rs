@@ -30,6 +30,9 @@ pub(crate) const CONTROL_METHODS: &[&str] = &[
     "events.subscribe",
     "workspaces.import",
     "workspaces.list",
+    "workspaces.retained_list",
+    "workspaces.rescue",
+    "workspaces.retained_discard",
     "workspaces.get",
     "candidates.freeze",
     "candidates.list",
@@ -312,18 +315,31 @@ pub async fn dispatch(
                 Err(e) => (rpc_err(id, -32000, e.to_string()), vec![]),
             }
         }
+        "workspaces.retained_list" | "workspaces.rescue" | "workspaces.retained_discard" => {
+            let result =
+                crate::l3::retained_rpc(state, &req.method, object_params(&req.params)).await;
+            (
+                match result {
+                    Ok(value) => rpc_ok(id, value),
+                    Err((code, message, data)) => rpc_err_with_data(id, code, message, data),
+                },
+                vec![],
+            )
+        }
         "workspaces.import" => {
             match serde_json::from_value::<WorkspaceImportRequest>(req.params.clone()) {
-                Ok(import_req) => match workspaces::handle_workspaces_import(state, import_req) {
-                    Ok(snap) => (
-                        rpc_ok(
-                            id,
-                            serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null),
+                Ok(import_req) => {
+                    match workspaces::handle_workspaces_import(state, import_req).await {
+                        Ok(snap) => (
+                            rpc_ok(
+                                id,
+                                serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null),
+                            ),
+                            vec![],
                         ),
-                        vec![],
-                    ),
-                    Err((code, msg, data)) => (rpc_err_with_data(id, code, msg, data), vec![]),
-                },
+                        Err((code, msg, data)) => (rpc_err_with_data(id, code, msg, data), vec![]),
+                    }
+                }
                 Err(e) => (
                     rpc_err(id, -32602, format!("invalid workspaces.import params: {e}")),
                     vec![],

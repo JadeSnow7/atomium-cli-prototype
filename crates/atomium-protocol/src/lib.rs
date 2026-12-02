@@ -434,6 +434,12 @@ pub struct CandidateFreezeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct CandidateSnapshot {
+    #[serde(default)]
+    pub crash_consistent_only: bool,
+    #[serde(default)]
+    pub retained_disk_id: Option<String>,
+    #[serde(default)]
+    pub source_disk_sha256: Option<String>,
     pub candidate_id: String,
     pub workspace_id: String,
     pub run_id: Option<String>,
@@ -447,6 +453,30 @@ pub struct CandidateSnapshot {
     pub files: Vec<SnapshotFileEntry>,
     pub diff: CandidateDiffSummary,
     pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct RetainedDiskRequest {
+    pub retained_disk_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RetainedDisk {
+    pub retained_disk_id: String,
+    pub run_id: String,
+    pub workspace_id: Option<String>,
+    pub baseline_digest: Option<String>,
+    #[ts(type = "number")]
+    pub logical_bytes: u64,
+    #[ts(type = "number | null")]
+    pub retained_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub expires_at_ms: Option<i64>,
+    pub cleanup_unverified: bool,
+    pub extracting: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -534,6 +564,8 @@ mod tests {
         CandidateDiffSummary::export_all().unwrap();
         CandidateStatus::export_all().unwrap();
         CandidateFreezeRequest::export_all().unwrap();
+        RetainedDisk::export_all().unwrap();
+        RetainedDiskRequest::export_all().unwrap();
         CandidateSnapshot::export_all().unwrap();
         ApprovalCreateRequest::export_all().unwrap();
         ApprovalResolveRequest::export_all().unwrap();

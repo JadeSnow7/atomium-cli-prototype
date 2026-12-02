@@ -75,3 +75,5 @@ export type { PortalRoute } from "./generated/PortalRoute";
 export type { QueryPin } from "./generated/QueryPin";
 export type { UrlQueryPolicy } from "./generated/UrlQueryPolicy";
 export type { UrlTarget } from "./generated/UrlTarget";
+export type { RetainedDisk } from "./generated/RetainedDisk";
+export type { RetainedDiskRequest } from "./generated/RetainedDiskRequest";

@@ -590,6 +590,12 @@ async fn start_after_probes(
     secret_redactor.add_secret_bytes(ephemeral_token.as_bytes());
     // The proxy URL and Basic authentication encode the same per-run credentials differently.
     secret_redactor.add_secret_bytes(format!("{run_id}:{ephemeral_token}").as_bytes());
+    state
+        .l3
+        .known_credentials
+        .lock()
+        .expect("workspace credential guard")
+        .extend_known_credentials(&secret_redactor);
     let proxy_handle =
         match start_run_egress_proxy(&run_id, &ephemeral_token, &req, reserved_listener).await {
             Ok(h) => h,

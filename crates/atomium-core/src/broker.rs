@@ -351,6 +351,10 @@ fn copy_scanned_tree(
                 (false, false) => 0o600,
             };
             file.set_permissions(fs::Permissions::from_mode(mode))?;
+            if read_only_files {
+                file.sync_all()?;
+                dir.0.sync_all()?;
+            }
         }
         Ok(())
     })();
@@ -771,7 +775,9 @@ fn write_export_journal(export_dir: &Path, journal: &ExportJournal) -> std::io::
         return Err(std::io::Error::other("injected journal write failure"));
     }
     let dir = fd::Dir::ensure(export_dir).map_err(std::io::Error::other)?;
-    let bytes = serde_json::to_vec_pretty(journal).map_err(std::io::Error::other)?;
+    let bytes = crate::private_paths::to_string(journal)
+        .map_err(std::io::Error::other)?
+        .into_bytes();
     if bytes.len() as u64 > MAX_WORKSPACE_IMPORT_TOTAL_BYTES {
         return Err(std::io::Error::other("journal too large"));
     }
@@ -804,7 +810,10 @@ fn read_export_journal(path: &Path) -> std::result::Result<ExportJournal, Broker
 
 fn decode_journal(file: &File) -> Result<ExportJournal, BrokerError> {
     let bytes = fd::bytes(file, MAX_WORKSPACE_IMPORT_TOTAL_BYTES)?;
-    serde_json::from_slice(&bytes).map_err(|e| BrokerError::Storage(e.to_string()))
+    crate::private_paths::from_str(
+        std::str::from_utf8(&bytes).map_err(|e| BrokerError::Storage(e.to_string()))?,
+    )
+    .map_err(|e| BrokerError::Storage(e.to_string()))
 }
 
 #[cfg(test)]
@@ -881,7 +890,34 @@ fn export_receipt(candidate: &CandidateSnapshot, approval_id: &str, target: &Pat
     }
 }
 
-/// Persistent SQLite + filesystem Host Workspace Broker.
+/// Owns one freshly created tree until it has been durably published.
+pub struct PrivateTree(Option<PathBuf>);
+impl PrivateTree {
+    pub fn path(&self) -> &Path {
+        self.0.as_deref().expect("owned staging")
+    }
+}
+impl Drop for PrivateTree {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            if fs::remove_dir_all(path).is_err() {
+                eprintln!("broker_staging_cleanup_failed");
+            }
+        }
+    }
+}
+
+pub struct PreparedCandidate {
+    pub snapshot: CandidateSnapshot,
+    tree: PrivateTree,
+}
+impl PreparedCandidate {
+    fn keep(mut self) -> CandidateSnapshot {
+        self.tree.0.take();
+        self.snapshot
+    }
+}
+
 pub struct WorkspaceBroker {
     db_path: PathBuf,
     broker_dir: PathBuf,
@@ -915,6 +951,9 @@ impl WorkspaceBroker {
             CREATE INDEX IF NOT EXISTS idx_workspace_snapshots_created
                 ON workspace_snapshots(created_at_ms DESC);
 
+            CREATE TABLE IF NOT EXISTS workspace_vm_generation (
+                workspace_id TEXT NOT NULL, run_id TEXT PRIMARY KEY, baseline_digest TEXT NOT NULL, credential_guard TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS candidate_snapshots (
                 candidate_id     TEXT PRIMARY KEY,
                 workspace_id     TEXT NOT NULL,
@@ -1015,7 +1054,7 @@ impl WorkspaceBroker {
             created_at_ms: now_ms(),
         };
 
-        let conn = SecureSqliteConnection::open(&self.db_path)
+        let mut conn = SecureSqliteConnection::open(&self.db_path)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
         conn.pragma_update(None, "busy_timeout", 5000)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
@@ -1023,8 +1062,17 @@ impl WorkspaceBroker {
             serde_json::to_value(&snapshot).map_err(|e| BrokerError::Storage(e.to_string()))?;
         record["broker_root_id"] = serde_json::to_value(fd::id(&source.0)?)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
-        let json = record.to_string();
-        conn.execute(
+        let json = crate::private_paths::to_string(&record)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM workspace_vm_generation WHERE workspace_id=?1",
+            [&snapshot.workspace_id],
+        )
+        .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        tx.execute(
             r#"INSERT INTO workspace_snapshots (workspace_id, source_dir, baseline_digest, snapshot_json, created_at_ms)
                VALUES (?1, ?2, ?3, ?4, ?5)
                ON CONFLICT(workspace_id) DO UPDATE SET
@@ -1034,7 +1082,7 @@ impl WorkspaceBroker {
                  created_at_ms = excluded.created_at_ms"#,
             params![
                 &snapshot.workspace_id,
-                &snapshot.source_dir,
+                crate::private_paths::display_path(&snapshot.source_dir),
                 &snapshot.baseline_digest,
                 json,
                 snapshot.created_at_ms
@@ -1042,6 +1090,8 @@ impl WorkspaceBroker {
         )
         .map_err(|e| BrokerError::Storage(e.to_string()))?;
 
+        tx.commit()
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
         Ok(snapshot)
     }
 
@@ -1064,8 +1114,8 @@ impl WorkspaceBroker {
             let json: String = row
                 .get(0)
                 .map_err(|e| BrokerError::Storage(e.to_string()))?;
-            let snap: WorkspaceSnapshot =
-                serde_json::from_str(&json).map_err(|e| BrokerError::Storage(e.to_string()))?;
+            let snap: WorkspaceSnapshot = crate::private_paths::from_str(&json)
+                .map_err(|e| BrokerError::Storage(e.to_string()))?;
             Ok(Some(snap))
         } else {
             Ok(None)
@@ -1083,7 +1133,7 @@ impl WorkspaceBroker {
         let items = stmt
             .query_map([], |r| {
                 let json: String = r.get(0)?;
-                serde_json::from_str::<WorkspaceSnapshot>(&json).map_err(|e| {
+                crate::private_paths::from_str::<WorkspaceSnapshot>(&json).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
                         0,
                         rusqlite::types::Type::Text,
@@ -1113,22 +1163,129 @@ impl WorkspaceBroker {
             BrokerError::NotFound(format!("workspace_id not found: {workspace_id}"))
         })?;
 
-        let source_working_dir = match run_workspace_dir {
-            Some(p) => p.to_path_buf(),
-            None => PathBuf::from(&workspace.working_dir),
-        };
-        let limits = limits.unwrap_or_default();
-        validate_workspace_import_limits(&limits)?;
+        let working = run_workspace_dir.unwrap_or_else(|| Path::new(&workspace.working_dir));
+        let pending = self.prepare_candidate(
+            &workspace,
+            working,
+            run_id,
+            limits.unwrap_or_default(),
+            &self.broker_dir.join("candidates"),
+        )?;
+        let invalidated = self.invalidate_workspace_candidates(workspace_id)?;
+        self.upsert_candidate(&pending.snapshot)?;
+        Ok((pending.keep(), invalidated))
+    }
 
-        let candidate_id = format!("cand-{}", uuid::Uuid::now_v7());
-        let frozen_dir = self
+    pub fn vm_workspace_run(&self, workspace_id: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(SecureSqliteConnection::open(&self.db_path)?
+            .query_row(
+                "SELECT run_id FROM workspace_vm_generation WHERE workspace_id=?1 ORDER BY rowid DESC LIMIT 1",
+                [workspace_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn stream_root(&self) -> Result<PathBuf, BrokerError> {
+        let db = fd::absolute(&self.db_path)?;
+        Ok(self
             .broker_dir
-            .join("candidates")
-            .join(&candidate_id)
-            .join("snapshot");
+            .join("vm-streams")
+            .join(hex::encode(Sha256::digest(
+                db.as_os_str().as_encoded_bytes(),
+            ))))
+    }
 
+    /// Called under the daemon instance lock, before accepting any connections.
+    pub fn recover_unpublished_trees(&self) -> Result<(), BrokerError> {
+        for (directory, prefix) in [("streams", ""), ("candidates", "cand-")] {
+            let root = match fd::Dir::root(&self.stream_root()?.join(directory)) {
+                Err(BrokerError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            for name in root.names()? {
+                if name
+                    .strip_prefix(prefix)
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .is_none()
+                {
+                    continue;
+                }
+                if directory == "streams" || self.get_candidate(&name)?.is_none() {
+                    root.remove_tree(&name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn bind_vm_workspace(
+        &self,
+        ws: &WorkspaceSnapshot,
+        run_id: &str,
+        guard: &str,
+    ) -> Result<()> {
+        SecureSqliteConnection::open(&self.db_path)?.execute(
+            "INSERT INTO workspace_vm_generation VALUES (?1,?2,?3,?4)",
+            params![ws.workspace_id, run_id, ws.baseline_digest, guard],
+        )?;
+        Ok(())
+    }
+
+    pub fn vm_binding_matches(&self, ws: &str, run: &str, baseline: &str) -> Result<bool> {
+        Ok(SecureSqliteConnection::open(&self.db_path)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_vm_generation WHERE workspace_id=?1 AND run_id=?2 AND baseline_digest=?3)",params![ws,run,baseline],|r|r.get(0))?)
+    }
+    pub fn vm_credential_guard(&self, ws: &str, run: &str) -> Result<String> {
+        Ok(SecureSqliteConnection::open(&self.db_path)?.query_row("SELECT credential_guard FROM workspace_vm_generation WHERE workspace_id=?1 AND run_id=?2",params![ws,run],|r|r.get(0))?)
+    }
+    pub fn save_vm_credential_guard(&self, ws: &str, run: &str, guard: &str) -> Result<()> {
+        let c = SecureSqliteConnection::open_with_busy_timeout(
+            &self.db_path,
+            std::time::Duration::from_millis(200),
+        )?;
+        anyhow::ensure!(c.execute("UPDATE workspace_vm_generation SET credential_guard=?3 WHERE workspace_id=?1 AND run_id=?2",params![ws,run,guard])?==1,"workspace generation superseded");
+        Ok(())
+    }
+
+    pub fn stream_staging(&self) -> Result<PrivateTree, BrokerError> {
+        let root = self.stream_root()?.join("streams");
+        let name = uuid::Uuid::now_v7().to_string();
+        fd::Dir::ensure(&root)?.mkdir(&name)?;
+        Ok(PrivateTree(Some(root.join(name))))
+    }
+
+    pub fn prepare_stream_candidate(
+        &self,
+        workspace: &WorkspaceSnapshot,
+        source: &Path,
+        run_id: String,
+        limits: WorkspaceImportLimits,
+    ) -> Result<PreparedCandidate, BrokerError> {
+        self.prepare_candidate(
+            workspace,
+            source,
+            Some(run_id),
+            limits,
+            &self.stream_root()?.join("candidates"),
+        )
+    }
+    fn prepare_candidate(
+        &self,
+        workspace: &WorkspaceSnapshot,
+        source_working_dir: &Path,
+        run_id: Option<String>,
+        limits: WorkspaceImportLimits,
+        root: &Path,
+    ) -> Result<PreparedCandidate, BrokerError> {
+        validate_workspace_import_limits(&limits)?;
+        let candidate_id = format!("cand-{}", uuid::Uuid::now_v7());
+        fd::Dir::ensure(root)?.mkdir(&candidate_id)?;
+        let tree = PrivateTree(Some(root.join(&candidate_id)));
+        let frozen_dir = tree.path().join("snapshot");
         let (scanned, total_bytes, _excluded) =
-            scan(&fd::Dir::root(&source_working_dir)?, &limits, true)?;
+            scan(&fd::Dir::root(source_working_dir)?, &limits, true)?;
         copy_scanned_tree(&scanned, &frozen_dir, true)?;
 
         let files: Vec<SnapshotFileEntry> = scanned.into_iter().map(|s| s.entry).collect();
@@ -1145,6 +1302,9 @@ impl WorkspaceBroker {
         )?;
 
         let candidate = CandidateSnapshot {
+            crash_consistent_only: false,
+            retained_disk_id: None,
+            source_disk_sha256: None,
             candidate_id: candidate_id.clone(),
             workspace_id: workspace.workspace_id.clone(),
             run_id,
@@ -1160,11 +1320,33 @@ impl WorkspaceBroker {
             created_at_ms: now_ms(),
         };
 
-        // Invalidate older Frozen candidates for the same workspace so old reviews/approvals expire immediately.
-        let invalidated_ids = self.invalidate_workspace_candidates(&workspace.workspace_id)?;
-        self.upsert_candidate(&candidate)?;
+        Ok(PreparedCandidate {
+            snapshot: candidate,
+            tree,
+        })
+    }
 
-        Ok((candidate, invalidated_ids))
+    /// The staged bytes and diff are complete before this short SQLite transaction.
+    pub fn publish_stream(&self, pending: PreparedCandidate) -> Result<CandidateSnapshot> {
+        let candidate = &pending.snapshot;
+        let mut conn = SecureSqliteConnection::open_with_busy_timeout(
+            &self.db_path,
+            std::time::Duration::from_millis(200),
+        )?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: String = tx.query_row(
+            "SELECT baseline_digest FROM workspace_snapshots WHERE workspace_id=?1",
+            [&candidate.workspace_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(current == candidate.baseline_digest, "baseline changed");
+        let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM workspace_vm_generation WHERE workspace_id=?1 AND run_id=?2 AND baseline_digest=?3)",params![candidate.workspace_id,candidate.run_id,candidate.baseline_digest],|r|r.get(0))?;
+        anyhow::ensure!(matches, "workspace generation superseded");
+        tx.execute("DELETE FROM pending_approvals WHERE json_extract(request_json,'$.candidate_id') IN (SELECT candidate_id FROM candidate_snapshots WHERE workspace_id=?1 AND status='frozen')", [&candidate.workspace_id])?;
+        tx.execute("UPDATE candidate_snapshots SET status='invalidated', snapshot_json=json_set(snapshot_json,'$.status','invalidated') WHERE workspace_id=?1 AND status='frozen'",[&candidate.workspace_id])?;
+        tx.execute("INSERT INTO candidate_snapshots (candidate_id,workspace_id,run_id,candidate_digest,status,snapshot_json,created_at_ms) VALUES (?1,?2,?3,?4,'frozen',?5,?6)",params![candidate.candidate_id,candidate.workspace_id,candidate.run_id,candidate.candidate_digest,crate::private_paths::to_string(candidate)?,candidate.created_at_ms])?;
+        tx.commit()?;
+        Ok(pending.keep())
     }
 
     fn upsert_candidate(
@@ -1178,8 +1360,8 @@ impl WorkspaceBroker {
         let status_json = serde_json::to_string(&candidate.status)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
         let status_str = status_json.trim_matches('"');
-        let json =
-            serde_json::to_string(candidate).map_err(|e| BrokerError::Storage(e.to_string()))?;
+        let json = crate::private_paths::to_string(candidate)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
         conn.execute(
             r#"INSERT INTO candidate_snapshots
                (candidate_id, workspace_id, run_id, candidate_digest, status, snapshot_json, created_at_ms)
@@ -1252,8 +1434,8 @@ impl WorkspaceBroker {
             let json: String = row
                 .get(0)
                 .map_err(|e| BrokerError::Storage(e.to_string()))?;
-            let snap: CandidateSnapshot =
-                serde_json::from_str(&json).map_err(|e| BrokerError::Storage(e.to_string()))?;
+            let snap: CandidateSnapshot = crate::private_paths::from_str(&json)
+                .map_err(|e| BrokerError::Storage(e.to_string()))?;
             Ok(Some(snap))
         } else {
             Ok(None)
@@ -1282,8 +1464,8 @@ impl WorkspaceBroker {
             let json: String = row
                 .get(0)
                 .map_err(|e| BrokerError::Storage(e.to_string()))?;
-            let snap: CandidateSnapshot =
-                serde_json::from_str(&json).map_err(|e| BrokerError::Storage(e.to_string()))?;
+            let snap: CandidateSnapshot = crate::private_paths::from_str(&json)
+                .map_err(|e| BrokerError::Storage(e.to_string()))?;
             Ok(Some(snap))
         } else {
             Ok(None)
@@ -1305,7 +1487,7 @@ impl WorkspaceBroker {
             let collected = stmt
                 .query_map(params![ws_id], |r| {
                     let json: String = r.get(0)?;
-                    serde_json::from_str::<CandidateSnapshot>(&json).map_err(|e| {
+                    crate::private_paths::from_str::<CandidateSnapshot>(&json).map_err(|e| {
                         rusqlite::Error::FromSqlConversionFailure(
                             0,
                             rusqlite::types::Type::Text,
@@ -1326,7 +1508,7 @@ impl WorkspaceBroker {
             let collected = stmt
                 .query_map([], |r| {
                     let json: String = r.get(0)?;
-                    serde_json::from_str::<CandidateSnapshot>(&json).map_err(|e| {
+                    crate::private_paths::from_str::<CandidateSnapshot>(&json).map_err(|e| {
                         rusqlite::Error::FromSqlConversionFailure(
                             0,
                             rusqlite::types::Type::Text,
@@ -1928,8 +2110,8 @@ impl WorkspaceBroker {
         } else {
             CandidateStatus::Frozen
         };
-        let snapshot =
-            serde_json::to_string(&candidate).map_err(|e| BrokerError::Storage(e.to_string()))?;
+        let snapshot = crate::private_paths::to_string(&candidate)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
         let mut conn = SecureSqliteConnection::open(&self.db_path)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
         conn.pragma_update(None, "busy_timeout", 5000)
@@ -1941,8 +2123,8 @@ impl WorkspaceBroker {
             params![if exported { "exported" } else { "frozen" }, snapshot, receipt.candidate_id])
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
         if exported {
-            let json =
-                serde_json::to_string(receipt).map_err(|e| BrokerError::Storage(e.to_string()))?;
+            let json = crate::private_paths::to_string(receipt)
+                .map_err(|e| BrokerError::Storage(e.to_string()))?;
             tx.execute(
                 "INSERT INTO export_receipts (approval_id, candidate_id, workspace_id, receipt_json, exported_at_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(approval_id) DO UPDATE SET receipt_json = excluded.receipt_json",
                 params![receipt.approval_id, receipt.candidate_id, receipt.workspace_id, json, receipt.exported_at_ms])
@@ -1978,8 +2160,8 @@ impl WorkspaceBroker {
             let json: String = row
                 .get(0)
                 .map_err(|e| BrokerError::Storage(e.to_string()))?;
-            let receipt: ExportResult =
-                serde_json::from_str(&json).map_err(|e| BrokerError::Storage(e.to_string()))?;
+            let receipt: ExportResult = crate::private_paths::from_str(&json)
+                .map_err(|e| BrokerError::Storage(e.to_string()))?;
             Ok(Some(receipt))
         } else {
             Ok(None)

@@ -78,7 +78,77 @@ pub(crate) struct SecretRedactor {
     known_credentials: std::collections::HashSet<Vec<u8>>,
 }
 
+/// Only salted digests and lengths cross a daemon restart. The eight-byte prefix
+/// index avoids hashing a token-sized window at every byte for large OAuth blobs.
+#[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CredentialFingerprint {
+    prefix: [u8; 32],
+    length: usize,
+    full: [u8; 32],
+}
+pub(crate) struct RetainedGuard {
+    seed: sha2::Sha256,
+    prefixes: std::collections::BTreeMap<[u8; 32], Vec<CredentialFingerprint>>,
+}
+impl RetainedGuard {
+    pub fn new(run: &str, stored: Vec<CredentialFingerprint>, live: &SecretRedactor) -> Self {
+        use sha2::Digest;
+        let known = live.fingerprints(run);
+        let mut prefixes = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for fingerprint in stored {
+            if !known.contains(&fingerprint) {
+                prefixes
+                    .entry(fingerprint.prefix)
+                    .or_default()
+                    .push(fingerprint);
+            }
+        }
+        Self {
+            seed: sha2::Sha256::new().chain_update(run.as_bytes()),
+            prefixes,
+        }
+    }
+    pub fn rejects(&self, bytes: &[u8], cancelled: impl Fn() -> bool) -> bool {
+        use sha2::Digest;
+        if self.prefixes.is_empty() {
+            return false;
+        }
+        for (offset, prefix) in bytes.windows(8).enumerate() {
+            if offset % 1024 == 0 && cancelled() {
+                return true;
+            }
+            let index: [u8; 32] = self.seed.clone().chain_update(prefix).finalize().into();
+            if self.prefixes.get(&index).is_some_and(|matches| {
+                matches.iter().any(|f| {
+                    bytes[offset..].get(..f.length).is_some_and(|value| {
+                        self.seed.clone().chain_update(value).finalize()[..] == f.full
+                    })
+                })
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 impl SecretRedactor {
+    pub fn fingerprints(&self, run: &str) -> std::collections::BTreeSet<CredentialFingerprint> {
+        use sha2::Digest;
+        let salt = sha2::Sha256::new().chain_update(run.as_bytes());
+        self.known_credentials
+            .iter()
+            .map(|v| CredentialFingerprint {
+                prefix: salt.clone().chain_update(&v[..8]).finalize().into(),
+                length: v.len(),
+                full: salt.clone().chain_update(v).finalize().into(),
+            })
+            .collect()
+    }
+    pub fn same_credentials(&self, other: &Self) -> bool {
+        self.known_credentials == other.known_credentials
+    }
+
     pub(crate) fn from_secret_bytes(bytes: &[u8]) -> Self {
         let mut redactor = Self::default();
         redactor.add_secret_bytes(bytes);

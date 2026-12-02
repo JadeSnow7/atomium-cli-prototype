@@ -391,6 +391,11 @@ test("cross-layer E2E: atomiumd + AtomiumClient + atomium-cli", async () => {
     await fs.writeFile(path.join(hostRepo, "src", "app.txt"), "baseline-v1\n", "utf8");
     await fs.writeFile(path.join(hostRepo, ".env"), "SECRET=exclude-me\n", "utf8");
 
+    assert.deepEqual(await client.listRetainedDisks(), []);
+    const retainedCli = await execFileAsync(ATOMIUM_CLI_BIN, ["workspace", "--socket", sockPath, "retained-list"]);
+    assert.deepEqual(JSON.parse(retainedCli.stdout), { disks: [] });
+    await assert.rejects(client.rescueWorkspace("missing-disk"));
+    await assert.rejects(client.discardRetainedDisk("missing-disk"));
     const ws = await client.importWorkspace({
       source_dir: hostRepo,
       workspace_id: "e2e-ws-1",
