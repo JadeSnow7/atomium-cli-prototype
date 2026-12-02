@@ -11,7 +11,7 @@ const EXTRACT_TIME: Duration = Duration::from_secs(300);
 fn busy() -> RpcErr {
     (-32009, "retained disk busy or unverified".into(), None)
 }
-fn read_journal(dir: &Path) -> Result<Journal> {
+pub(super) fn read_journal(dir: &Path) -> Result<Journal> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -30,7 +30,7 @@ fn read_journal(dir: &Path) -> Result<Journal> {
 fn deadline_ms(j: &Journal) -> Option<i64> {
     j.retained_at_ms.map(|at| at.saturating_add(TTL_MS))
 }
-fn stopped(j: &Journal, dir: &Path) -> bool {
+pub(super) fn stopped(j: &Journal, dir: &Path) -> bool {
     j.disk_matches(dir)
         && j.proof.is_some_and(|p| p.verified(j.generation))
         && j.helper
@@ -42,7 +42,13 @@ fn list(state: &DaemonState) -> Result<Vec<RetainedDisk>> {
     let entries: Vec<_> = state.l3.entries.lock().unwrap().values().cloned().collect();
     let mut disks = Vec::new();
     for vm in entries {
-        let phase = vm.inner.lock().unwrap().phase;
+        let phase = {
+            let inner = vm.inner.lock().unwrap();
+            if inner.probe_media {
+                continue;
+            }
+            inner.phase
+        };
         if !matches!(
             phase,
             VmPhase::Retained | VmPhase::Extracting | VmPhase::CleanupUnverified
@@ -95,6 +101,9 @@ pub(crate) async fn retained_rpc(
         .l3
         .get(&req.retained_disk_id)
         .ok_or_else(|| (-32004, "retained disk not found".into(), None))?;
+    if original.inner.lock().unwrap().probe_media {
+        return Err((-32004, "retained disk not found".into(), None));
+    }
     let rescue = method == "workspaces.rescue";
     let vm = {
         let _panic = state.panic_gate.try_lock().map_err(|_| busy())?;
@@ -172,7 +181,7 @@ fn disk_hash(dir: &Path, j: &Journal, vm: &SandboxInstance) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
-fn operate(
+pub(super) fn operate(
     state: &Arc<DaemonState>,
     vm: &Arc<SandboxInstance>,
     mut original: Journal,
@@ -259,6 +268,9 @@ fn operate(
                 j.write(&dir)
             })?;
             host.mount_extract(vm, disk_gen, end)?;
+            if original.probe_media {
+                host.verify_extract_policy(vm, end)?;
+            }
             workspace::receive(state, vm, ws, host, end)
         })();
         let stop_end = vm

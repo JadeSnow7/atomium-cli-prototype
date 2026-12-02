@@ -10,11 +10,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{rustls, TlsConnector};
 use url::{Position, Url};
 
+mod probe_origin;
+pub use probe_origin::LocalProbeOrigin;
+
 const LOCAL: &str = "127.0.0.1:9180";
 
+#[derive(Clone)]
 pub struct FixedOrigin {
-    #[cfg(feature = "physical-test")]
-    test_tls: Option<TlsConnector>,
+    loopback_tls: Option<TlsConnector>,
     origin: Url,
     header: &'static str,
     value: String,
@@ -62,7 +65,7 @@ impl FixedOrigin {
         );
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.into())?;
-        self.test_tls = Some(TlsConnector::from(Arc::new(
+        self.loopback_tls = Some(TlsConnector::from(Arc::new(
             rustls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
@@ -77,8 +80,7 @@ impl FixedOrigin {
         );
         let value = std::str::from_utf8(value)?;
         Ok(Self {
-            #[cfg(feature = "physical-test")]
-            test_tls: None,
+            loopback_tls: None,
             origin: parse_origin(raw, test_loopback)?,
             header: header_name(mode)?,
             value: match mode {
@@ -364,11 +366,10 @@ impl Gateway {
                                 .with_no_client_auth(),
                         ))
                     });
-                    #[cfg(feature = "physical-test")]
                     let connector = self
                         .fixed
                         .as_ref()
-                        .and_then(|f| f.test_tls.as_ref())
+                        .and_then(|f| f.loopback_tls.as_ref())
                         .unwrap_or(connector);
                     let name = rustls::pki_types::ServerName::try_from(
                         url.host_str().unwrap().trim_matches(['[', ']']).to_string(),

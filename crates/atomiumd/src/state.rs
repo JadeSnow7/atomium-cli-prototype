@@ -123,14 +123,6 @@ impl DaemonState {
         master_key_provider: &dyn MasterKeyProvider,
         keychain: Arc<dyn KeychainAdapter>,
     ) -> Result<Self> {
-        fs::create_dir_all(runs_dir)?;
-        fs::set_permissions(runs_dir, fs::Permissions::from_mode(0o700))?;
-
-        let leases = LeaseManager::open(db_path)?;
-        let profiles = ProfileStore::open(db_path)?;
-        let runs = RunStore::open(db_path)?;
-        let panic_latched = runs.panic_latched()?;
-        let approvals = ApprovalStore::open(db_path)?;
         let broker_dir = std::env::var("ATOMIUM_BROKER_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
@@ -139,7 +131,46 @@ impl DaemonState {
                     .unwrap_or_else(|| Path::new("."))
                     .join("broker")
             });
-        let broker = WorkspaceBroker::open(db_path, &broker_dir)?;
+        Self::open_at(
+            db_path,
+            vault_dir,
+            runs_dir,
+            &broker_dir,
+            master_key_provider,
+            keychain,
+        )
+    }
+
+    /// Probe recovery must never inherit the business broker override or a system opener.
+    pub(crate) fn open_probe(root: &Path) -> Result<Self> {
+        let vault = root.join("vault");
+        Self::open_at(
+            &root.join("state.sqlite"),
+            &vault,
+            &root.join("runs"),
+            &root.join("broker"),
+            &atomium_core::InMemoryMasterKeyProvider::random(),
+            Arc::new(InMemoryKeychainAdapter::new()),
+        )
+    }
+
+    fn open_at(
+        db_path: &Path,
+        vault_dir: &Path,
+        runs_dir: &Path,
+        broker_dir: &Path,
+        master_key_provider: &dyn MasterKeyProvider,
+        keychain: Arc<dyn KeychainAdapter>,
+    ) -> Result<Self> {
+        fs::create_dir_all(runs_dir)?;
+        fs::set_permissions(runs_dir, fs::Permissions::from_mode(0o700))?;
+
+        let leases = LeaseManager::open(db_path)?;
+        let profiles = ProfileStore::open(db_path)?;
+        let runs = RunStore::open(db_path)?;
+        let panic_latched = runs.panic_latched()?;
+        let approvals = ApprovalStore::open(db_path)?;
+        let broker = WorkspaceBroker::open(db_path, broker_dir)?;
         broker.recover_unpublished_trees()?;
         let vault = EncryptedVault::with_provider(vault_dir, master_key_provider)?;
 

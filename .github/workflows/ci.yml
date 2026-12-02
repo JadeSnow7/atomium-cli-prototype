@@ -82,10 +82,37 @@ jobs:
             librsvg2-dev \
             patchelf \
             libssl-dev \
-            pkg-config
+            pkg-config musl-tools
+
+      - name: Build static Linux guestd
+        if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked -p atomium-guestd --target x86_64-unknown-linux-musl
+          guest=target/x86_64-unknown-linux-musl/debug/atomium-guestd
+          file "$guest"
+          readelf -lW "$guest" > "$RUNNER_TEMP/guest-program-headers"
+          readelf -dW "$guest" > "$RUNNER_TEMP/guest-dynamic"
+          if grep -Eq 'INTERP' "$RUNNER_TEMP/guest-program-headers" || grep -Fq '(NEEDED)' "$RUNNER_TEMP/guest-dynamic"; then
+            exit 1
+          fi
 
       - name: Run Rust workspace tests
         run: cargo test --workspace
+
+      - name: Build macOS VM helper
+        if: runner.os == 'macOS'
+        run: swift build --disable-sandbox --package-path native-helpers/macos-vm-host
+
+      - name: Test macOS VM helper and record runner capabilities
+        if: runner.os == 'macOS'
+        run: |
+          set -o pipefail
+          mkdir -p out/ci-doctor
+          swift -e 'import Virtualization; print("vz_framework_supported=\(VZVirtualMachine.isSupported)")' | tee out/ci-doctor/vz-host.txt
+          swift test --disable-sandbox --package-path native-helpers/macos-vm-host | tee out/ci-doctor/vz-xctest.txt
 
       # GitHub macos-latest runners are not nested under an outer Seatbelt sandbox;
       # if a runner blocks nested sandbox-exec, always() preserves the emitted evidence.

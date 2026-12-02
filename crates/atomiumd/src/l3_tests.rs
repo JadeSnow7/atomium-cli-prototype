@@ -325,13 +325,16 @@ async fn physical_state(root: &std::path::Path) -> Arc<DaemonState> {
 }
 
 fn fixture_state(root: &std::path::Path, manifest: PathBuf) -> Arc<DaemonState> {
+    let state = configured_state(root, manifest);
+    *state.probe_outcome_injector.lock().unwrap() = Some(Default::default());
+    state
+}
+fn configured_state(root: &std::path::Path, manifest: PathBuf) -> Arc<DaemonState> {
     let state = Arc::new(
         DaemonState::open(&root.join("state.sqlite"))
             .unwrap()
             .with_l3_linux_vm(L3VmConfig::from_manifest(manifest)),
     );
-    // L3-5 owns the complete strong probe suite. Only this test injects its admission evidence.
-    *state.probe_outcome_injector.lock().unwrap() = Some(Default::default());
     let profile=serde_json::from_value(serde_json::json!({"id":"test","display_name":"Test","agent_kind":"codex","credential":{"kind":"api_key","vault_secret_id":"test-key","model_alias":"test","max_concurrent_runs":8},"egress":{"upstream_proxy_id":null,"fail_closed":true},"locale_policy":{"timezone":null,"lang":null},"state":"active"})).unwrap();
     state
         .vault
@@ -348,13 +351,102 @@ fn fixture_state(root: &std::path::Path, manifest: PathBuf) -> Arc<DaemonState> 
 #[ignore = "requires the signed physical Mac fixture"]
 async fn physical_probe_releases_its_slot_before_business_admission() {
     let root = physical_root();
-    let state = physical_state(&root).await;
-    *state.probe_outcome_injector.lock().unwrap() = None;
+    let manifest = PathBuf::from(std::env::var_os("L3_MANIFEST").expect("physical fixture"));
+    let media = root.join("probe-media");
+    fs::create_dir(&media).unwrap();
+    for name in [
+        "manifest.json",
+        "Image",
+        "initrd.gz",
+        "atomium-vm-host",
+        "guestd",
+        "tools.img",
+    ] {
+        fs::copy(manifest.with_file_name(name), media.join(name)).unwrap();
+    }
+    let manifest = media.join("manifest.json");
+    let state = Arc::new(
+        DaemonState::open_probe(&root)
+            .unwrap()
+            .with_l3_linux_vm(L3VmConfig::from_manifest(manifest.clone())),
+    );
+    assert!(state.probe_outcome_injector.lock().unwrap().is_none());
+    let socket_dir = private_root();
+    let socket = socket_dir.join("control.sock");
+    let listener = crate::bind_socket(&socket).unwrap();
+    let server = tokio::spawn(crate::serve_listener(listener, state.clone()));
+    crate::isolation::begin_live(&state, socket).await;
+    // The first business request observes the completed boot round.
+    crate::isolation::ensure(&state).await.unwrap();
     let result = crate::isolation::refresh(&state, None).await.unwrap();
-    assert!(!result.all_mandatory_passed);
-    assert!(result.evidence.iter().any(|e| e.probe_id == "P01"
-        && !e.passed
-        && e.actual.starts_with("positive control verified")));
+    assert_eq!(
+        result.all_mandatory_passed,
+        result.evidence.iter().all(|e| e.passed)
+    );
+    assert_eq!(result.evidence.len(), 12);
+    for item in &result.evidence {
+        println!(
+            "live {} passed={} {} {}",
+            item.probe_id, item.passed, item.detail, item.actual
+        );
+    }
+    for id in [
+        "P01", "P02", "P03", "P04", "P05", "P06", "P07", "P08", "P09", "P10", "P11", "P12",
+    ] {
+        let item = result.evidence.iter().find(|e| e.probe_id == id).unwrap();
+        assert!(item.passed, "{id}: {}", item.actual);
+    }
+    assert!(result.all_mandatory_passed);
+    state.isolation.age_test_row("P09");
+    assert_eq!(
+        workspace_rpc(
+            &state,
+            "runs.start",
+            serde_json::to_value(synthetic_request()).unwrap()
+        )
+        .await
+        .error
+        .unwrap()
+        .code,
+        -32003
+    );
+    assert_ra1(&state);
+    let renewed = crate::isolation::refresh(&state, Some(vec!["P09".into()]))
+        .await
+        .unwrap();
+    assert!(renewed.all_mandatory_passed);
+    let tools = media.join("tools.img");
+    let pristine = fs::read(&tools).unwrap();
+    fs::write(&tools, b"changed pinned media").unwrap();
+    assert_eq!(
+        workspace_rpc(
+            &state,
+            "runs.start",
+            serde_json::to_value(synthetic_request()).unwrap()
+        )
+        .await
+        .error
+        .unwrap()
+        .code,
+        -32003
+    );
+    assert_ra1(&state);
+    fs::write(&tools, pristine).unwrap();
+    let mut pins: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    pins.as_object_mut().unwrap().remove("tools");
+    fs::write(&manifest, serde_json::to_vec(&pins).unwrap()).unwrap();
+    let subset = crate::isolation::refresh(&state, Some(vec!["P02".into()]))
+        .await
+        .unwrap();
+    assert_eq!(subset.evidence.len(), 1);
+    println!(
+        "live P02 signed synthetic tools disk passed={} {}",
+        subset.evidence[0].passed, subset.evidence[0].actual
+    );
+    assert!(subset.evidence[0].passed);
+    assert!(!subset.all_mandatory_passed);
+    fs::write(&manifest, b"{}").unwrap();
     assert_eq!(
         crate::session_engine::handle_runs_start(&state, synthetic_request())
             .await
@@ -362,6 +454,9 @@ async fn physical_probe_releases_its_slot_before_business_admission() {
             .0,
         -32003
     );
+    server.abort();
+    let _ = server.await;
+    fs::remove_dir_all(socket_dir).unwrap();
     assert_ra1(&state);
     drop(state);
     fs::remove_dir_all(root).unwrap();
@@ -837,11 +932,39 @@ impl Drop for RightsTraffic {
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn socket_rpc(
+    path: &std::path::Path,
+    method: &str,
+    params: serde_json::Value,
+) -> atomium_protocol::JsonRpcResponse {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
+    let mut bytes = serde_json::to_vec(
+        &serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+    )
+    .unwrap();
+    bytes.push(b'\n');
+    stream.write_all(&bytes).await.unwrap();
+    bytes.clear();
+    BufReader::new(stream)
+        .take(1 << 20)
+        .read_until(b'\n', &mut bytes)
+        .await
+        .unwrap();
+    assert_eq!(bytes.last(), Some(&b'\n'));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 async fn workspace_rpc(
     state: &Arc<DaemonState>,
     method: &str,
     params: serde_json::Value,
 ) -> atomium_protocol::JsonRpcResponse {
+    #[cfg(target_os = "macos")]
+    if let Some(socket) = state.isolation.live_test_socket() {
+        return socket_rpc(socket, method, params).await;
+    }
     let req = serde_json::from_value(
         serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
     )
@@ -1516,25 +1639,97 @@ mod p0 {
         mode: &str,
         ws: Option<&str>,
     ) -> atomium_protocol::RunRecord {
-        let req=serde_json::from_value(json!({"program":"l3-acceptance","profile_id":profile,"args":[mode],
-            "env":{"FIXTURE_SETTING":"ready"},"workspace_id":ws,"allowed_egress_hosts":[ORIGIN],"timeout_ms":90000})).unwrap();
-        crate::session_engine::handle_runs_start(state, req)
-            .await
-            .unwrap()
+        let req = json!({"program":"l3-acceptance","profile_id":profile,"args":[mode],
+            "env":{"FIXTURE_SETTING":"ready"},"workspace_id":ws,"allowed_egress_hosts":[ORIGIN],"timeout_ms":90000});
+        serde_json::from_value(
+            workspace_rpc(state, "runs.start", req)
+                .await
+                .result
+                .unwrap(),
+        )
+        .unwrap()
     }
     async fn wait(state: &Arc<DaemonState>, id: &str) {
         if let Some(vm) = state.l3.get(id) {
             assert!(vm.wait(Instant::now() + Duration::from_secs(30)).await);
         }
     }
-    pub(super) async fn verify() {
+    pub(super) async fn verify(live: bool) {
         let root = physical_root();
         let manifest = PathBuf::from(std::env::var_os("L3_MANIFEST").unwrap());
-        let mut state = fixture_state(&root, manifest.clone());
+        let mut state = if live {
+            configured_state(&root, manifest.clone())
+        } else {
+            fixture_state(&root, manifest.clone())
+        };
         let opener = Arc::new(DeviceOpener(AtomicUsize::new(0)));
         Arc::get_mut(&mut state).unwrap().portals.opener = Some(opener.clone());
         state.l3.hooks.test_loopback.store(true, Ordering::SeqCst);
-        crate::isolation::refresh(&state, None).await.unwrap();
+        let mut control = None;
+        if live {
+            assert!(state.probe_outcome_injector.lock().unwrap().is_none());
+            let socket_dir = private_root();
+            let socket = socket_dir.join("control.sock");
+            let listener = crate::bind_socket(&socket).unwrap();
+            let server = tokio::spawn(crate::serve_listener(listener, state.clone()));
+            let before = socket_rpc(&socket, "daemon.capabilities", json!({}))
+                .await
+                .result
+                .unwrap();
+            assert_eq!(before["backend"]["file_isolation"], "unverified");
+            crate::isolation::begin_live(&state, socket.clone()).await;
+            let startup_start = Instant::now();
+            crate::isolation::ensure(&state)
+                .await
+                .expect("startup admission failed");
+            println!(
+                "live P01..P12 startup wait_ms={}",
+                startup_start.elapsed().as_millis()
+            );
+            let refresh_start = Instant::now();
+            let round = socket_rpc(&socket, "privacy.probe", json!({}))
+                .await
+                .result
+                .unwrap();
+            println!(
+                "live P01..P12 full refresh_ms={}",
+                refresh_start.elapsed().as_millis()
+            );
+            let evidence = round["evidence"].as_array().unwrap();
+            let passes = evidence.iter().filter(|e| e["passed"] == true).count();
+            println!(
+                "live P01..P12 physical admission {passes}/{}",
+                evidence.len()
+            );
+            for row in evidence {
+                println!(
+                    "live {} passed={} {} {}",
+                    row["probe_id"].as_str().unwrap(),
+                    row["passed"],
+                    row["detail"].as_str().unwrap(),
+                    row["actual"].as_str().unwrap()
+                );
+            }
+            assert_eq!((evidence.len(), passes), (12, 12));
+            assert_eq!(round["all_mandatory_passed"], true);
+            let caps = socket_rpc(&socket, "daemon.capabilities", json!({}))
+                .await
+                .result
+                .unwrap();
+            assert_eq!(caps["backend"]["file_isolation"], "enforced");
+            let matrix = socket_rpc(&socket, "privacy.matrix", json!({}))
+                .await
+                .result
+                .unwrap();
+            assert!(matrix["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["item_id"] == "host_files" && i["status"] == "enforced"));
+            control = Some((server, socket_dir));
+        } else {
+            crate::isolation::refresh(&state, None).await.unwrap();
+        }
         let key = physical_canary();
         let upstream = origin(key.clone(), &state).await;
         state.vault.write_blob("fixed", key.as_bytes()).unwrap();
@@ -1617,7 +1812,49 @@ mod p0 {
         assert_eq!(upstream.count.load(Ordering::SeqCst), 38);
         let source = root.join("source");
         fs::create_dir(&source).unwrap();
-        let ws = state.broker.import_and_record(&source, None, None).unwrap();
+        let ws: atomium_protocol::WorkspaceSnapshot = serde_json::from_value(
+            workspace_rpc(&state, "workspaces.import", json!({"source_dir":source}))
+                .await
+                .result
+                .unwrap(),
+        )
+        .unwrap();
+        let mut clean_rescue = None;
+        if live {
+            let clean = root.join("clean-source");
+            fs::create_dir(&clean).unwrap();
+            fs::write(clean.join("message"), "baseline").unwrap();
+            let import = workspace_rpc(&state, "workspaces.import", json!({"source_dir":clean}))
+                .await
+                .result
+                .unwrap();
+            let ws = &import["workspace_id"];
+            let start = |script: &str| {
+                workspace_rpc(
+                    &state,
+                    "runs.start",
+                    json!({"profile_id":"test","program":"/bin/busybox","args":["sh","-ec",script],"workspace_id":ws}),
+                )
+            };
+            let complete = start("echo first > message").await.result.unwrap();
+            wait(&state, complete["run_id"].as_str().unwrap()).await;
+            let candidate = workspace_rpc(
+                &state,
+                "candidates.freeze",
+                json!({"workspace_id":ws,"run_id":complete["run_id"]}),
+            )
+            .await
+            .result
+            .unwrap();
+            assert_eq!(candidate["crash_consistent_only"], false);
+            assert_eq!(fs::read(clean.join("message")).unwrap(), b"baseline");
+            let held =
+                start("echo rescued > message && /bin/busybox sync && exec /bin/busybox sleep 120")
+                    .await
+                    .result
+                    .unwrap();
+            clean_rescue = Some((held["run_id"].clone(), clean));
+        }
         let mut copied = None;
         for panic in [false, true] {
             if panic {
@@ -1631,8 +1868,11 @@ mod p0 {
                 .unwrap();
             pending(&state, record.session_id.as_deref().unwrap()).await;
             if panic {
-                let result = crate::panic_control::panic(&state, None).await.unwrap();
-                assert!(result.closed_portal_connections >= 2);
+                let result = workspace_rpc(&state, "daemon.panic", json!({}))
+                    .await
+                    .result
+                    .unwrap();
+                assert!(result["closed_portal_connections"].as_u64().unwrap() >= 2);
             } else {
                 crate::l3::cancel(&state, state.l3.get(&record.run_id).unwrap())
                     .await
@@ -1648,6 +1888,19 @@ mod p0 {
                 .as_array()
                 .unwrap()
                 .is_empty());
+        }
+        if let Some((held, source)) = clean_rescue {
+            let candidate = workspace_rpc(
+                &state,
+                "workspaces.rescue",
+                json!({"retained_disk_id":held}),
+            )
+            .await
+            .result
+            .unwrap();
+            assert_eq!(candidate["crash_consistent_only"], true);
+            approve_recovery(&state, &candidate).await;
+            assert_eq!(fs::read(source.join("message")).unwrap(), b"rescued\n");
         }
         assert!(state.vault.read_blob("snapshot").unwrap() == snapshot);
         if let Some(path) = std::env::var_os("L3_TEST_CANDIDATE_DIFF") {
@@ -1669,6 +1922,11 @@ mod p0 {
         assert!(state.leases.list_active_leases().unwrap().is_empty());
         assert!(state.l3.hooks.scanned_helpers.load(Ordering::SeqCst) >= 4);
         drop(wal);
+        if let Some((server, socket_dir)) = control {
+            server.abort();
+            let _ = server.await;
+            fs::remove_dir_all(socket_dir).unwrap();
+        }
         drop(state);
         let reopened = Arc::new(
             DaemonState::open(&root.join("state.sqlite"))
@@ -1682,7 +1940,11 @@ mod p0 {
         )
         .await;
         assert_eq!(result.error.unwrap().code, -32012);
-        assert!(reopened.broker.list_candidates(None).unwrap().is_empty());
+        assert!(reopened
+            .broker
+            .list_candidates(Some(&ws.workspace_id))
+            .unwrap()
+            .is_empty());
         assert!(reopened.vault.read_blob("snapshot").unwrap() == snapshot);
         drop(reopened);
         fs::remove_dir_all(root).unwrap();
@@ -1693,7 +1955,14 @@ mod p0 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires physical Zero-NIC VMs and the locked tools disk"]
 async fn physical_p0_sessions_and_credentials() {
-    p0::verify().await;
+    p0::verify(false).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the signed physical Mac fixture"]
+async fn signed_l3_admission_and_multi_session_rpc() {
+    p0::verify(true).await;
 }
 
 #[cfg(target_os = "macos")]

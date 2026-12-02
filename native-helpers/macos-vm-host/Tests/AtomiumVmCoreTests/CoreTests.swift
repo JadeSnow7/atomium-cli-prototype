@@ -36,9 +36,29 @@ final class CoreTests: XCTestCase {
                           initrd: .init(path: initrd.path, sha256: ""), disks: [])
         return (.init(configuration: c, kernel: kernel, initrd: initrd, disks: [], commandLine: "test"), spec)
     }
+    func testSignedFixtureBoot() throws {
+        try XCTSkipUnless(VZVirtualMachine.isSupported, "Virtualization.framework reports VM support unavailable")
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipIf(env["L3_FIXTURE"] == nil, "Signed Linux boot fixture was not provisioned")
+        for key in ["L3_HELPER", "L3_KERNEL_SHA256", "L3_INITRD_SHA256"] {
+            _ = try XCTUnwrap(env[key], "Incomplete signed fixture")
+        }
+        // Use the signed helper through its normal fd 3 entry point. XCTest itself has no VZ entitlement.
+        let test = Process()
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        test.currentDirectoryURL = root
+        test.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        test.arguments = ["cargo", "test", "--locked", "-p", "atomium-vm-proto", "--test", "macos_live",
+                          "--", "--ignored", "--exact", "production_boot_handoff_freeze_and_rescue"]
+        try test.run()
+        test.waitUntilExit()
+        XCTAssertEqual(test.terminationStatus, 0)
+    }
     func testFinalConfigurationPositiveAndUnauthorizedDevices() throws {
         let (bound, spec) = try fixture()
         try VmConfiguration.validate(bound, spec: spec)
+        try VmConfiguration.challengeDevicePolicy(bound, spec: spec)
         let c = bound.configuration
         for count in [1, 2] {
             c.networkDevices = (0..<count).map { _ in VZVirtioNetworkDeviceConfiguration() }

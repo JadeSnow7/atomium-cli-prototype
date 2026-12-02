@@ -110,6 +110,7 @@ pub(crate) async fn panic_at(
             let mut pending_registry = state.pending_runs.lock().await;
             let active_registry = state.active_runs.lock().await;
             state.panic_latched.store(true, Ordering::SeqCst);
+            state.l3.panic_notice.send_replace(());
             let preflights = std::mem::take(&mut *preflight_registry);
             for control in preflights.values() {
                 control.cancel.send_replace(true);

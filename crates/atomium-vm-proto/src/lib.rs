@@ -12,6 +12,15 @@ pub mod workspace;
 pub mod workspace_names;
 
 pub const VERSION: u32 = 1;
+pub const IDENTITY_CONTROLS: [&str; 7] = [
+    "clipboard",
+    "keychain",
+    "hostname",
+    "serial",
+    "uuid",
+    "computer-name",
+    "username",
+];
 pub const MAX_PROJECTION_BYTES: usize = 256 * 1024;
 pub const MAX_FRAME: usize = 64 * 1024;
 
@@ -82,6 +91,7 @@ impl Purpose {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostToHelper {
     Boot { spec: VmSpec },
+    InspectPolicy,
     Open { conn_id: u64, purpose: Purpose },
     Release { conn_id: u64 },
     Stop,
@@ -90,11 +100,28 @@ pub enum HostToHelper {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HelperToHost {
     Started,
+    PolicyVerified,
     Connected { conn_id: u64, purpose: Purpose },
     Released { conn_id: u64 },
     Rejected,
     Stopped,
 }
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CanaryKind {
+    Files,
+    Identity,
+    Network,
+    Portal,
+    PairRead,
+    PairExhaust,
+    GatewayPolicy,
+    GatewayProxyFailure,
+    GatewayRevoke,
+    ProcessTree,
+    Credentials,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostToGuest {
@@ -107,6 +134,7 @@ pub enum HostToGuest {
         initialize: bool,
     },
     InspectStorage,
+    InspectExtractIsolation,
     ImportStream,
     ExportStream,
     Quiesce,
@@ -120,6 +148,10 @@ pub enum HostToGuest {
         env: std::collections::HashMap<String, String>,
     },
     RunProbe,
+    Canary {
+        kind: CanaryKind,
+        nonce: String,
+    },
     Shutdown,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

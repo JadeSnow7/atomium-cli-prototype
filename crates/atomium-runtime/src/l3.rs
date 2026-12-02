@@ -97,6 +97,24 @@ impl L3VmConfig {
         Ok(identity)
     }
 
+    /// Positive and negative controls use the same provisioned guestd without modifying it.
+    pub fn check_digest_rejection(&self) -> Result<()> {
+        let (manifest, _) = self.read()?;
+        let guestd = self.manifest.with_file_name("guestd");
+        let mut digest = decode_digest(&manifest.guestd)?;
+        verify_opened_artifact(&guestd, digest, 256 << 20)?;
+        digest[0] ^= 1;
+        match verify_opened_artifact(&guestd, digest, 256 << 20) {
+            Err(error)
+                if error.kind() == io::ErrorKind::InvalidData
+                    && error.to_string() == "artifact checksum mismatch" =>
+            {
+                Ok(())
+            }
+            _ => anyhow::bail!("digest rejection unverified"),
+        }
+    }
+
     pub fn prepare(
         &self,
         private: &Path,

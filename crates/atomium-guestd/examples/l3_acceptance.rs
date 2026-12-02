@@ -52,6 +52,11 @@ fn get(path: &str, host: &str) -> Result<String> {
 fn check() -> Result<()> {
     let mode = std::env::args().nth(1).ok_or("no mode")?;
     let local = "127.0.0.1:9180";
+    if mode == "--read-only-canary" {
+        let nonce = std::env::args().nth(2).ok_or("missing canary nonce")?;
+        fs::write("tool-receipt", nonce)?;
+        return Ok(());
+    }
     if mode == "hold" {
         let mut s = socket()?;
         write!(s, "GET /hold HTTP/1.1\r\nHost: {local}\r\n\r\n")?;

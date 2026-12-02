@@ -12,8 +12,9 @@ use atomium_runtime::{
 };
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
+const L3_PROBE_VERSION: &str = "l3-probes-v2";
 const L3_IDS: [&str; 12] = [
     "P01", "P02", "P03", "P04", "P05", "P06", "P07", "P08", "P09", "P10", "P11", "P12",
 ];
@@ -64,6 +65,20 @@ impl Default for IsolationState {
 
 #[cfg(all(test, target_os = "macos"))]
 impl IsolationState {
+    pub(crate) fn age_test_row(&self, id: &str) {
+        let mut cache = self.cache.write().unwrap();
+        let entry = cache
+            .as_mut()
+            .unwrap()
+            .evidence
+            .iter_mut()
+            .find(|e| e.probe_id == id)
+            .unwrap();
+        entry.evidence_at_ms = Some(now_ms() - CACHE_TTL_MS);
+    }
+    pub(crate) fn live_test_socket(&self) -> Option<&std::path::Path> {
+        self.control_socket.get().map(|p| p.as_path())
+    }
     pub(crate) fn cache_for_test_clear(&self) {
         *self.cache.write().unwrap() = None;
     }
@@ -116,7 +131,7 @@ async fn key(state: &DaemonState) -> anyhow::Result<CacheKey> {
         os_build,
         template: match l3_identity {
             Some((manifest, daemon)) => format!(
-                "l3:{daemon}:{}:{}:zero-nic-v1:probes-v1",
+                "l3:{daemon}:{}:{}:zero-nic-v1:{L3_PROBE_VERSION}",
                 std::env::consts::ARCH,
                 manifest.as_deref().unwrap_or("unverified")
             ),
@@ -186,13 +201,14 @@ fn publish(
 
 fn probe_budget(state: &DaemonState) -> std::time::Duration {
     if state.l3_config().is_some() {
-        std::time::Duration::from_secs(55)
+        std::time::Duration::from_secs(240)
     } else {
         PROBE_TIMEOUT
     }
 }
 
-fn l3_report(key: &CacheKey) -> CapabilitiesReport {
+fn l3_report(key: &CacheKey, admitted: bool) -> CapabilitiesReport {
+    let status = if admitted { "enforced" } else { "unverified" };
     CapabilitiesReport {
         schema_version: "atomium-capabilities-v1".into(),
         os: std::env::consts::OS.into(),
@@ -200,17 +216,124 @@ fn l3_report(key: &CacheKey) -> CapabilitiesReport {
         os_build: Some(key.os_build.clone()),
         sbpl_template_digest: None,
         backend: "l3-linux-vm".into(),
-        file_isolation: "unverified".into(),
-        egress_enforcement: "unverified".into(),
-        keychain_isolation: "unverified".into(),
+        file_isolation: status.into(),
+        egress_enforcement: status.into(),
+        keychain_isolation: status.into(),
         location_blocked: "unverified".into(),
         timezone_policy: "default_configured".into(),
-        notes: vec!["L3 business admission requires the complete live probe suite.".into()],
+        notes: vec!["L3 admission requires current evidence for P01..P12. Keychain isolation covers the guest boundary. Host TCC attribution requires separate verification.".into()],
     }
+}
+
+async fn live_l3_control(state: &DaemonState) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let path = state
+        .isolation
+        .control_socket
+        .get()
+        .context("control listener unavailable")?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut socket = tokio::net::UnixStream::connect(path).await?;
+        socket.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daemon.capabilities\",\"params\":{}}\n").await?;
+        let mut bytes = Vec::new();
+        BufReader::new(socket).take(64 * 1024).read_until(b'\n', &mut bytes).await?;
+        ensure!(bytes.last() == Some(&b'\n'), "incomplete control reply");
+        let reply: atomium_protocol::JsonRpcResponse = serde_json::from_slice(&bytes)?;
+        ensure!(reply.id == 1 && reply.error.is_none(), "control rejected");
+        let caps: DaemonCapabilities = serde_json::from_value(reply.result.context("no capabilities")?)?;
+        ensure!(caps.backend.backend == "l3-linux-vm" && caps.methods.iter().any(|m| m == "grants.list"), "wrong control listener");
+        Ok(())
+    }).await?
 }
 
 fn error(message: impl ToString) -> RpcErr {
     (-32000, message.to_string(), None)
+}
+
+enum LiveCheck {
+    Vm(crate::l3::ProbeKind),
+    Pair,
+    Lifecycle,
+    Rescue,
+}
+
+async fn live_l3_evidence(
+    state: &Arc<DaemonState>,
+    cfg: &atomium_runtime::L3VmConfig,
+    id: &str,
+    manifest: Option<&String>,
+) -> ProbeEvidence {
+    use crate::l3::ProbeKind::*;
+    use LiveCheck::*;
+    let (check, positives, refusals, success) = match id {
+        "P01" => (Vm(Boot), 1, 5,
+            "PID 1 and live device bindings verified; changed digest, wrong generation and three extra device classes refused"),
+        "P02" => (Vm(Files), 6, 7,
+            "workspace nonce, tools receipt, host home and three host markers verified; host paths, root and tools writes, changed tools digest refused"),
+        "P03" => (Vm(Identity), 8, 7,
+            "guest boot identity and seven host-only synthetic services observed; guest refused all seven service paths; final device policy verified"),
+        "P04" => (Vm(Network), 2, 10,
+            "zero runtime NICs, loopback-only interfaces and routes; session gateway nonce verified and direct TCP, UDP, DNS and native vsock refused"),
+        "P05" => (Vm(Gateway), 2, 6,
+            "fixed TLS source observed the session nonce; foreign authority, absolute target, tunnel, redirect and failed upstream denied; active TLS stream revoked"),
+        "P06" => (Vm(Portal), 2, 6,
+            "live host control and own session portal verified; management namespaces and host control socket refused"),
+        "P07" => (Pair, 2, 5,
+            "two signed guests saw their own grants; foreign session, unknown port, stale generation and exhausted quota refused; stopping A closed its active TLS stream and preserved B"),
+        "P08" => (Vm(Descriptors), 2, 5,
+            "live fd 3 vsock and child observer verified; truncated, misplaced, surplus and timed-out local frames closed all rights, unrelated exec did not inherit"),
+        "P09" => (Vm(Workspace), 1, 6,
+            "ATW2 freeze, executable bit and source digest verified; reserved name, parent path, link, quota, digest and cancelled stream refused"),
+        "P10" => (Vm(Credentials), 3, 4,
+            "fixed source observed injected credential, mock opener and live audit verified; raw and encoded markers, loopback relay and Vault methods refused; synthetic outputs clean"),
+        "P11" => (Lifecycle, 8, 4,
+            "PID 1 reaped guest subtrees; preparing VM cancelled, quota and panic latch refused starts, independent termination witnesses and quarantine verified"),
+        "P12" => (Rescue, 2, 7,
+            "retained synthetic disk rescanned with identical SHA-256 and crash-only candidate; live, unknown and leased disk refused; EROFS, no services, approval binding and expired slot verified"),
+        _ => unreachable!("validated L3 probe ID"),
+    };
+    let started = std::time::Instant::now();
+    let measured = async {
+        let manifest = manifest.ok_or("artifact identity unavailable")?;
+        if id == "P01" {
+            let cfg = cfg.clone();
+            tokio::task::spawn_blocking(move || cfg.check_digest_rejection())
+                .await
+                .map_err(|_| "artifact worker failed")?
+                .map_err(|_| "artifact digest controls failed")?;
+        }
+        if id == "P06" {
+            live_l3_control(state)
+                .await
+                .map_err(|_| "published daemon control unavailable")?;
+        }
+        match check {
+            Vm(kind) => crate::l3::measure(state, cfg.clone(), manifest.clone(), kind).await,
+            Pair => crate::l3::measure_pair(state, cfg.clone(), manifest).await,
+            Lifecycle => crate::l3::measure_lifecycle(state, cfg.clone(), manifest).await,
+            Rescue => crate::l3::measure_rescue(state, cfg.clone(), manifest).await,
+        }
+    }
+    .await;
+    let passed = measured.is_ok();
+    let (positive, refused, observation) = match measured {
+        Ok(()) => (positives, refusals, success),
+        Err(stage) => (0, 0, stage),
+    };
+    ProbeEvidence {
+        probe_id: id.into(),
+        passed,
+        expected: "host-observed positive control and boundary refusals".into(),
+        actual: observation.into(),
+        mandatory: Some(true),
+        evidence_at_ms: Some(now_ms()),
+        exit_code: None,
+        detail: format!(
+            "{L3_PROBE_VERSION} positive={positive} refused={refused} elapsed_ms={}",
+            started.elapsed().as_millis()
+        ),
+    }
 }
 
 async fn refresh_locked(
@@ -247,34 +370,25 @@ async fn refresh_locked(
         }
 
         if let Some(cfg) = state.l3_config() {
-            let mut boot = false;
-            if selected.is_none_or(|set| set.iter().any(|id| id == "P01")) {
-                if let Some(manifest) = &current.l3_manifest {
-                    boot = crate::l3::measure_boot(state, cfg.clone(), manifest.clone()).await;
+            let mut evidence = Vec::new();
+            for id in L3_IDS {
+                if selected.is_some_and(|set| !set.iter().any(|s| s == id)) {
+                    continue;
                 }
-            }
-            let report = l3_report(&current);
-            let evidence = L3_IDS
-                .iter()
-                .filter(|id| selected.is_none_or(|set| set.iter().any(|s| s == **id)))
-                .map(|id| ProbeEvidence {
-                    probe_id: id.to_string(),
-                    // A positive boot control does not establish the P01 rejection challenges.
-                    passed: false,
-                    expected: "verified L3 host observation".into(),
-                    actual: if *id == "P01" && boot {
-                        "positive control verified: pinned boot, device policy, guest probe and shutdown"
-                    } else {
-                        "no valid live measurement"
+                let row = live_l3_evidence(state, cfg, id, current.l3_manifest.as_ref()).await;
+                if !row.passed {
+                    let mut cache = state.isolation.cache.write().expect("isolation cache");
+                    if let Some(previous) = cache
+                        .as_mut()
+                        .filter(|c| c.key == current)
+                        .and_then(|c| c.evidence.iter_mut().find(|e| e.probe_id == id))
+                    {
+                        *previous = row.clone();
                     }
-                    .into(),
-                    mandatory: Some(true),
-                    evidence_at_ms: (*id == "P01" && boot).then(now_ms),
-                    exit_code: None,
-                    detail: String::new(),
-                })
-                .collect();
-            return Ok((report, evidence));
+                }
+                evidence.push(row);
+            }
+            return Ok((l3_report(&current, false), evidence));
         }
         if cfg!(target_os = "macos") && !state.is_dev() {
             match selected {
@@ -298,6 +412,7 @@ async fn refresh_locked(
             atomium_runtime::LinuxContainerStubBackend.probe().await
         }
     };
+    let started = std::time::Instant::now();
     let result = tokio::time::timeout(probe_budget(state), probe).await;
     let (mut report, evidence) = match result {
         Ok(Ok(value)) => value,
@@ -330,7 +445,14 @@ async fn refresh_locked(
                     expected: "mandatory isolation probe executes successfully".into(),
                     actual: "probe execution failed or timed out".into(),
                     exit_code: None,
-                    detail: String::new(),
+                    detail: if state.l3_config().is_some() {
+                        format!(
+                            "{L3_PROBE_VERSION} positive=0 refused=0 round_elapsed_ms={}",
+                            started.elapsed().as_millis()
+                        )
+                    } else {
+                        String::new()
+                    },
                     mandatory: Some(true),
                     evidence_at_ms: Some(now_ms()),
                 })
@@ -338,8 +460,8 @@ async fn refresh_locked(
             (report, evidence)
         }
     };
-    if state.l3_config().is_some() {
-        report = l3_report(&current);
+    if state.l3_config().is_some() && key(state).await.map_err(error)? != current {
+        return Err(probe_error(L3_IDS.to_vec()));
     }
     let at = now_ms();
     let mut guard = state
@@ -364,6 +486,9 @@ async fn refresh_locked(
     let all_mandatory_passed = guard
         .as_ref()
         .is_some_and(|cache| all_passed(cache, &current, at));
+    if state.l3_config().is_some() {
+        report = l3_report(&current, all_mandatory_passed);
+    }
     Ok(PrivacyProbeResult {
         report,
         evidence,
@@ -389,6 +514,12 @@ pub(crate) async fn refresh(
 }
 
 pub(crate) async fn begin_live(state: &Arc<DaemonState>, path: PathBuf) {
+    let (completed, startup) = watch::channel(false);
+    state
+        .l3
+        .startup
+        .set(startup)
+        .expect("startup configured once");
     state
         .isolation
         .control_socket
@@ -400,6 +531,7 @@ pub(crate) async fn begin_live(state: &Arc<DaemonState>, path: PathBuf) {
         if let Err((_, message, _)) = refresh_locked(&state, None).await {
             tracing::warn!(error = %message, "startup isolation probes failed");
         }
+        completed.send_replace(true);
         drop(guard);
     });
 }
@@ -504,6 +636,19 @@ pub(crate) fn l3_evidence_current(state: &DaemonState, manifest: &str) -> bool {
 }
 
 pub(crate) async fn admitted_manifest(state: &DaemonState) -> Result<String, RpcErr> {
+    if let Some(startup) = state.l3.startup.get() {
+        let mut startup = startup.clone();
+        tokio::time::timeout(probe_budget(state), startup.wait_for(|done| *done))
+            .await
+            .map_err(|_| probe_error(L3_IDS.to_vec()))?
+            .map_err(|_| probe_error(L3_IDS.to_vec()))?;
+    }
+    if state
+        .panic_latched
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(panic_error());
+    }
     let current = key(state).await.map_err(|_| probe_error(L3_IDS.to_vec()))?;
     let cache = state.isolation.cache.read().expect("isolation cache");
     if cache
@@ -567,7 +712,10 @@ pub(crate) async fn capabilities(state: &DaemonState) -> Result<DaemonCapabiliti
     backend.notes = vec!["Privacy enforcement is based on current per-probe evidence.".into()];
     backend.os_build = Some(current.os_build.clone());
     if state.l3_config().is_some() {
-        backend = l3_report(&current);
+        backend = l3_report(
+            &current,
+            info.as_ref().is_some_and(|info| info.all_mandatory_passed),
+        );
     } else {
         backend.sbpl_template_digest = Some(current.template.clone());
     }
@@ -664,6 +812,16 @@ async fn matrix_with_mode(state: &DaemonState, mode: LaunchMode) -> Result<Priva
                 (
                     PrivacyStatus::HostVisible,
                     "Visible in this host launch mode.",
+                )
+            } else if l3 && id == "tcc" {
+                (
+                    PrivacyStatus::Unverified,
+                    "Host TCC attribution requires owner verification.",
+                )
+            } else if l3 && id == "timezone_lang" {
+                (
+                    PrivacyStatus::DefaultOnly,
+                    "Guest timezone and language are profile defaults.",
                 )
             } else if !l3 && id == "timezone_lang" {
                 (
@@ -765,6 +923,64 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             generation
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn l3_startup_waits_without_reserving_slots_and_reads_the_completed_round() {
+        let (root, state) = state();
+        let state = Arc::new(Arc::try_unwrap(state).ok().unwrap().with_l3_linux_vm(
+            atomium_runtime::L3VmConfig::from_manifest(crate::l3_tests::synthetic_manifest(&root)),
+        ));
+        *state.probe_outcome_injector.lock().unwrap() = Some(Default::default());
+        let (done, waiting) = watch::channel(false);
+        state.l3.startup.set(waiting).unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..crate::l3::MAX_L3_VMS {
+            let state = state.clone();
+            tasks.spawn(async move {
+                let request = serde_json::from_value(
+                    serde_json::json!({"profile_id":"missing","program":"true"}),
+                )
+                .unwrap();
+                crate::session_engine::handle_runs_start(&state, request)
+                    .await
+                    .unwrap_err()
+                    .0
+            });
+        }
+        tokio::task::yield_now().await;
+        assert!(state.l3.snapshot().is_empty());
+        assert!(tasks.try_join_next().is_none());
+        let result = refresh(&state, None).await.unwrap();
+        assert!(result.all_mandatory_passed);
+        assert_eq!(result.report.file_isolation, "enforced");
+        done.send_replace(true);
+        while let Some(result) = tasks.join_next().await {
+            assert_eq!(result.unwrap(), -32004);
+        }
+        let before = capabilities(&state).await.unwrap();
+        assert_eq!(before.backend.egress_enforcement, "enforced");
+        state
+            .probe_outcome_injector
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .failed_probe_ids
+            .push("P09".into());
+        let subset = refresh(&state, Some(vec!["P09".into()])).await.unwrap();
+        assert_eq!(subset.evidence.len(), 1);
+        assert!(!subset.all_mandatory_passed);
+        assert_eq!(subset.report.file_isolation, "unverified");
+        assert!(matrix(&state)
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .all(|i| !matches!(i.status, PrivacyStatus::Enforced)));
+        assert!(state.l3.snapshot().is_empty());
+        drop(state);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -2,6 +2,14 @@
 mod channel;
 mod credentials;
 mod host;
+mod probe_credentials;
+mod probe_fds;
+mod probe_lifecycle;
+mod probe_rescue;
+pub(crate) use probe_lifecycle::{measure_lifecycle, measure_pair};
+pub(crate) use probe_rescue::measure_rescue;
+mod probe_services;
+mod probes;
 mod retained;
 mod workspace;
 #[cfg(all(test, target_os = "macos"))]
@@ -66,6 +74,8 @@ impl Termination {
 #[derive(Clone, Serialize, Deserialize)]
 struct Journal {
     #[serde(default)]
+    probe_media: bool,
+    #[serde(default)]
     created_at_ms: Option<i64>,
     #[serde(default)]
     credential_guard_committed: Option<bool>,
@@ -129,6 +139,7 @@ impl Journal {
     }
 }
 struct Inner {
+    probe_media: bool,
     phase: VmPhase,
     stop: Option<(bool, Instant)>,
     stopped_at_ms: Option<i64>,
@@ -156,6 +167,7 @@ impl SandboxInstance {
             id,
             generation,
             inner: Mutex::new(Inner {
+                probe_media: false,
                 phase,
                 stop: None,
                 stopped_at_ms: None,
@@ -313,6 +325,8 @@ pub(super) struct Hooks {
 }
 #[derive(Default)]
 pub(crate) struct Lifecycle {
+    pub(crate) startup: std::sync::OnceLock<watch::Receiver<bool>>,
+    pub(crate) panic_notice: watch::Sender<()>,
     pub(crate) known_credentials: Mutex<crate::redact::SecretRedactor>,
     #[cfg(all(test, target_os = "macos"))]
     pub(super) hooks: Hooks,
@@ -330,7 +344,14 @@ impl Lifecycle {
         }
     }
     pub(crate) fn full(&self) -> bool {
-        self.entries.lock().unwrap().len() >= MAX_L3_VMS
+        let entries = self.entries.lock().unwrap();
+        // A business start joins the startup round before acquiring its own slot.
+        // reserve() still applies the hard quota to every actual VM.
+        entries.len() >= MAX_L3_VMS
+            && !(self.startup.get().is_some_and(|s| !*s.borrow())
+                && entries
+                    .values()
+                    .any(|vm| vm.inner.lock().unwrap().phase == VmPhase::Probing))
     }
     pub(crate) fn reserve(&self, id: String) -> Result<Arc<SandboxInstance>> {
         let mut entries = self.entries.lock().unwrap();
@@ -581,7 +602,7 @@ pub(crate) fn recover_at(
         let free =
             j.disk.is_none() || (j.disk_matches(&dir) && host::unheld(&dir.join("workspace.ext4")));
         let verified = free && a && (b || persisted && j.xpc.is_none_or(Identity::gone));
-        let keep = j.retain || latched || j.boot_permitted;
+        let keep = !j.probe_media && (j.retain || latched || j.boot_permitted);
         if verified {
             j.proof = Some(Termination::new(j.generation, true, true));
             if let Some(original) = j.original.take() {
@@ -625,6 +646,7 @@ pub(crate) fn recover_at(
                 j.last_generation.unwrap_or(j.generation),
                 j.phase,
             ));
+            vm.inner.lock().unwrap().probe_media = j.probe_media;
             vm.done.send_replace(Some(verified));
             registry.entries.lock().unwrap().insert(id, vm);
         }
@@ -685,9 +707,18 @@ pub(crate) async fn launch(
     cfg: L3VmConfig,
     mut req: RunStartRequest,
 ) -> Result<RunRecord, RpcErr> {
+    // Wait outside the registry so startup measurements can reserve their own slots.
+    let mut panic = state.l3.panic_notice.subscribe();
+    let manifest = tokio::select! {
+        biased;
+        _ = panic.changed() => return Err(crate::isolation::panic_error()),
+        result = crate::isolation::admitted_manifest(state) => result?,
+    };
     let vm = {
         let _gate = state.spawn_gate.lock().await;
-        if state.panic_latched.load(Ordering::SeqCst) {
+        if state.panic_latched.load(Ordering::SeqCst)
+            || panic.has_changed().expect("daemon owns panic notice")
+        {
             return Err(crate::isolation::panic_error());
         }
         state
@@ -700,14 +731,6 @@ pub(crate) async fn launch(
         vm: &vm,
         handed_off: false,
     };
-    let manifest = tokio::select! {
-        biased;
-        _ = vm.stopping.notified() => return Err(unavailable()),
-        result = crate::isolation::admitted_manifest(state) => result?,
-    };
-    if vm.revoked() {
-        return Err(crate::isolation::panic_error());
-    }
     let profile = state
         .profiles
         .get(&req.profile_id)
@@ -758,14 +781,14 @@ pub(crate) async fn launch(
             vm,
             cfg,
             manifest,
-            Some(Run {
+            Work::Business(Box::new(Run {
                 profile,
                 credentials,
                 workspace,
                 request: req,
                 record,
                 started: Some(tx),
-            }),
+            })),
         )
     });
     match rx.await {
@@ -784,28 +807,43 @@ struct Run {
     started: Option<oneshot::Sender<Result<RunRecord>>>,
 }
 
-pub(crate) async fn measure_boot(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeKind {
+    Boot,
+    Files,
+    Identity,
+    Network,
+    Gateway,
+    Credentials,
+    Descriptors,
+    Portal,
+    Workspace,
+}
+
+pub(crate) async fn measure(
     state: &Arc<DaemonState>,
     cfg: L3VmConfig,
     manifest: String,
-) -> bool {
+    kind: ProbeKind,
+) -> Result<(), &'static str> {
     let vm = {
         let _gate = state.spawn_gate.lock().await;
         if state.panic_latched.load(Ordering::SeqCst) {
-            return false;
+            return Err("probe reservation refused");
         }
         let Ok(vm) = state.l3.reserve(format!("l3-{}", uuid::Uuid::now_v7())) else {
-            return false;
+            return Err("probe reservation refused");
         };
         state.l3.phase(&vm, VmPhase::Probing).expect("new probe");
         vm
     };
     let daemon = state.clone();
     let probe = vm.clone();
-    let mut job =
-        tokio::task::spawn_blocking(move || supervise(daemon, probe, cfg, manifest, None));
+    let mut job = tokio::task::spawn_blocking(move || {
+        supervise(daemon, probe, cfg, manifest, Work::Probe(kind))
+    });
     match tokio::time::timeout(Duration::from_secs(30), &mut job).await {
-        Ok(result) => result.unwrap_or(false),
+        Ok(result) => result.unwrap_or(Err("probe worker failed")),
         Err(_) => {
             {
                 let _gate = state.spawn_gate.lock().await;
@@ -813,9 +851,20 @@ pub(crate) async fn measure_boot(
             }
             vm.close_streams();
             let _ = job.await;
-            false
+            Err("probe deadline elapsed")
         }
     }
+}
+
+enum Work {
+    Business(Box<Run>),
+    Probe(ProbeKind),
+    Pair(probe_lifecycle::PairMember),
+    RescueSource(atomium_protocol::WorkspaceSnapshot),
+    Lifecycle {
+        ready: oneshot::Sender<()>,
+        cancel_before_agent: bool,
+    },
 }
 
 fn supervise(
@@ -823,14 +872,27 @@ fn supervise(
     vm: Arc<SandboxInstance>,
     cfg: L3VmConfig,
     manifest: String,
-    mut run: Option<Run>,
-) -> bool {
+    work: Work,
+) -> Result<(), &'static str> {
+    let (mut run, probe, lifecycle, pair, rescue) = match work {
+        Work::Business(run) => (Some(*run), None, None, None, None),
+        Work::Probe(kind) => (None, Some(kind), None, None, None),
+        Work::Pair(member) => (None, None, None, Some(member), None),
+        Work::RescueSource(snapshot) => (None, None, None, None, Some(snapshot)),
+        Work::Lifecycle {
+            ready,
+            cancel_before_agent,
+        } => (None, None, Some((ready, cancel_before_agent)), None, None),
+    };
     let dir = state.runs_dir.join(&vm.id);
-    let workspace = run
-        .as_ref()
-        .and_then(|r| r.workspace.as_ref())
-        .map(|w| w.snapshot.clone());
+    let rescue_source = rescue.is_some();
+    let workspace = rescue.or_else(|| {
+        run.as_ref()
+            .and_then(|r| r.workspace.as_ref())
+            .map(|w| w.snapshot.clone())
+    });
     let mut journal = Journal {
+        probe_media: run.is_none(),
         created_at_ms: Some(now_ms()),
         credential_guard_committed: Some(false),
         workspace_id: workspace.as_ref().map(|ws| ws.workspace_id.clone()),
@@ -854,6 +916,7 @@ fn supervise(
     let mut backend = None;
     let mut owned = false;
     let mut published = false;
+    let mut stage = "media preparation";
     let work = (|| -> Result<i32> {
         vm.admit(|| ())?;
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -877,10 +940,42 @@ fn supervise(
             }
             Ok(())
         })?;
+        if rescue_source {
+            // P12 hashes only this newly created private synthetic disk.
+            let disk = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(dir.join("workspace.ext4"))?;
+            disk.set_len(64 << 20)?;
+            disk.sync_all()?;
+        }
         let disk = fs::symlink_metadata(dir.join("workspace.ext4"))?;
         journal.disk = Some((disk.dev(), disk.ino(), disk.len()));
         journal.write(&dir)?;
-        let (helper, spec) = media.transfer_to_lease();
+        let (helper, mut spec) = media.transfer_to_lease();
+        if probe == Some(ProbeKind::Files) {
+            probes::prepare_tools(&mut spec, &dir)?;
+        }
+        let services = if let Some(member) = &pair {
+            Some(member.install(&dir, &vm)?)
+        } else if matches!(
+            probe,
+            Some(
+                ProbeKind::Network
+                    | ProbeKind::Portal
+                    | ProbeKind::Credentials
+                    | ProbeKind::Gateway
+            )
+        ) {
+            Some(probe_services::Control::new(
+                &dir,
+                &cfg,
+                &vm,
+                probe == Some(ProbeKind::Credentials),
+            )?)
+        } else {
+            None
+        };
         {
             let _gate = state.spawn_gate.blocking_lock();
             let mut inner = vm.inner.lock().unwrap();
@@ -888,7 +983,8 @@ fn supervise(
                 inner.stop.is_none() && !state.panic_latched.load(Ordering::SeqCst),
                 "VM revoked"
             );
-            let host = L3LinuxVmBackend::spawn(&helper, vm.clone(), state.clone())?;
+            let owner = services.as_ref().map_or(&state, |c| &c.state);
+            let host = L3LinuxVmBackend::spawn(&helper, vm.clone(), owner.clone())?;
             inner.helper = host.identity.map(|id| (id, host.child.clone()));
             backend = Some(host);
         }
@@ -896,20 +992,33 @@ fn supervise(
         journal.helper = Some(host.identity.context("missing helper identity")?);
         journal.boot_permitted = true;
         journal.write(&dir)?;
+        stage = "workspace control preparation";
+        let control = if matches!(
+            probe,
+            Some(ProbeKind::Files | ProbeKind::Identity | ProbeKind::Workspace)
+        ) {
+            Some(probes::WorkspaceControl::prepare(&dir, &vm.id)?)
+        } else {
+            None
+        };
+        let import = workspace
+            .as_ref()
+            .or_else(|| control.as_ref().map(|c| &c.snapshot));
         let empty = dir.join("baseline");
-        let baseline = if let Some(ws) = &workspace {
+        let baseline = if let Some(ws) = import {
             Path::new(&ws.baseline_dir)
         } else {
             fs::create_dir(&empty)?;
             &empty
         };
-        let files = workspace.as_ref().map_or(&[][..], |ws| ws.files.as_slice());
-        if let Some(ws) = &workspace {
+        let files = import.map_or(&[][..], |ws| ws.files.as_slice());
+        if let Some(ws) = import {
             ensure!(
                 atomium_core::compute_tree_digest(files) == ws.baseline_digest,
                 "baseline identity mismatch"
             );
         }
+        stage = "boot and baseline import";
         host.boot(&vm, spec, baseline, files, |host| {
             host.xpc = host::observe_xpc(&dir.join("workspace.ext4"));
             journal.xpc = host.xpc;
@@ -925,6 +1034,85 @@ fn supervise(
             vm.admit(|| ())
         })?;
         vm.admit(|| ())?;
+        if rescue_source {
+            stage = "live synthetic workspace write before stop";
+            ensure!(
+                state.l3.claim_retained(&vm, VmPhase::Extracting).is_err(),
+                "running disk claim accepted"
+            );
+            let receipt = host.guest(
+                &vm,
+                atomium_vm_proto::HostToGuest::RunExec {
+                    argv: vec![
+                        "/bin/busybox".into(),
+                        "sh".into(),
+                        "-ec".into(),
+                        "echo recovered > marker && /bin/busybox sync".into(),
+                    ],
+                    env: Default::default(),
+                },
+                Instant::now() + Duration::from_secs(5),
+            )?;
+            ensure!(
+                receipt == atomium_vm_proto::GuestToHost::Exit { status: 0 },
+                "synthetic write failed"
+            );
+            vm.stop(true, Instant::now() + Duration::from_secs(4));
+            return Ok(0);
+        }
+        if let Some(member) = pair {
+            stage = "paired session boundaries";
+            member.check(&vm, host, services.as_ref().expect("pair services"))?;
+            return Ok(0);
+        }
+        if probe == Some(ProbeKind::Descriptors) {
+            stage = "descriptor ownership or close-on-exec controls";
+            host.descriptor_canary(&vm, &helper, &mut stage)?;
+            stage = "private frame rejection and descriptor cleanup";
+            probe_fds::verify_rejection()?;
+        }
+        if let Some((ready, cancel_before_agent)) = lifecycle {
+            if !cancel_before_agent {
+                stage = "PID 1 subtree reclamation";
+                let msg = atomium_vm_proto::HostToGuest::Canary {
+                    kind: atomium_vm_proto::CanaryKind::ProcessTree,
+                    nonce: hex::encode(rand::random::<[u8; 16]>()),
+                };
+                ensure!(
+                    host.guest(&vm, msg, Instant::now() + Duration::from_secs(5))?
+                        == atomium_vm_proto::GuestToHost::Ok,
+                    "process tree unverified"
+                );
+            }
+            ready
+                .send(())
+                .map_err(|_| anyhow::anyhow!("probe cancelled"))?;
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::time::timeout(Duration::from_secs(100), vm.stopping.notified()).await
+            })?;
+            return Ok(0);
+        }
+        if let (Some(services), Some(kind)) = (&services, probe) {
+            stage = "session service control";
+            services.check(&vm, host, kind)?;
+        }
+        if let Some(control) = control {
+            if probe == Some(ProbeKind::Identity) {
+                stage = "synthetic host services and guest identity";
+                control.identities(&vm, host, Instant::now() + Duration::from_secs(5))?;
+            } else if probe == Some(ProbeKind::Files) {
+                stage = "read-only tools or host file controls";
+                control.files(&vm, host, Instant::now() + Duration::from_secs(5))?;
+            } else {
+                control.freeze(
+                    &dir,
+                    &vm,
+                    host,
+                    Instant::now() + Duration::from_secs(5),
+                    &mut stage,
+                )?;
+            }
+        }
         let Some(run) = &mut run else { return Ok(0) };
         let record = &mut run.record;
         let req = &mut run.request;
@@ -1064,7 +1252,7 @@ fn supervise(
         let _gate = state.spawn_gate.blocking_lock();
         let mut inner = vm.inner.lock().unwrap();
         let retain = inner.phase != VmPhase::Finalizing
-            && run.is_some()
+            && (run.is_some() || rescue_source && work.is_ok())
             && (keep
                 || inner.stop.is_some_and(|r| r.0)
                 || state.panic_latched.load(Ordering::SeqCst));
@@ -1104,7 +1292,7 @@ fn supervise(
         }
     }
     let mut terminal_ok = true;
-    let passed = matches!(work, Ok(0)) && verified && !vm.revoked();
+    let passed = matches!(work, Ok(0)) && verified && (!vm.revoked() || rescue_source && keep);
     if let Some(run) = run
         .as_mut()
         .filter(|_| published || !verified || vm.revoked())
@@ -1159,7 +1347,13 @@ fn supervise(
     if let Some(tx) = starter {
         let _ = tx.send(Err(anyhow::anyhow!("VM preparation refused")));
     }
-    passed
+    if passed {
+        Ok(())
+    } else if !verified {
+        Err("termination or cleanup unverified")
+    } else {
+        Err(stage)
+    }
 }
 
 pub(crate) async fn cancel(
