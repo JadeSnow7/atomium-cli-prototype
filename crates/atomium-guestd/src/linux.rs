@@ -307,7 +307,7 @@ fn execute(argv: &[String], env: &std::collections::HashMap<String, String>) -> 
 fn check_swap() -> io::Result<()> {
     // Kernels built without swap support omit /proc/swaps entirely.
     match fs::read_to_string("/proc/swaps") {
-        Ok(table) if table.lines().skip(1).next().is_none() => Ok(()),
+        Ok(table) if table.lines().nth(1).is_none() => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Ok(_) => Err(io::Error::other("guest swap is active")),
         Err(e) => Err(e),

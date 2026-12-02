@@ -214,6 +214,8 @@ pub fn send_guarded<T: FdMessage, G>(
 }
 
 // Caller holds SPAWN_FD_LOCK and passes the result of recvmsg on owned storage.
+// msg_controllen and cmsg_len are socklen_t on Darwin/musl and size_t on glibc.
+#[allow(clippy::unnecessary_cast)]
 unsafe fn adopt(msg: &libc::msghdr, first: bool, fd: &mut Option<OwnedFd>) -> io::Result<()> {
     let mut bad = msg.msg_flags & libc::MSG_CTRUNC != 0;
     let mut c = libc::CMSG_FIRSTHDR(msg);
@@ -358,6 +360,8 @@ mod tests {
             purpose: Purpose::Control,
         }
     }
+    // msg_controllen is socklen_t on Darwin/musl and size_t on glibc.
+    #[allow(clippy::unnecessary_cast)]
     fn raw_rights(sock: &UnixStream, byte: u8, fds: &[RawFd]) {
         unsafe {
             let mut control: Control = zeroed();
