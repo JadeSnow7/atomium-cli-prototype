@@ -80,6 +80,24 @@ public enum VmConfiguration {
         try config.validate()
         return bound
     }
+    /// Challenge copies of the exact configuration passed to VZ. No challenged device is attached.
+    static func challengeDevicePolicy(_ bound: BoundConfiguration, spec: VmSpec) throws {
+        try validate(bound, spec: spec)
+        let changes: [(VZVirtualMachineConfiguration) -> Void] = [
+            { $0.networkDevices = [VZVirtioNetworkDeviceConfiguration()] },
+            { $0.directorySharingDevices = [VZVirtioFileSystemDeviceConfiguration(tag: "canary")] },
+            { $0.consoleDevices = [VZVirtioConsoleDeviceConfiguration()] }
+        ]
+        for change in changes {
+            let copy = bound.configuration.copy() as! VZVirtualMachineConfiguration
+            change(copy)
+            let challenge = BoundConfiguration(configuration: copy, kernel: bound.kernel, initrd: bound.initrd,
+                                               disks: bound.disks, commandLine: bound.commandLine)
+            do { try validate(challenge, spec: spec) }
+            catch VmFailure.configuration { continue }
+            throw VmFailure.configuration
+        }
+    }
     /// Review the constructed objects, including their bindings, before framework validation.
     public static func validate(_ bound: BoundConfiguration, spec: VmSpec) throws {
         let c = bound.configuration

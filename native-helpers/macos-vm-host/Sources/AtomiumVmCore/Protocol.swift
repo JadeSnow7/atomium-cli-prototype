@@ -83,7 +83,7 @@ public final class ControlWire: @unchecked Sendable {
             }
         case "open": _ = try object(message, required: ["type", "conn_id", "purpose"])
         case "release": _ = try object(message, required: ["type", "conn_id"])
-        case "stop": _ = try object(message, required: ["type"])
+        case "stop", "inspect_policy": _ = try object(message, required: ["type"])
         default: throw VmFailure.protocolViolation
         }
     }

@@ -157,6 +157,7 @@ impl Channel {
     ) -> Result<Reply> {
         let expected = match &m {
             HostToHelper::Boot { .. } => HelperToHost::Started,
+            HostToHelper::InspectPolicy => HelperToHost::PolicyVerified,
             HostToHelper::Open { conn_id, purpose } => HelperToHost::Connected {
                 conn_id: *conn_id,
                 purpose: *purpose,

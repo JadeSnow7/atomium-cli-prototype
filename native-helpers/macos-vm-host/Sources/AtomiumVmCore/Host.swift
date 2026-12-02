@@ -117,6 +117,19 @@ public final class VmHost: NSObject, VZVirtualMachineDelegate, VZVirtioSocketLis
         }
         guard frame.generation == spec?.generation else { stop(); return }
         switch frame.message.type {
+        case "inspect_policy":
+            guard let vm, let spec, let bound = bootConfiguration, vm.state == .running,
+                  vm.networkDevices.isEmpty, vm.directorySharingDevices.isEmpty, vm.consoleDevices.isEmpty,
+                  vm.graphicsDevices.isEmpty, vm.memoryBalloonDevices.isEmpty,
+                  vm.socketDevices.count == 1, vm.socketDevices[0] is VZVirtioSocketDevice else {
+                reply("rejected"); return
+            }
+            if #available(macOS 15, *), !vm.usbControllers.isEmpty { reply("rejected"); return }
+            guard (spec.mode == .readOnlyExtract ? listeners.isEmpty : listeners.count == 2) else { reply("rejected"); return }
+            do {
+                try VmConfiguration.challengeDevicePolicy(bound, spec: spec)
+                reply("policy_verified")
+            } catch { reply("rejected") }
         case "open":
             guard !starting, let id = frame.message.connID, id < 1 << 63,
                   let purpose = frame.message.purpose, ["control", "storage"].contains(purpose),
@@ -149,6 +162,7 @@ public final class VmHost: NSObject, VZVirtualMachineDelegate, VZVirtioSocketLis
         default: stop()
         }
     }
+    private var bootConfiguration: BoundConfiguration?
     private func finishPreparation(_ result: Result<PreparedArtifacts, any Error>, boot: VmSpec, artifacts: ArtifactStore) {
         dispatchPrecondition(condition: .onQueue(queue))
         if stopping || cancellation.isCancelled {
@@ -159,6 +173,7 @@ public final class VmHost: NSObject, VZVirtualMachineDelegate, VZVirtioSocketLis
         }
         do {
             let config = try VmConfiguration.build(boot, artifacts: result.get(), store: artifacts)
+            bootConfiguration = config
             connections = ConnectionTable(generation: boot.generation)
             let machine = VZVirtualMachine(configuration: config.configuration, queue: queue)
             machine.delegate = self

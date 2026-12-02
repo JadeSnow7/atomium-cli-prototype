@@ -12,9 +12,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 REPO = Path(__file__).resolve().parents[4]
 TARGET = "aarch64-unknown-linux-musl"
@@ -139,15 +141,131 @@ def build_linux(env, root):
     return binary
 
 
+def verify_offline_cli(env, manifest):
+    build = subprocess.check_output(["cargo", "build", "--locked", "-p", "atomium-cli", "--bin", "atomium-cli", "--message-format=json"],
+                                    cwd=REPO, env=env, text=True)
+    executables = [a["executable"] for line in build.splitlines()
+                   if (a := json.loads(line)).get("executable")
+                   and a["target"]["name"] == "atomium-cli" and a["target"]["kind"] == ["bin"]]
+    if len(executables) != 1:
+        raise RuntimeError("expected exactly one atomium-cli binary artifact")
+    (cli,) = executables
+    wrong = manifest.with_name("wrong-pin.json")
+    pins = json.loads(manifest.read_text())
+    pins["guestd"] = "0" * 64
+    wrong.write_text(json.dumps(pins))
+    for path, valid in [(manifest, True), (wrong, False)]:
+        for name in ("doctor", "probe"):
+            out = manifest.parent / f"offline-{name}-{valid}"
+            result = subprocess.run([cli, name, "--emit-evidence", out], env=dict(env, ATOMIUM_L3_MANIFEST=str(path)),
+                                    capture_output=True, timeout=30)
+            caps = json.loads((out / "capabilities.json").read_text())
+            rows = json.loads((out / "evidence.json").read_text())
+            if (result.returncode != (0 if valid else 2) or caps["backend"] != "l3-linux-vm-offline-canary"
+                    or caps["file_isolation"] != "unverified" or len(rows) != 1 or rows[0]["mandatory"]
+                    or rows[0]["passed"] != valid or "offline_canary" not in rows[0]["detail"]):
+                raise RuntimeError("offline CLI evidence mismatch")
+            if name == "probe" and json.loads(result.stdout)["evidence"] != rows:
+                raise RuntimeError("offline CLI result differs from emitted evidence")
+    print("offline CLI doctor/probe valid and tampered pin controls passed", flush=True)
+
+
+def verify_daemon_admission(env, manifest, canary):
+    build = subprocess.check_output(
+        ["cargo", "build", "--locked", "-p", "atomiumd", "--bin", "atomiumd", "--message-format=json"],
+        cwd=REPO, env=env, text=True,
+    )
+    executables = [a["executable"] for line in build.splitlines()
+                   if (a := json.loads(line)).get("executable")
+                   and a["target"]["name"] == "atomiumd" and a["target"]["kind"] == ["bin"]
+                   and not a["profile"]["test"]]
+    if len(executables) != 1:
+        raise RuntimeError("expected exactly one normal atomiumd binary artifact")
+
+    def rpc(path, method, params=None, timeout=10):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+            stream.settimeout(timeout)
+            stream.connect(str(path))
+            stream.sendall(json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params or {})).encode() + b"\n")
+            with stream.makefile("rb") as reader:
+                frame = reader.readline(1 << 20)
+            if not frame.endswith(b"\n"):
+                raise RuntimeError("incomplete or oversized daemon RPC response")
+            reply = json.loads(frame)
+            if reply.get("jsonrpc") != "2.0" or reply.get("id") != 1 or "error" in reply or "result" not in reply:
+                raise RuntimeError("daemon admission RPC rejected")
+            return reply["result"]
+
+    def status(matrix, name):
+        return next(item["status"] for item in matrix["items"] if item["item_id"] == name)
+
+    with tempfile.TemporaryDirectory(prefix="normal-daemon-", dir=manifest.parent) as files, \
+            tempfile.TemporaryDirectory(prefix="l3-5-sock-", dir="/tmp") as sockets:
+        root = Path(files)
+        path = Path(sockets) / "control.sock"
+        clean_env = {key: value for key, value in env.items() if not key.startswith("ATOMIUM_")}
+        clean_env.update(ATOMIUM_SOCKET=str(path), ATOMIUM_DB=str(root / "state.sqlite"),
+                         ATOMIUM_VAULT_DIR=str(root / "vault"), ATOMIUM_RUNS_DIR=str(root / "runs"),
+                         ATOMIUM_BROKER_DIR=str(root / "broker"), ATOMIUM_L3_MANIFEST=str(manifest), RUST_LOG="info")
+        started = time.monotonic()
+        with (root / "daemon.log").open("wb") as log:
+            process = subprocess.Popen(executables, cwd=REPO, env=clean_env,
+                                       stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            try:
+                while not path.exists():
+                    if process.poll() is not None or time.monotonic() - started >= 30:
+                        raise RuntimeError("normal daemon failed to bind")
+                    time.sleep(.1)
+                # The in-memory marker detects accidental raw control-request logging.
+                caps = rpc(path, "daemon.capabilities", {"canary": canary.decode("ascii")})
+                if caps["backend"]["file_isolation"] != "unverified" or status(rpc(path, "privacy.matrix"), "host_files") != "unverified":
+                    raise RuntimeError("normal daemon admitted before startup probes")
+                while caps.get("probe_cache") is None:
+                    if process.poll() is not None or time.monotonic() - started >= 275:
+                        raise RuntimeError("normal daemon startup probes timed out")
+                    time.sleep(1)
+                    caps = rpc(path, "daemon.capabilities")
+                if (not caps["probe_cache"]["all_mandatory_passed"]
+                        or any(caps["backend"][name] != "enforced" for name in ("file_isolation", "egress_enforcement"))):
+                    raise RuntimeError("normal daemon failed twelve mandatory probes")
+                matrix = rpc(path, "privacy.matrix")
+                if status(matrix, "host_files") != "enforced" or status(matrix, "tcc") != "unverified":
+                    raise RuntimeError("normal daemon privacy matrix mismatch")
+                subset = rpc(path, "privacy.probe", {"probe_ids": ["P05"]}, timeout=260)
+                if (not subset["all_mandatory_passed"] or len(subset["evidence"]) != 1
+                        or subset["evidence"][0]["probe_id"] != "P05" or not subset["evidence"][0]["passed"]):
+                    raise RuntimeError("normal daemon local HTTPS probe failed")
+                if list((root / "runs").glob("l3-*")):
+                    raise RuntimeError("normal daemon left probe media")
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
+                    raise RuntimeError("normal daemon termination timed out") from None
+                log.flush()
+                output = (root / "daemon.log").read_bytes()
+                if any(value in output for value in (canary, os.fsencode(Path.home()), os.fsencode(Path.home().name))):
+                    raise RuntimeError("private material found in normal daemon output")
+        print(f"normal daemon startup P01..P12, matrix transition, local HTTPS and log checks passed elapsed_ms={int(1000 * (time.monotonic() - started))}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lifecycle", action="store_true", help="run the daemon lifecycle acceptance suite")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--lifecycle", action="store_true", help="run the daemon lifecycle acceptance suite")
+    mode.add_argument("--admission", action="store_true", help="require twelve live passes before the multi-session RPC acceptance")
+    mode.add_argument("--live-probes", action="store_true", help="measure daemon probes with the signed isolated fixture")
     parser.add_argument("--fixture-parent", type=Path, default=Path("/tmp"),
                         help="private fixture volume with room for the eight logical disk reservations")
     parser.add_argument("cache", type=Path, nargs="?")
     args = parser.parse_args()
     cache = args.cache.resolve() if args.cache else None
     env = dict(os.environ, TMPDIR="/tmp")
+    env.pop("ATOMIUM_BROKER_DIR", None)
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], env=env, text=True).strip())
     env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER",
                    str(sysroot / "lib/rustlib/aarch64-apple-darwin/bin/rust-lld"))
@@ -158,7 +276,7 @@ def main():
         guestd = build_linux(env, root)
         initrd = make_image(root, extract(root, cache), guestd)
         helper_dir = REPO / "native-helpers/macos-vm-host"
-        if args.lifecycle:
+        if args.lifecycle or args.live_probes or args.admission:
             subprocess.run(["swift", "build", "--disable-sandbox", "--package-path", helper_dir],
                            env=env, check=True)
         bin_dir = subprocess.check_output(["swift", "build", "--disable-sandbox", "--package-path",
@@ -171,7 +289,7 @@ def main():
         subprocess.run(["codesign", "--verify", "--strict", helper], check=True)
         subprocess.run(["codesign", "-d", "--entitlements", "-", helper], check=True)
         print("kernel", KERNEL, "initrd", initrd, "guestd", sha(guestd), "helper", sha(helper), flush=True)
-        if args.lifecycle:
+        if args.lifecycle or args.live_probes or args.admission:
             shutil.copyfile(guestd, root / "guestd")
             manifest = root / "manifest.json"
             tools = root / "tools.img"
@@ -181,30 +299,40 @@ def main():
                            env=env, check=True)
             manifest.write_text(json.dumps(dict(kernel=KERNEL, initrd=initrd, guestd=sha(guestd),
                                                 helper=sha(helper), tools=sha(tools))))
+            if args.live_probes:
+                verify_offline_cli(env, manifest)
             env.update(L3_MANIFEST=str(manifest), L3_TEST_STDIN="1")
             canary = os.urandom(24).hex().encode()
+            sha_profile = [] if args.live_probes else ["--config", "profile.test.package.sha2.opt-level=3"]
             build = subprocess.check_output(
-                ["cargo", "--config", "profile.test.package.sha2.opt-level=3", "test", "--locked", "-p", "atomiumd", "--lib", "--no-run",
+                ["cargo", *sha_profile, "test", "--locked", "-p", "atomiumd", "--lib", "--no-run",
                  "--message-format=json"], env=env, cwd=REPO, text=True,
             )
             (executable,) = [a["executable"] for line in build.splitlines()
                              if (a := json.loads(line)).get("executable")
                              and a["target"]["name"] == "atomiumd" and a["profile"]["test"]]
             # A timeout must reap the actual test parent so its helpers observe parent death.
+            test_filter = ("l3_tests::physical_probe_releases_its_slot_before_business_admission"
+                           if args.live_probes else "l3_tests::signed_l3_admission_and_multi_session_rpc" if args.admission else "l3_tests::physical_")
             result = subprocess.run(
-                [executable, "l3_tests::physical_", "--ignored", "--test-threads=1", "--nocapture"],
+                [executable, test_filter, "--ignored", "--test-threads=1", "--nocapture"],
                 cwd=REPO, env=env, input=canary + b"\n", capture_output=True, timeout=600,
             )
             forbidden = [canary, os.fsencode(Path.home()), os.fsencode(Path.home().name)]
             if any(value in stream for value in forbidden for stream in (result.stdout, result.stderr)):
                 raise RuntimeError("private material found in lifecycle test output")
-            if result.returncode == 0 and b"physical_lifecycle_log_capture" not in result.stderr:
+            if args.lifecycle and result.returncode == 0 and b"physical_lifecycle_log_capture" not in result.stderr:
                 raise RuntimeError("lifecycle log capture missing")
             for line in result.stdout.splitlines() + result.stderr.splitlines():
-                if line.startswith((b"test l3_tests::", b"test result:", b"eight physical VMs,", b"retained source disk sha256=")):
+                if line.startswith((b"test l3_tests::", b"test result:", b"eight physical VMs,", b"retained source disk sha256=", b"live P")):
                     print(line.decode(errors="replace"))
             if result.returncode:
+                for line in result.stderr.splitlines():
+                    if b" panicked at crates/" in line:
+                        print(line.decode(errors="replace"))
                 raise RuntimeError(f"physical lifecycle suite exited {result.returncode}")
+            if args.admission:
+                verify_daemon_admission(env, manifest, canary)
             return
         env.update(L3_FIXTURE=str(root), L3_HELPER=str(helper), L3_KERNEL_SHA256=KERNEL, L3_INITRD_SHA256=initrd)
         subprocess.run(["cargo", "test", "--locked", "-p", "atomium-vm-proto", "--test", "macos_live",

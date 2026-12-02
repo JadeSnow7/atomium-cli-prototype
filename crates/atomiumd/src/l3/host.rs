@@ -218,7 +218,98 @@ impl L3LinuxVmBackend {
         self.release(vm, id, stream, end)
     }
 
-    fn guest(&mut self, vm: &SandboxInstance, m: HostToGuest, end: Instant) -> Result<GuestToHost> {
+    pub fn descriptor_canary(
+        &mut self,
+        vm: &SandboxInstance,
+        helper: &Path,
+        stage: &mut &'static str,
+    ) -> Result<()> {
+        let end = Instant::now() + Duration::from_secs(6);
+        let (mut stream, id) = self.open(vm, Purpose::Control, end)?;
+        let fd = stream.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        ensure!(
+            flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+            "missing CLOEXEC"
+        );
+        let observer = |inherit| -> io::Result<Child> {
+            let mut child = Command::new(helper);
+            child
+                .args(["--probe-child-fd", &fd.to_string()])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if inherit {
+                // Positive control only. Clear the flag in the forked probe child.
+                unsafe {
+                    child.pre_exec(move || {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            with_spawn_guard(|| child.spawn())
+        };
+        let observe = |inherit| -> Result<std::process::ExitStatus> {
+            let mut child = observer(inherit)?;
+            let result = (|| loop {
+                ensure!(!vm.revoked(), "child observer generation revoked");
+                ensure!(Instant::now() < end, "child observer deadline");
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            })();
+            if result.is_err() {
+                child.kill()?;
+                child.wait()?;
+            }
+            result
+        };
+        *stage = "inherited child positive control";
+        ensure!(
+            observe(true)?.code() == Some(0),
+            "child observer lacks a positive control"
+        );
+        *stage = "live descriptor guest control";
+        std::thread::scope(|scope| -> Result<()> {
+            let observer = scope.spawn(|| observe(false));
+            self.send_guest(vm, &stream, &HostToGuest::RunProbe, None)?;
+            wait_read(&stream, end, || vm.revoked())?;
+            ensure!(
+                matches!(
+                    read_frame::<GuestToHost>(&mut stream, self.generation)?,
+                    GuestToHost::Probe {
+                        uid: 1000,
+                        gid: 1000,
+                        ..
+                    }
+                ),
+                "received descriptor unusable"
+            );
+            *stage = "non-target child descriptor isolation";
+            ensure!(
+                observer
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("child observer failed"))??
+                    .code()
+                    == Some(3),
+                "descriptor visible after exec"
+            );
+            Ok(())
+        })?;
+        self.release(vm, id, stream, end)
+    }
+
+    pub(super) fn guest(
+        &mut self,
+        vm: &SandboxInstance,
+        m: HostToGuest,
+        end: Instant,
+    ) -> Result<GuestToHost> {
         let (mut stream, id) = self.open(vm, Purpose::Control, end)?;
         self.send_guest(vm, &stream, &m, None)?;
         wait_read(&stream, end, || vm.revoked())?;
@@ -236,6 +327,21 @@ impl L3LinuxVmBackend {
     ) -> Result<()> {
         let end = Instant::now() + Duration::from_secs(90);
         self.boot_ready(vm, spec, end, started)?;
+        if vm.inner.lock().unwrap().phase == super::VmPhase::Probing {
+            ensure!(
+                self.request(vm, HostToHelper::InspectPolicy, end)?.0
+                    == HelperToHost::PolicyVerified,
+                "runtime device policy unverified"
+            );
+            let stale = HostToGuest::MountWorkspace {
+                disk_generation: self.generation ^ 1,
+                initialize: true,
+            };
+            ensure!(
+                self.guest(vm, stale, end)? == GuestToHost::Rejected,
+                "wrong disk generation accepted"
+            );
+        }
         self.import_baseline(vm, baseline, files, end)
     }
 
@@ -322,6 +428,54 @@ impl L3LinuxVmBackend {
                     vsock_errno: libc::EPERM
                 },
             "guest probe failed"
+        );
+        Ok(())
+    }
+    pub fn identity_canary(
+        &mut self,
+        vm: &SandboxInstance,
+        nonce: String,
+        end: Instant,
+    ) -> Result<()> {
+        ensure!(
+            self.guest(
+                vm,
+                HostToGuest::Canary {
+                    kind: atomium_vm_proto::CanaryKind::Identity,
+                    nonce
+                },
+                end
+            )? == GuestToHost::Ok,
+            "identity canary rejected"
+        );
+        Ok(())
+    }
+    pub fn file_canary(&mut self, vm: &SandboxInstance, nonce: String, end: Instant) -> Result<()> {
+        ensure!(
+            self.guest(
+                vm,
+                HostToGuest::Canary {
+                    kind: atomium_vm_proto::CanaryKind::Files,
+                    nonce
+                },
+                end
+            )? == GuestToHost::Ok,
+            "file canary rejected"
+        );
+        Ok(())
+    }
+    pub(super) fn verify_extract_policy(
+        &mut self,
+        vm: &SandboxInstance,
+        end: Instant,
+    ) -> Result<()> {
+        ensure!(
+            self.request(vm, HostToHelper::InspectPolicy, end)?.0 == HelperToHost::PolicyVerified,
+            "extractor device policy unverified"
+        );
+        ensure!(
+            self.guest(vm, HostToGuest::InspectExtractIsolation, end)? == GuestToHost::Ok,
+            "extractor service isolation unverified"
         );
         Ok(())
     }

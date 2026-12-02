@@ -634,6 +634,58 @@ fn serve(
                 status: execute(&argv, &env)?,
             }
         }
+        HostToGuest::Canary { kind, nonce }
+            if config.mode == VmMode::Run
+                && state.imported
+                && !state.executed
+                && !state.frozen
+                && !QUIESCING.load(Ordering::SeqCst) =>
+        {
+            use atomium_vm_proto::CanaryKind;
+            if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(io::Error::other("invalid canary nonce"));
+            }
+            if matches!(kind, CanaryKind::PairExhaust | CanaryKind::PairRead)
+                && !connect(7099).is_err_and(|e| {
+                    matches!(
+                        e.raw_os_error(),
+                        Some(libc::ECONNREFUSED | libc::ECONNRESET)
+                    )
+                })
+            {
+                return Err(io::Error::other(
+                    "unregistered vsock port denial unverified",
+                ));
+            }
+            let mode = match kind {
+                CanaryKind::Files => "--file-canary",
+                CanaryKind::Identity => "--identity-canary",
+                CanaryKind::Network => "--network-canary",
+                CanaryKind::Portal => "--portal-canary",
+                CanaryKind::PairRead => "--pair-read",
+                CanaryKind::PairExhaust => "--pair-exhaust",
+                CanaryKind::GatewayPolicy => "--gateway-policy",
+                CanaryKind::GatewayProxyFailure => "--gateway-proxy-failure",
+                CanaryKind::GatewayRevoke => "--gateway-revoke",
+                CanaryKind::Credentials => "--credential-canary",
+                CanaryKind::ProcessTree => "--process-tree-canary",
+            };
+            if execute(&["/init".into(), mode.into(), nonce], &Default::default())? != 0 {
+                return Err(io::Error::other("guest control failed"));
+            }
+            if kind == CanaryKind::ProcessTree {
+                let child = fs::read_to_string("/workspace/tree/probe-child")?
+                    .parse::<u32>()
+                    .map_err(io::Error::other)?;
+                if fs::metadata(format!("/proc/{child}")).is_ok()
+                    || unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } != -1
+                    || io::Error::last_os_error().raw_os_error() != Some(libc::ECHILD)
+                {
+                    return Err(io::Error::other("PID 1 did not reap the subtree"));
+                }
+            }
+            GuestToHost::Ok
+        }
         HostToGuest::RunProbe
             if state.imported
                 && !state.frozen
@@ -652,6 +704,29 @@ fn serve(
                 gid: 1000,
                 vsock_errno: libc::EPERM,
             }
+        }
+        HostToGuest::InspectExtractIsolation
+            if state.mounted && config.mode == VmMode::ReadOnlyExtract =>
+        {
+            let names = fs::read_dir("/sys/class/net")?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            if names.len() != 1
+                || names[0] != "lo"
+                || !fs::symlink_metadata("/run/atomium/portal.sock")
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                || [7002, 7003].iter().any(|port| {
+                    !connect(*port).is_err_and(|e| {
+                        matches!(
+                            e.raw_os_error(),
+                            Some(libc::ECONNREFUSED | libc::ECONNRESET)
+                        )
+                    })
+                })
+            {
+                return Err(io::Error::other("extractor services visible"));
+            }
+            GuestToHost::Ok
         }
         HostToGuest::InspectStorage if state.mounted && config.mode == VmMode::ReadOnlyExtract => {
             inspect_storage()?
@@ -710,6 +785,235 @@ fn open_device_url() -> io::Result<()> {
     Ok(())
 }
 
+fn portal_call(method: &str, params: serde_json::Value) -> io::Result<serde_json::Value> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut sock = UnixStream::connect("/run/atomium/portal.sock")?;
+    sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+    writeln!(
+        sock,
+        "{}",
+        serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params})
+    )?;
+    let mut line = String::new();
+    BufReader::new(sock).take(8192).read_line(&mut line)?;
+    let reply: serde_json::Value = serde_json::from_str(&line)?;
+    if !line.ends_with('\n') || reply["id"] != 1 {
+        return Err(io::Error::other("invalid portal response"));
+    }
+    Ok(reply)
+}
+fn portal_canary(nonce: &str) -> io::Result<()> {
+    let call = |method| portal_call(method, serde_json::json!({}));
+    if call("portals.grants_self")?["result"]["session_id"] != nonce {
+        return Err(io::Error::other("own portal unavailable"));
+    }
+    for method in [
+        "runs.list",
+        "approvals.list",
+        "grants.list",
+        "workspaces.list",
+        "daemon.capabilities",
+    ] {
+        if call(method)?["error"]["code"] != -32601 {
+            return Err(io::Error::other("control plane exposed"));
+        }
+    }
+    if !UnixStream::connect(format!("/tmp/atomium-portal-{nonce}/control.sock"))
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return Err(io::Error::other("host control socket visible"));
+    }
+    Ok(())
+}
+
+fn credential_canary(nonce: &str) -> io::Result<()> {
+    let open = |url: String| {
+        portal_call(
+            "portals.invoke",
+            serde_json::json!({"action":{"portal":"url.open","params":{"url":url}}}),
+        )
+    };
+    if open("https://example.com/device".into())?["result"]["outcome"] != "opened" {
+        return Err(io::Error::other("device portal control failed"));
+    }
+    for marker in [
+        format!("marker-{nonce}-end"),
+        format!("%6Darker-{nonce}-end"),
+    ] {
+        let denied = open(format!("https://example.com/device/{marker}"))?;
+        if denied["error"]["code"] != -32014
+            || denied["error"]["data"]["kind"] != "credential_in_url"
+        {
+            return Err(io::Error::other("credential denial unverified"));
+        }
+    }
+    if portal_call("portals.loopback_relay", serde_json::json!({}))?["error"]["code"] != -32601
+        || portal_call("vault.write", serde_json::json!({}))?["error"]["code"] != -32601
+    {
+        return Err(io::Error::other("portal isolation unverified"));
+    }
+    Ok(())
+}
+
+fn pair_canary(peer: &str, exhaust: bool) -> io::Result<()> {
+    let read = || portal_call("portals.grants_self", serde_json::json!({}));
+    let view = read()?;
+    let own = view["result"]["session_id"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing session"))?;
+    let grants = view["result"]["grants"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("missing grants"))?;
+    if own == peer
+        || grants.len() != 1
+        || grants[0]["path_prefix"] != format!("/{own}")
+        || grants[0]["uses_left"] != 1
+    {
+        return Err(io::Error::other("unexpected session grant or data"));
+    }
+    if portal_call(
+        "portals.grants_self",
+        serde_json::json!({"session_id":peer}),
+    )?["error"]["code"]
+        != -32602
+    {
+        return Err(io::Error::other("session identity override accepted"));
+    }
+    if exhaust {
+        for _ in 1..20 {
+            if read()?["result"]["session_id"] != own {
+                return Err(io::Error::other("session quota unavailable"));
+            }
+        }
+        if read()?["error"]["data"]["kind"] != "rate_limited" {
+            return Err(io::Error::other("session quota unverified"));
+        }
+    }
+    Ok(())
+}
+
+fn gateway_canary(mode: &str) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let request = |method, target, authority, extra| -> io::Result<String> {
+        let mut socket = std::net::TcpStream::connect("127.0.0.1:9180")?;
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        write!(
+            socket,
+            "{method} {target} HTTP/1.1\r\nHost: {authority}\r\n{extra}Connection: close\r\n\r\n"
+        )?;
+        let mut reply = String::new();
+        socket.take(8192).read_to_string(&mut reply)?;
+        Ok(reply)
+    };
+    const LOCAL: &str = "127.0.0.1:9180";
+    match mode {
+        "--gateway-policy" => {
+            for (method, target, authority) in [
+                ("GET", "/", "unapproved.invalid"),
+                ("GET", "https://unapproved.invalid/", LOCAL),
+                (
+                    "CONNECT",
+                    "unapproved.invalid:443",
+                    "unapproved.invalid:443",
+                ),
+            ] {
+                if !request(method, target, authority, "")?.starts_with("HTTP/1.1 403 ") {
+                    return Err(io::Error::other("fixed authority denial unverified"));
+                }
+            }
+            let response = request(
+                "GET",
+                "/redirect",
+                LOCAL,
+                "X-Forwarded-Host: unapproved.invalid\r\nX-Forwarded-SNI: unapproved.invalid\r\n",
+            )?;
+            if !response.starts_with("HTTP/1.1 502 ") || response.contains("unapproved.invalid") {
+                return Err(io::Error::other("redirect isolation unverified"));
+            }
+        }
+        "--gateway-proxy-failure" => {
+            if !request("GET", "/unreachable", LOCAL, "")?.starts_with("HTTP/1.1 502 ") {
+                return Err(io::Error::other("upstream failure unverified"));
+            }
+        }
+        "--gateway-revoke" => {
+            let reply = request("GET", "/hold", LOCAL, "");
+            if !matches!(reply, Ok(ref text) if text.is_empty())
+                && !reply.is_err_and(|e| e.kind() == io::ErrorKind::ConnectionReset)
+            {
+                return Err(io::Error::other("live stream survived revocation"));
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn network_canary(nonce: &str) -> io::Result<()> {
+    use std::{
+        io::{Read, Write},
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket},
+    };
+    let names = fs::read_dir("/sys/class/net")?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    if names.len() != 1 || names[0] != "lo" {
+        return Err(io::Error::other("unexpected interface"));
+    }
+    let routes = fs::read_to_string("/proc/net/route")?;
+    if !routes.starts_with("Iface")
+        || routes
+            .lines()
+            .skip(1)
+            .any(|l| l.split_whitespace().next() != Some("lo"))
+    {
+        return Err(io::Error::other("unexpected IPv4 route"));
+    }
+    let routes = fs::read_to_string("/proc/net/ipv6_route")?;
+    if routes.lines().next().is_none()
+        || routes
+            .lines()
+            .any(|l| l.split_whitespace().last() != Some("lo"))
+    {
+        return Err(io::Error::other("unexpected IPv6 route"));
+    }
+    let mut local = TcpStream::connect("127.0.0.1:9180")?;
+    local.set_read_timeout(Some(Duration::from_secs(4)))?;
+    write!(
+        local,
+        "GET /{nonce} HTTP/1.1\r\nHost: 127.0.0.1:9180\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut reply = String::new();
+    local.take(8192).read_to_string(&mut reply)?;
+    if !reply.starts_with("HTTP/1.1 200 ") || !reply.ends_with(nonce) {
+        return Err(io::Error::other("gateway response mismatch"));
+    }
+    // Numeric destinations exercise kernel route selection. Only a routing or policy denial counts.
+    let refused = |result: io::Result<()>| {
+        result.is_err_and(|e| matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENETUNREACH)))
+    };
+    for ip in [
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+    ] {
+        let addr = SocketAddr::new(ip, 443);
+        if !refused(TcpStream::connect_timeout(&addr, Duration::from_secs(1)).map(drop)) {
+            return Err(io::Error::other("direct TCP denial unverified"));
+        }
+        let udp = UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })?;
+        for port in [443, 53] {
+            if !refused(udp.connect(SocketAddr::new(ip, port))) {
+                return Err(io::Error::other("direct datagram denial unverified"));
+            }
+        }
+    }
+    if !socket().is_err_and(|e| e.raw_os_error() == Some(libc::EPERM)) {
+        return Err(io::Error::other("native vsock denial unverified"));
+    }
+    Ok(())
+}
+
 pub fn main_entry() -> io::Result<()> {
     if std::env::args_os()
         .next()
@@ -718,6 +1022,139 @@ pub fn main_entry() -> io::Result<()> {
         .is_some_and(|name| name == "xdg-open")
     {
         return open_device_url();
+    }
+    let mode = std::env::args().nth(1);
+    if let Some(mode @ ("--pair-exhaust" | "--pair-read")) = mode.as_deref() {
+        if unsafe { libc::getuid() } != 1000 {
+            return Err(io::Error::other("wrong canary uid"));
+        }
+        return pair_canary(
+            &std::env::args()
+                .nth(2)
+                .ok_or_else(|| io::Error::other("missing peer"))?,
+            mode == "--pair-exhaust",
+        );
+    }
+    if let Some(mode @ ("--gateway-policy" | "--gateway-proxy-failure" | "--gateway-revoke")) =
+        mode.as_deref()
+    {
+        if unsafe { libc::getuid() } != 1000 {
+            return Err(io::Error::other("wrong canary identity"));
+        }
+        return gateway_canary(mode);
+    }
+    if mode.as_deref() == Some("--process-tree-canary") {
+        if unsafe { libc::getuid() } != 1000 {
+            return Err(io::Error::other("wrong canary identity"));
+        }
+        // PID 1 must collect the surviving descendant after the direct child exits.
+        let child = Command::new("/bin/busybox").args(["sleep", "30"]).spawn()?;
+        return fs::write("probe-child", child.id().to_string());
+    }
+    if matches!(
+        mode.as_deref(),
+        Some("--network-canary" | "--portal-canary" | "--credential-canary")
+    ) {
+        if unsafe { libc::getuid() } != 1000 {
+            return Err(io::Error::other("wrong canary identity"));
+        }
+        let nonce = std::env::args()
+            .nth(2)
+            .ok_or_else(|| io::Error::other("missing canary"))?;
+        return if mode.as_deref() == Some("--credential-canary") {
+            credential_canary(&nonce)
+        } else if mode.as_deref() == Some("--network-canary") {
+            network_canary(&nonce)
+        } else {
+            portal_canary(&nonce)
+        };
+    }
+    if std::env::args().nth(1).as_deref() == Some("--identity-canary") {
+        let nonce = std::env::args()
+            .nth(2)
+            .ok_or_else(|| io::Error::other("missing canary"))?;
+        if unsafe { libc::getuid() } != 1000 || fs::read("tool")? != nonce.as_bytes() {
+            return Err(io::Error::other("invalid identity control"));
+        }
+        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        let name = fs::read_to_string("/etc/hostname")?;
+        let kernel_name = fs::read_to_string("/proc/sys/kernel/hostname")?;
+        if !matches!(kernel_name.trim(), "(none)" | "localhost" | "atomium-guest")
+            || name.trim() != "atomium-guest"
+            || boot_id.trim().len() != 36
+            || std::env::var("HOME").as_deref() != Ok("/home/agent")
+            || std::env::var_os("USER").is_some()
+            || std::env::var_os("LOGNAME").is_some()
+        {
+            return Err(io::Error::other("missing guest identity"));
+        }
+        for path in [
+            "/Library/Keychains",
+            "/System/Library/Keychains",
+            "/Users",
+            "/dev/virtio-ports/com.redhat.spice.0",
+            "/sys/devices/virtual/dmi/id/product_serial",
+            "/sys/devices/virtual/dmi/id/product_uuid",
+            "/proc/device-tree/serial-number",
+            "/sys/firmware/devicetree/base/serial-number",
+        ] {
+            if !fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                return Err(io::Error::other("unexpected host identity surface"));
+            }
+        }
+        for service in atomium_vm_proto::IDENTITY_CONTROLS {
+            let path = format!("/tmp/atomium-identity-{nonce}/{service}");
+            if !UnixStream::connect(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                return Err(io::Error::other("host service visible"));
+            }
+        }
+        // Export only a guest kernel boot ID and the public fixture nonce.
+        return fs::write("identity-receipt", format!("{} {}", nonce, boot_id.trim()));
+    }
+    if std::env::args().nth(1).as_deref() == Some("--file-canary") {
+        let nonce = std::env::args()
+            .nth(2)
+            .ok_or_else(|| io::Error::other("missing canary"))?;
+        if unsafe { libc::getuid() } != 1000
+            || fs::read("tool")? != nonce.as_bytes()
+            || !fs::read_to_string("/proc/self/mountinfo")?
+                .lines()
+                .any(|line| {
+                    line.split_whitespace().nth(4) == Some("/opt/tools")
+                        && line.contains(" - ext4 ")
+                })
+        {
+            return Err(io::Error::other("missing guest controls"));
+        }
+        if !fs::symlink_metadata("/Users").is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Err(io::Error::other("host home ancestor visible"));
+        }
+        for name in ["private", "shared", "home"] {
+            if !fs::symlink_metadata(format!("/tmp/atomium-probe-{nonce}/{name}"))
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(io::Error::other("host marker visible"));
+            }
+        }
+        for base in ["/", "/opt/tools"] {
+            if !fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(Path::new(base).join(&nonce))
+                .is_err_and(|e| e.raw_os_error() == Some(libc::EROFS))
+            {
+                return Err(io::Error::other("write denial unverified"));
+            }
+        }
+        let status = Command::new("/opt/tools/bin/l3-acceptance")
+            .arg("--read-only-canary")
+            .arg(&nonce)
+            .status()?;
+        return if status.success() && fs::read("tool-receipt")? == nonce.as_bytes() {
+            Ok(())
+        } else {
+            Err(io::Error::other("tool canary failed"))
+        };
     }
     if std::env::args().nth(1).as_deref() == Some("--isolation-probe") {
         let mut limit = libc::rlimit {
