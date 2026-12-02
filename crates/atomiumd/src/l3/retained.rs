@@ -245,7 +245,7 @@ fn operate(
                     inner.stop.is_none() && inner.phase == VmPhase::Extracting,
                     "extraction revoked"
                 );
-                let host = L3LinuxVmBackend::spawn(&helper, vm.generation, state.clone())?;
+                let host = L3LinuxVmBackend::spawn(&helper, vm.clone(), state.clone())?;
                 inner.helper = host.identity.map(|id| (id, host.child.clone()));
                 backend = Some(host);
             }
@@ -275,9 +275,10 @@ fn operate(
             });
         #[cfg(all(test, target_os = "macos"))]
         if proof.verified(vm.generation) {
-            if let (Some(host), Some(canary)) =
-                (&mut backend, state.l3.hooks.canary.lock().unwrap().as_ref())
-            {
+            if let (Some(host), Some(canary)) = (
+                &mut backend,
+                state.l3.hooks.canaries.lock().unwrap().as_ref(),
+            ) {
                 host.check_output(canary);
             }
         }

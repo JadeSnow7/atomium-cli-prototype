@@ -2,14 +2,12 @@
 use super::{SandboxInstance, Termination};
 use anyhow::{bail, ensure, Result};
 use atomium_vm_proto::{
-    read_frame,
-    rights::{receive_until, send_guarded, send_until, with_spawn_guard},
-    write_frame, GuestToHost, HelperToHost, HostToGuest, HostToHelper, Purpose, VmSpec,
+    read_frame, rights::with_spawn_guard, write_frame, GuestToHost, HelperToHost, HostToGuest,
+    HostToHelper, Purpose, VmSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     io,
-    net::Shutdown,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
@@ -46,7 +44,7 @@ impl Identity {
 pub(super) struct L3LinuxVmBackend {
     pub child: std::sync::Arc<std::sync::Mutex<atomium_runtime::SandboxInstance<Child>>>,
     state: std::sync::Arc<crate::DaemonState>,
-    wire: UnixStream,
+    wire: super::channel::Channel,
     generation: u64,
     next_id: u64,
     pub identity: Option<Identity>,
@@ -59,7 +57,7 @@ fn interrupted() -> anyhow::Error {
 impl L3LinuxVmBackend {
     pub fn spawn(
         helper: &Path,
-        generation: u64,
+        vm: std::sync::Arc<SandboxInstance>,
         state: std::sync::Arc<crate::DaemonState>,
     ) -> Result<Self> {
         let (wire, peer) = with_spawn_guard(UnixStream::pair)?;
@@ -81,6 +79,8 @@ impl L3LinuxVmBackend {
                 Ok(())
             });
         }
+        let generation = vm.generation;
+        let wire = super::channel::Channel::new(wire, vm, state.clone())?;
         let child = with_spawn_guard(|| cmd.spawn())?;
         let pid = child.id() as i32;
         let child = atomium_runtime::SandboxInstance::new(child, Some(pid.into()));
@@ -101,11 +101,7 @@ impl L3LinuxVmBackend {
         m: HostToHelper,
         deadline: Instant,
     ) -> Result<(HelperToHost, Option<OwnedFd>)> {
-        send_guarded(&mut self.wire, self.generation, &m, None, deadline, || {
-            vm.permit(&self.state)
-        })?;
-        wait_read(&self.wire, deadline, || vm.revoked())?;
-        Ok(receive_until(&mut self.wire, self.generation, deadline)?)
+        self.wire.request(vm, &self.state, m, deadline)
     }
     fn open(
         &mut self,
@@ -137,7 +133,7 @@ impl L3LinuxVmBackend {
         let stream = UnixStream::from(fd.ok_or_else(|| anyhow::anyhow!("missing stream"))?);
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-        vm.track(id, &stream)?;
+        vm.track(id, purpose, &stream)?;
         Ok((stream, id))
     }
     fn release(
@@ -192,6 +188,36 @@ impl L3LinuxVmBackend {
         }
         Ok(())
     }
+    pub fn project(
+        &mut self,
+        vm: &SandboxInstance,
+        path: String,
+        bytes: &[u8],
+        end: Instant,
+    ) -> Result<()> {
+        use std::io::Write;
+        let (stream, id) = self.open(vm, Purpose::Control, end)?;
+        self.send_guest(
+            vm,
+            &stream,
+            &HostToGuest::ProjectCredential {
+                relative_home_path: path,
+                size: bytes.len().try_into()?,
+            },
+            None,
+        )?;
+        let mut control = atomium_vm_proto::timed_socket::TimedSocket::new(
+            &stream,
+            Duration::from_secs(5).min(end.saturating_duration_since(Instant::now())),
+        );
+        control.write_all(bytes)?;
+        ensure!(
+            read_frame::<GuestToHost>(&mut control, self.generation)? == GuestToHost::Ok,
+            "credential projection failed"
+        );
+        self.release(vm, id, stream, end)
+    }
+
     fn guest(&mut self, vm: &SandboxInstance, m: HostToGuest, end: Instant) -> Result<GuestToHost> {
         let (mut stream, id) = self.open(vm, Purpose::Control, end)?;
         self.send_guest(vm, &stream, &m, None)?;
@@ -377,13 +403,13 @@ impl L3LinuxVmBackend {
     pub fn execute(
         &mut self,
         vm: &SandboxInstance,
-        argv: Vec<String>,
+        command: HostToGuest,
         deadline: Instant,
         manifest: &str,
         started: impl FnOnce() -> Result<()>,
     ) -> Result<i32> {
         let (mut stream, id) = self.open(vm, Purpose::Control, deadline)?;
-        self.send_guest(vm, &stream, &HostToGuest::RunExec { argv }, Some(manifest))?;
+        self.send_guest(vm, &stream, &command, Some(manifest))?;
         started()?;
         let mut quiesced = false;
         poll_read(&stream, deadline, || {
@@ -408,7 +434,7 @@ impl L3LinuxVmBackend {
         }
     }
     #[cfg(all(test, target_os = "macos"))]
-    pub fn check_output(&mut self, canary: &[u8]) {
+    pub fn check_output(&mut self, canaries: &[Vec<u8>]) {
         use std::io::Read;
         let mut child = self.child.lock().unwrap();
         assert!(child.child.try_wait().unwrap().is_some());
@@ -426,35 +452,16 @@ impl L3LinuxVmBackend {
             bytes.len() <= 65536,
             "helper output exceeds verification bound"
         );
-        crate::l3_tests::check_private_output(&bytes, canary);
+        for canary in canaries {
+            crate::l3_tests::check_private_output(&bytes, canary);
+        }
     }
     pub fn stop(&mut self, deadline: Instant, workspace: &Path, extraction: bool) -> Termination {
         if self.xpc.is_none() {
             self.xpc = observe_xpc(workspace);
         }
         let grace = (Instant::now() + Duration::from_millis(1300)).min(deadline);
-        let mut stopped = false;
-        if send_until(
-            &mut self.wire,
-            self.generation,
-            &HostToHelper::Stop,
-            None,
-            grace,
-        )
-        .is_ok()
-        {
-            while wait_read(&self.wire, grace, || false).is_ok() {
-                match receive_until::<HelperToHost>(&mut self.wire, self.generation, grace) {
-                    Ok((HelperToHost::Stopped, None)) => {
-                        stopped = true;
-                        break;
-                    }
-                    Ok(_) => (),
-                    Err(_) => break,
-                }
-            }
-        }
-        let _ = self.wire.shutdown(Shutdown::Both);
+        let stopped = self.wire.stop(grace);
         loop {
             let (pid, status) = {
                 let mut child = self.child.lock().unwrap();

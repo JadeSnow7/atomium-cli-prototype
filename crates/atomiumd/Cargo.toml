@@ -28,3 +28,8 @@ percent-encoding.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+atomium-gateway = { path = "../atomium-gateway", features = ["physical-test"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

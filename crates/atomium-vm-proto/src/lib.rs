@@ -12,6 +12,7 @@ pub mod workspace;
 pub mod workspace_names;
 
 pub const VERSION: u32 = 1;
+pub const MAX_PROJECTION_BYTES: usize = 256 * 1024;
 pub const MAX_FRAME: usize = 64 * 1024;
 
 pub(crate) fn invalid(reason: &'static str) -> io::Error {
@@ -109,8 +110,14 @@ pub enum HostToGuest {
     ImportStream,
     ExportStream,
     Quiesce,
+    ProjectCredential {
+        relative_home_path: String,
+        size: u32,
+    },
     RunExec {
         argv: Vec<String>,
+        #[serde(default)]
+        env: std::collections::HashMap<String, String>,
     },
     RunProbe,
     Shutdown,

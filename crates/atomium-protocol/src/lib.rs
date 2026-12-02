@@ -21,6 +21,11 @@ pub struct IdentityProfile {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export)]
 pub enum CredentialSpec {
+    Injected {
+        vault_blob_id: String,
+        upstream_origin: String,
+        inject: InjectionMode,
+    },
     ApiKey {
         vault_secret_id: String,
         model_alias: String,
@@ -37,6 +42,15 @@ pub enum CredentialSpec {
         snapshot_version: i64,
         content_digest: String,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub enum InjectionMode {
+    Bearer,
+    Header { name: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

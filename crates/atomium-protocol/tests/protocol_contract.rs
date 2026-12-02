@@ -608,3 +608,15 @@ fn control_plane_requests_reject_unknown_fields_and_old_evidence_defaults() {
     assert_eq!(evidence.mandatory, None);
     assert_eq!(evidence.evidence_at_ms, None);
 }
+
+#[test]
+fn injected_profile_roundtrips_without_secret_material() {
+    for inject in [
+        serde_json::json!({"kind":"bearer"}),
+        serde_json::json!({"kind":"header","name":"x-api-key"}),
+    ] {
+        let wire = serde_json::json!({"kind":"injected","vault_blob_id":"fixture-ref","upstream_origin":"https://api.example.test","inject":inject});
+        let spec: CredentialSpec = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(spec).unwrap(), wire);
+    }
+}

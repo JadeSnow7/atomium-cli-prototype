@@ -333,6 +333,13 @@ fn fixture_state(root: &std::path::Path, manifest: PathBuf) -> Arc<DaemonState> 
     // L3-5 owns the complete strong probe suite. Only this test injects its admission evidence.
     *state.probe_outcome_injector.lock().unwrap() = Some(Default::default());
     let profile=serde_json::from_value(serde_json::json!({"id":"test","display_name":"Test","agent_kind":"codex","credential":{"kind":"api_key","vault_secret_id":"test-key","model_alias":"test","max_concurrent_runs":8},"egress":{"upstream_proxy_id":null,"fail_closed":true},"locale_policy":{"timezone":null,"lang":null},"state":"active"})).unwrap();
+    state
+        .vault
+        .write_blob(
+            "test-key",
+            uuid::Uuid::now_v7().simple().to_string().as_bytes(),
+        )
+        .unwrap();
     state.profiles.upsert(&profile).unwrap();
     state
 }
@@ -408,7 +415,7 @@ async fn physical_eight_vms_parallel_panic() {
     }
     let canary = physical_canary();
     assert!(canary.len() >= 16);
-    *state.l3.hooks.canary.lock().unwrap() = Some(canary.as_bytes().to_vec());
+    *state.l3.hooks.canaries.lock().unwrap() = Some(vec![canary.as_bytes().to_vec()]);
     let scan = |bytes: &[u8]| check_private_output(bytes, canary.as_bytes());
     let wal =
         atomium_core::sqlite_security::SecureSqliteConnection::open(root.join("state.sqlite"))
@@ -1113,7 +1120,7 @@ async fn physical_polluted_and_corrupt_disks_refuse_the_entire_stream() {
         fs::create_dir(&source).unwrap();
         let ws = state.broker.import_and_record(&source, None, None).unwrap();
         let canary = physical_canary();
-        *state.l3.hooks.canary.lock().unwrap() = Some(canary.as_bytes().to_vec());
+        *state.l3.hooks.canaries.lock().unwrap() = Some(vec![canary.as_bytes().to_vec()]);
         let guard = if case == "name" {
             &state.l3.known_credentials
         } else {
@@ -1169,7 +1176,7 @@ async fn physical_polluted_and_corrupt_disks_refuse_the_entire_stream() {
         } else {
             state
         };
-        *state.l3.hooks.canary.lock().unwrap() = Some(canary.as_bytes().to_vec());
+        *state.l3.hooks.canaries.lock().unwrap() = Some(vec![canary.as_bytes().to_vec()]);
         let params = json!({"retained_disk_id":request});
         let reply = workspace_rpc(&state, "workspaces.rescue", params.clone()).await;
         assert_eq!(reply.error.as_ref().unwrap().code, -32012);
@@ -1347,4 +1354,441 @@ async fn physical_extraction_revocation_and_expiry() {
         drop(state);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(target_os = "macos")]
+mod p0 {
+    use super::*;
+    use atomium_protocol::{CredentialSpec, InjectionMode, OAuthStorageMode, TaskStatus};
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::Notify;
+    const ORIGIN: &str = "127.0.0.1";
+
+    struct DeviceOpener(AtomicUsize);
+    impl crate::portal::Opener for DeviceOpener {
+        fn spawn(
+            &self,
+            cmd: crate::portal::OpenerCommand,
+        ) -> std::io::Result<tokio::process::Child> {
+            assert!(matches!(
+                cmd.args[1].as_str(),
+                "https://example.com/device/projected"
+                    | "https://example.com/device/injected"
+                    | "https://example.com/injected"
+            ));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::process::Command::new("/usr/bin/true").spawn()
+        }
+    }
+    struct Origin {
+        port: u16,
+        held: Arc<Notify>,
+        closed: Arc<Notify>,
+        count: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+    impl Drop for Origin {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+    async fn origin(secret: String, state: &DaemonState) -> Origin {
+        use tokio_rustls::{rustls, TlsAcceptor};
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec![ORIGIN.into()]).unwrap();
+        *state.l3.hooks.test_ca.lock().unwrap() = Some(cert.der().to_vec());
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der());
+        let tls = TlsAcceptor::from(Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key.into())
+                .unwrap(),
+        ));
+        let listener = tokio::net::TcpListener::bind((ORIGIN, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = Arc::new(Notify::new());
+        let closed = Arc::new(Notify::new());
+        let count = Arc::new(AtomicUsize::new(0));
+        let (h, c, n) = (held.clone(), closed.clone(), count.clone());
+        let task = tokio::spawn(async move {
+            let ack = Arc::new(Notify::new());
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                let tls = tls.clone();
+                let ack = ack.clone();
+                let secret = secret.clone();
+                let (h, c, n) = (h.clone(), c.clone(), n.clone());
+                tokio::spawn(async move {
+                    let mut sock = BufReader::new(tls.accept(sock).await.unwrap());
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        if sock.read_line(&mut head).await.unwrap() == 0 {
+                            return;
+                        }
+                    }
+                    let expected = format!("Authorization: Bearer {secret}");
+                    assert!(
+                        head.lines()
+                            .filter(|l| l.eq_ignore_ascii_case(&expected))
+                            .count()
+                            == 1
+                    );
+                    assert!(head
+                        .lines()
+                        .any(|l| l.eq_ignore_ascii_case(&format!("Host: {ORIGIN}:{port}"))));
+                    assert!(
+                        !head.to_lowercase().contains("guest")
+                            && !head.to_lowercase().contains("x-remove")
+                    );
+                    n.fetch_add(1, Ordering::SeqCst);
+                    let path = head.split_whitespace().nth(1).unwrap();
+                    match path {
+                        "/events" => {
+                            let mut body = [0; 4];
+                            sock.read_exact(&mut body).await.unwrap();
+                            assert_eq!(&body, b"ping");
+                            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nd\r\ndata: first\n\n\r\n").await.unwrap();
+                            tokio::time::timeout(Duration::from_secs(10), ack.notified())
+                                .await
+                                .unwrap();
+                            sock.write_all(b"e\r\ndata: second\n\n\r\n0\r\n\r\n")
+                                .await
+                                .unwrap();
+                        }
+                        "/redirect" => {
+                            sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://other.invalid/replay\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                        }
+                        "/hold" => {
+                            h.notify_one();
+                            let mut b = [0];
+                            assert!(match sock.read(&mut b).await {
+                                Ok(0) => true,
+                                Err(e) => matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::UnexpectedEof
+                                        | std::io::ErrorKind::ConnectionReset
+                                ),
+                                _ => false,
+                            });
+                            c.notify_one();
+                        }
+                        "/ack" | "/ok" => {
+                            if path == "/ack" {
+                                ack.notify_one();
+                            }
+                            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                .await
+                                .unwrap();
+                        }
+                        _ => panic!("unexpected target"),
+                    }
+                });
+            }
+        });
+        Origin {
+            port,
+            held,
+            closed,
+            count,
+            task,
+        }
+    }
+    async fn pending(state: &Arc<DaemonState>, session: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let res =
+                    workspace_rpc(state, "portals.pending", json!({"session_id":session})).await;
+                if let Some(p) = res.result.unwrap()["requests"].as_array().unwrap().first() {
+                    break p.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("guest did not reach the expected portal decision")
+    }
+    async fn run(
+        state: &Arc<DaemonState>,
+        profile: &str,
+        mode: &str,
+        ws: Option<&str>,
+    ) -> atomium_protocol::RunRecord {
+        let req=serde_json::from_value(json!({"program":"l3-acceptance","profile_id":profile,"args":[mode],
+            "env":{"FIXTURE_SETTING":"ready"},"workspace_id":ws,"allowed_egress_hosts":[ORIGIN],"timeout_ms":90000})).unwrap();
+        crate::session_engine::handle_runs_start(state, req)
+            .await
+            .unwrap()
+    }
+    async fn wait(state: &Arc<DaemonState>, id: &str) {
+        if let Some(vm) = state.l3.get(id) {
+            assert!(vm.wait(Instant::now() + Duration::from_secs(30)).await);
+        }
+    }
+    pub(super) async fn verify() {
+        let root = physical_root();
+        let manifest = PathBuf::from(std::env::var_os("L3_MANIFEST").unwrap());
+        let mut state = fixture_state(&root, manifest.clone());
+        let opener = Arc::new(DeviceOpener(AtomicUsize::new(0)));
+        Arc::get_mut(&mut state).unwrap().portals.opener = Some(opener.clone());
+        state.l3.hooks.test_loopback.store(true, Ordering::SeqCst);
+        crate::isolation::refresh(&state, None).await.unwrap();
+        let key = physical_canary();
+        let upstream = origin(key.clone(), &state).await;
+        state.vault.write_blob("fixed", key.as_bytes()).unwrap();
+        let mut profile = state.profiles.get("test").unwrap().unwrap();
+        profile.id = "fixed".into();
+        profile.credential = CredentialSpec::Injected {
+            vault_blob_id: "fixed".into(),
+            upstream_origin: format!("https://{ORIGIN}:{}", upstream.port),
+            inject: InjectionMode::Bearer,
+        };
+        profile.locale_policy.timezone = Some("Etc/UTC".into());
+        profile.locale_policy.lang = Some("C".into());
+        state.profiles.upsert(&profile).unwrap();
+        let projected = uuid::Uuid::now_v7().simple().to_string();
+        *state.l3.hooks.canaries.lock().unwrap() =
+            Some(vec![key.as_bytes().to_vec(), projected.as_bytes().to_vec()]);
+        let snapshot = serde_json::to_vec(&json!({"tokens":{"access_token":projected}})).unwrap();
+        let hash = state.vault.write_blob("snapshot", &snapshot).unwrap();
+        profile.id = "projected".into();
+        profile.credential = CredentialSpec::OauthSnapshot {
+            vault_blob_id: "snapshot".into(),
+            snapshot_version: 1,
+            mode: OAuthStorageMode::IsolatedFile {
+                relative_home_path: ".codex/auth.json".into(),
+            },
+            content_digest: hash,
+        };
+        state.profiles.upsert(&profile).unwrap();
+        let wal =
+            atomium_core::sqlite_security::SecureSqliteConnection::open(root.join("state.sqlite"))
+                .unwrap();
+        wal.execute_batch("BEGIN;SELECT * FROM task_events;")
+            .unwrap();
+        let (a, b) = tokio::join!(
+            run(&state, "fixed", "injected", None),
+            run(&state, "projected", "projected", None)
+        );
+        let conflict =
+            serde_json::from_value(json!({"profile_id":"projected","program":"true"})).unwrap();
+        assert_eq!(
+            crate::session_engine::handle_runs_start(&state, conflict)
+                .await
+                .unwrap_err()
+                .0,
+            -32009
+        );
+        let mut decisions = Vec::new();
+        for (record, mode) in [(&a, "injected"), (&b, "projected")] {
+            let session = record.session_id.as_deref().unwrap();
+            let p = pending(&state, session).await;
+            assert_eq!(p["session_id"], session);
+            let result=workspace_rpc(&state,"grants.create",json!({"session_id":session,"portal":"url.open","mode":"allow","scope":{"portal":"url.open","host":"example.com","path_prefix":format!("/{mode}"),"query":{"allowed_keys":[],"pinned":[]}},"uses_left":1,"expires_at_ms":crate::state::now_ms()+30000})).await;
+            assert!(result.error.is_none());
+            decisions.push(p);
+        }
+        // B reads its own grant while A still owns a different grant and has exhausted its quota.
+        for p in decisions.into_iter().rev() {
+            let reply = workspace_rpc(
+                &state,
+                "portals.decide",
+                json!({"request_id":p["request_id"],"decision":"allow_once"}),
+            )
+            .await;
+            assert_eq!(reply.result.unwrap()["opened"], true);
+        }
+        for record in [a, b] {
+            wait(&state, &record.run_id).await;
+            let done = state.runs.get(&record.run_id).unwrap().unwrap();
+            assert_eq!(done.exit_code, Some(0));
+            assert_eq!(done.status, TaskStatus::Completed);
+            assert!(!done.token_refreshed);
+            assert!(state
+                .runs
+                .portal_grants(record.session_id.as_deref())
+                .unwrap()
+                .iter()
+                .all(|g| g.revoked_at_ms.is_some()));
+        }
+        assert_eq!(opener.0.load(Ordering::SeqCst), 3);
+        assert_eq!(upstream.count.load(Ordering::SeqCst), 38);
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        let ws = state.broker.import_and_record(&source, None, None).unwrap();
+        let mut copied = None;
+        for panic in [false, true] {
+            if panic {
+                let r = run(&state, "projected", "contaminate", Some(&ws.workspace_id)).await;
+                pending(&state, r.session_id.as_deref().unwrap()).await;
+                copied = Some(r);
+            }
+            let record = run(&state, "fixed", "hold", None).await;
+            tokio::time::timeout(Duration::from_secs(10), upstream.held.notified())
+                .await
+                .unwrap();
+            pending(&state, record.session_id.as_deref().unwrap()).await;
+            if panic {
+                let result = crate::panic_control::panic(&state, None).await.unwrap();
+                assert!(result.closed_portal_connections >= 2);
+            } else {
+                crate::l3::cancel(&state, state.l3.get(&record.run_id).unwrap())
+                    .await
+                    .unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(1), upstream.closed.notified())
+                .await
+                .unwrap();
+            assert!(workspace_rpc(&state, "portals.pending", json!({}))
+                .await
+                .result
+                .unwrap()["requests"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+        }
+        assert!(state.vault.read_blob("snapshot").unwrap() == snapshot);
+        if let Some(path) = std::env::var_os("L3_TEST_CANDIDATE_DIFF") {
+            let diff = fs::read(path).unwrap();
+            for secret in [&key, &projected] {
+                check_private_output(&diff, secret.as_bytes());
+            }
+        }
+        for bytes in [
+            fs::read(root.join("state.sqlite")).unwrap(),
+            fs::read(root.join("state.sqlite-wal")).unwrap(),
+            serde_json::to_vec(&state.runs.list().unwrap()).unwrap(),
+            serde_json::to_vec(&state.leases.query_events_after(0).unwrap()).unwrap(),
+        ] {
+            for s in [&key, &projected] {
+                check_private_output(&bytes, s.as_bytes());
+            }
+        }
+        assert!(state.leases.list_active_leases().unwrap().is_empty());
+        assert!(state.l3.hooks.scanned_helpers.load(Ordering::SeqCst) >= 4);
+        drop(wal);
+        drop(state);
+        let reopened = Arc::new(
+            DaemonState::open(&root.join("state.sqlite"))
+                .unwrap()
+                .with_l3_linux_vm(L3VmConfig::from_manifest(manifest)),
+        );
+        let result = workspace_rpc(
+            &reopened,
+            "workspaces.rescue",
+            json!({"retained_disk_id":copied.unwrap().run_id}),
+        )
+        .await;
+        assert_eq!(result.error.unwrap().code, -32012);
+        assert!(reopened.broker.list_candidates(None).unwrap().is_empty());
+        assert!(reopened.vault.read_blob("snapshot").unwrap() == snapshot);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires physical Zero-NIC VMs and the locked tools disk"]
+async fn physical_p0_sessions_and_credentials() {
+    p0::verify().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the locked physical tools fixture"]
+async fn physical_p0_tools_tamper_refused_before_execution() {
+    let root = physical_root();
+    let source = PathBuf::from(std::env::var_os("L3_MANIFEST").unwrap());
+    let media = root.join("media");
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&media).unwrap();
+    let manifest = media.join("manifest.json");
+    for name in [
+        "manifest.json",
+        "Image",
+        "initrd.gz",
+        "guestd",
+        "atomium-vm-host",
+        "tools.img",
+    ] {
+        fs::copy(source.parent().unwrap().join(name), media.join(name)).unwrap();
+    }
+    let state = fixture_state(&root, manifest.clone());
+    crate::isolation::refresh(&state, None).await.unwrap();
+    let tools = media.join("tools.img");
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&tools)
+        .unwrap()
+        .write_all(b"tamper")
+        .unwrap();
+    for manifest_changed in [false, true] {
+        if manifest_changed {
+            fs::copy(source.parent().unwrap().join("tools.img"), &tools).unwrap();
+            let mut m: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            m["tools"] = "0".repeat(64).into();
+            fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+        }
+        assert_eq!(
+            crate::session_engine::handle_runs_start(&state, synthetic_request())
+                .await
+                .unwrap_err()
+                .0,
+            -32003
+        );
+        assert_eq!(
+            state
+                .l3
+                .hooks
+                .exec_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn p0_rejects_unsupported_credentials_and_unsafe_locale_before_boot() {
+    let root = private_root();
+    let manifest = synthetic_manifest(&root);
+    let state = fixture_state(&root, manifest);
+    crate::isolation::refresh(&state, None).await.unwrap();
+    let mut profile = state.profiles.get("test").unwrap().unwrap();
+    let api = profile.credential.clone();
+    for (credential, timezone, lang) in [
+        (
+            serde_json::json!({"kind":"adc","vault_blob_id":"fixture","project_id":null,"env_flag_name":"FLAG"}),
+            None,
+            None,
+        ),
+        (
+            serde_json::json!({"kind":"oauth_snapshot","vault_blob_id":"fixture","mode":{"storage":"host_keychain_slot","service":"fixture","account":"fixture"},"snapshot_version":1,"content_digest":"unused"}),
+            None,
+            None,
+        ),
+        (serde_json::to_value(&api).unwrap(), Some("../etc"), None),
+        (serde_json::to_value(&api).unwrap(), None, Some("C\n")),
+    ] {
+        profile.credential = serde_json::from_value(credential).unwrap();
+        profile.locale_policy.timezone = timezone.map(str::to_owned);
+        profile.locale_policy.lang = lang.map(str::to_owned);
+        state.profiles.upsert(&profile).unwrap();
+        assert_eq!(
+            crate::session_engine::handle_runs_start(&state, synthetic_request())
+                .await
+                .unwrap_err()
+                .0,
+            -32003
+        );
+        assert_ra1(&state);
+    }
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
 }

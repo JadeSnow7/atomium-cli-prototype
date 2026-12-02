@@ -8,6 +8,7 @@ export type { CandidateFreezeRequest } from "./generated/CandidateFreezeRequest"
 export type { CandidateSnapshot } from "./generated/CandidateSnapshot";
 export type { CandidateStatus } from "./generated/CandidateStatus";
 export type { CapabilitiesReport } from "./generated/CapabilitiesReport";
+export type { InjectionMode } from "./generated/InjectionMode";
 export type { CredentialSpec } from "./generated/CredentialSpec";
 export type { EgressBinding } from "./generated/EgressBinding";
 export type { ExportResult } from "./generated/ExportResult";

@@ -293,6 +293,14 @@ test("cross-layer E2E: atomiumd + AtomiumClient + atomium-cli", async () => {
     assert.equal(listRes.profiles[0].id, "e2e-profile-1");
     assert.equal(listRes.profiles[0].display_name, "E2E Codex Profile");
 
+    const injection = {kind: "injected", vault_blob_id: "fixture-ref", upstream_origin: "https://api.example.com", inject: {kind: "header", name: "x-api-key"}};
+    await client.call("profiles.upsert", {...testProfile, id: "fixed-origin", credential: injection});
+    const refreshed = await client.call("profiles.list");
+    assert.deepEqual(refreshed.profiles.find(p => p.id === "fixed-origin").credential, injection);
+    for (const name of ["Host", "Content-Length", "Connection", "Transfer-Encoding", "x-api-key\r\n"]) {
+      await assert.rejects(client.call("profiles.upsert", {...testProfile, credential: {...injection, inject: {kind: "header", name}}}));
+    }
+
     // 4. atomium-cli daemon --socket <sock>
     const cliDaemonOut = await execFileAsync(
       ATOMIUM_CLI_BIN,

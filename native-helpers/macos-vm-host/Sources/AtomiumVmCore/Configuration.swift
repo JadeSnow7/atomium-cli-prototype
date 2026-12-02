@@ -54,7 +54,11 @@ public enum VmConfiguration {
         let command = "quiet panic=-1 rdinit=/init atomium.mode=\(spec.mode.rawValue) "
             + "atomium.generation=\(spec.generation) atomium.disk_generation=\(workspace.generation) "
             + "atomium.initialize=\(workspace.initialize ? 1 : 0)"
-        boot.commandLine = command
+        if let index = spec.disks.firstIndex(where: { $0.role == "tools" }) {
+            boot.commandLine = command + " atomium.tools=\(index)"
+        } else {
+            boot.commandLine = command
+        }
         config.bootLoader = boot
         config.cpuCount = 1
         config.memorySize = 512 << 20
@@ -71,7 +75,7 @@ public enum VmConfiguration {
             config.storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: attachment))
         }
         let bound = BoundConfiguration(configuration: config, kernel: kernel, initrd: initrd,
-                                       disks: artifacts.disks, commandLine: command)
+                                       disks: artifacts.disks, commandLine: boot.commandLine)
         try validate(bound, spec: spec)
         try config.validate()
         return bound

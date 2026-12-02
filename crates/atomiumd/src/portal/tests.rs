@@ -121,7 +121,7 @@ impl Fixture {
             RUN,
             SESSION,
             None,
-            portal,
+            Endpoint::Socket(portal),
             PortalCredentials {
                 redactor: redactor.clone(),
                 home: root.clone(),
@@ -1097,7 +1097,7 @@ async fn pending_is_lost_on_restart_and_incomplete_run_grants_are_revoked() {
     let view = f.wait_pending().await;
     // Drop in-memory state without a graceful close transaction.
     let Session { listener, .. } = f.state.portals.gate.lock().await.remove(SESSION).unwrap();
-    listener.shutdown().await;
+    listener.expect("L1 socket listener").shutdown().await;
     call.abort();
     let _ = call.await;
 
@@ -1271,6 +1271,8 @@ async fn grants_self_rate_limit_is_isolated_from_url_open_quota() {
     let err = grants_self(&f.state, SESSION).await.unwrap_err();
     assert_eq!(err.0, -32014);
     assert_eq!(err.2.unwrap()["kind"], "rate_limited");
+    // The child exits on the OS clock. Prevent Tokio from advancing its timeout while waiting.
+    tokio::time::resume();
     let opened = invoke(
         &f.state,
         SESSION,
@@ -1280,6 +1282,7 @@ async fn grants_self_rate_limit_is_isolated_from_url_open_quota() {
     .unwrap();
     assert!(matches!(opened.outcome, PortalOutcome::Opened));
     assert_eq!(f.mock.count.load(Ordering::SeqCst), 1);
+    tokio::time::pause();
     tokio::time::advance(Duration::from_secs(10)).await;
     assert!(grants_self(&f.state, SESSION).await.is_ok());
     f.cleanup().await;

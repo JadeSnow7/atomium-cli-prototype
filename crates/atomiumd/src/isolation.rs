@@ -582,7 +582,9 @@ pub(crate) async fn capabilities(state: &DaemonState) -> Result<DaemonCapabiliti
         .iter()
         .map(|m| (*m).into())
         .collect::<Vec<String>>();
-    let portals = if state.l3_config().is_none() && state.portals.shim.is_some() {
+    let portals = if state.portals.opener.is_some()
+        && (state.l3_config().is_some() || state.portals.shim.is_some())
+    {
         vec![atomium_protocol::PortalKind::UrlOpen]
     } else {
         vec![]

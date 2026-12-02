@@ -1,4 +1,6 @@
 //! VM leases outlive a control connection and survive a daemon restart.
+mod channel;
+mod credentials;
 mod host;
 mod retained;
 mod workspace;
@@ -14,6 +16,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use atomium_protocol::{RunRecord, RunStartRequest, TaskStatus};
 use atomium_runtime::L3VmConfig;
+use credentials::{Credentials, Services};
 use host::{Identity, L3LinuxVmBackend};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -131,7 +134,8 @@ struct Inner {
     stopped_at_ms: Option<i64>,
     workspace_id: Option<String>,
     freeze: Option<atomium_protocol::WorkspaceImportLimits>,
-    streams: HashMap<u64, UnixStream>,
+    streams: HashMap<u64, (atomium_vm_proto::Purpose, UnixStream)>,
+    closed_portals: u32,
     helper: Option<(
         Identity,
         Arc<Mutex<atomium_runtime::SandboxInstance<std::process::Child>>>,
@@ -141,6 +145,8 @@ pub(crate) struct SandboxInstance {
     id: String,
     generation: u64,
     inner: Mutex<Inner>,
+    services: Mutex<Option<Arc<Services>>>,
+    service_stop: watch::Sender<bool>,
     stopping: tokio::sync::Notify,
     pub(super) done: watch::Sender<Option<bool>>,
 }
@@ -156,8 +162,11 @@ impl SandboxInstance {
                 workspace_id: None,
                 freeze: None,
                 streams: HashMap::new(),
+                closed_portals: 0,
                 helper: None,
             }),
+            services: Default::default(),
+            service_stop: watch::channel(false).0,
             stopping: tokio::sync::Notify::new(),
             done: watch::channel(None).0,
         }
@@ -173,6 +182,10 @@ impl SandboxInstance {
             "generation revoked"
         );
         Ok(f())
+    }
+    fn disable_services(&self) {
+        self.service_stop.send_replace(true);
+        self.services.lock().unwrap().take();
     }
     fn freeze_requested(&self) -> bool {
         self.inner.lock().unwrap().freeze.is_some()
@@ -190,10 +203,16 @@ impl SandboxInstance {
         }
         Ok(gate)
     }
-    fn track(&self, id: u64, stream: &UnixStream) -> Result<()> {
+    fn track(
+        &self,
+        id: u64,
+        purpose: atomium_vm_proto::Purpose,
+        stream: &UnixStream,
+    ) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         ensure!(inner.stop.is_none(), "generation revoked");
-        inner.streams.insert(id, stream.try_clone()?);
+        ensure!(!inner.streams.contains_key(&id), "duplicate stream");
+        inner.streams.insert(id, (purpose, stream.try_clone()?));
         Ok(())
     }
     fn untrack(&self, id: u64) {
@@ -208,13 +227,26 @@ impl SandboxInstance {
             return;
         }
         let (keep, end) = inner.stop.unwrap_or((false, deadline));
+        if inner.stop.is_none() {
+            inner.closed_portals = inner
+                .streams
+                .values()
+                .filter(|(p, _)| *p == atomium_vm_proto::Purpose::Portal)
+                .count() as u32;
+        }
         inner.stopped_at_ms.get_or_insert_with(now_ms);
         inner.stop = Some((keep || panic, end.min(deadline)));
+        drop(inner);
+        self.disable_services();
+        self.close_streams();
         self.stopping.notify_one();
+    }
+    pub(crate) fn closed_portals(&self) -> u32 {
+        self.inner.lock().unwrap().closed_portals
     }
     fn close_streams(&self) {
         let inner = self.inner.lock().unwrap();
-        for stream in inner.streams.values() {
+        for (_, stream) in inner.streams.values() {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
@@ -264,6 +296,8 @@ impl SandboxInstance {
 #[cfg(all(test, target_os = "macos"))]
 #[derive(Default)]
 pub(super) struct Hooks {
+    pub test_ca: Mutex<Option<Vec<u8>>>,
+    pub test_loopback: std::sync::atomic::AtomicBool,
     pub clock_advance_ms: std::sync::atomic::AtomicI64,
     pub pause_stream: std::sync::atomic::AtomicBool,
     pub stream_entered: tokio::sync::Notify,
@@ -274,7 +308,7 @@ pub(super) struct Hooks {
     pub prepared: tokio::sync::Notify,
     pub executed: tokio::sync::Notify,
     pub exec_count: std::sync::atomic::AtomicUsize,
-    pub canary: Mutex<Option<Vec<u8>>>,
+    pub canaries: Mutex<Option<Vec<Vec<u8>>>>,
     pub scanned_helpers: std::sync::atomic::AtomicUsize,
 }
 #[derive(Default)]
@@ -573,6 +607,9 @@ pub(crate) fn recover_at(
             j.write(&dir)?;
         }
         if let Some(mut rec) = runs.get(&id)? {
+            if let Some(session) = &rec.session_id {
+                runs.revoke_portal_sessions(&[(id.clone(), session.clone(), vec![])])?;
+            }
             rec.status = if verified {
                 TaskStatus::Stopped
             } else {
@@ -646,7 +683,7 @@ impl Drop for PreparationSlot<'_> {
 pub(crate) async fn launch(
     state: &Arc<DaemonState>,
     cfg: L3VmConfig,
-    req: RunStartRequest,
+    mut req: RunStartRequest,
 ) -> Result<RunRecord, RpcErr> {
     let vm = {
         let _gate = state.spawn_gate.lock().await;
@@ -679,23 +716,18 @@ pub(crate) async fn launch(
     if profile.state != atomium_protocol::ProfileState::Active {
         return Err((-32002, "inactive profile".into(), None));
     }
-    // Gateway, projections and Broker publication have separate acceptance gates.
-    if !req.env.is_empty()
-        || req.upstream_proxy_addr.is_some()
-        || !req.allowed_egress_hosts.is_empty()
-    {
-        return Err(unavailable());
-    }
+    let session = format!("ses-{}", uuid::Uuid::now_v7());
+    let credentials = Credentials::prepare(state, &vm, session.clone(), &profile, &mut req)?;
     let workspace = match &req.workspace_id {
         Some(id) => Some(workspace::Writer::acquire(state, &vm, id).await?),
         None => None,
     };
     let at = now_ms();
     let record = RunRecord {
-        session_id: Some(format!("ses-{}", uuid::Uuid::now_v7())),
+        session_id: Some(session),
         run_id: vm.id.clone(),
-        profile_id: profile.id,
-        agent_kind: profile.agent_kind,
+        profile_id: profile.id.clone(),
+        agent_kind: profile.agent_kind.clone(),
         program: format!(
             "sha256:{}",
             atomium_core::EncryptedVault::digest_hex(req.program.as_bytes())
@@ -706,7 +738,12 @@ pub(crate) async fn launch(
         proxy_port: None,
         cleanup_verified: false,
         token_refreshed: false,
-        snapshot_version: None,
+        snapshot_version: match &profile.credential {
+            atomium_protocol::CredentialSpec::OauthSnapshot {
+                snapshot_version, ..
+            } => Some(*snapshot_version),
+            _ => None,
+        },
         reason: None,
         created_at_ms: at,
         updated_at_ms: at,
@@ -722,6 +759,8 @@ pub(crate) async fn launch(
             cfg,
             manifest,
             Some(Run {
+                profile,
+                credentials,
                 workspace,
                 request: req,
                 record,
@@ -737,6 +776,8 @@ pub(crate) async fn launch(
 }
 
 struct Run {
+    profile: atomium_protocol::IdentityProfile,
+    credentials: Credentials,
     workspace: Option<workspace::Writer>,
     request: RunStartRequest,
     record: RunRecord,
@@ -847,7 +888,7 @@ fn supervise(
                 inner.stop.is_none() && !state.panic_latched.load(Ordering::SeqCst),
                 "VM revoked"
             );
-            let host = L3LinuxVmBackend::spawn(&helper, vm.generation, state.clone())?;
+            let host = L3LinuxVmBackend::spawn(&helper, vm.clone(), state.clone())?;
             inner.helper = host.identity.map(|id| (id, host.child.clone()));
             backend = Some(host);
         }
@@ -898,9 +939,35 @@ fn supervise(
                 req.timeout_ms.unwrap_or(86400000) as u64
             ))
             .context("invalid deadline")?;
-        let status = host.execute(&vm, argv, end, &manifest, || {
-            state.runs.upsert(record)?;
-            published = true;
+        if let Some((path, bytes)) = run.credentials.projection.take() {
+            host.project(&vm, path, &bytes, end)?;
+        }
+        state.runs.upsert(record)?;
+        published = true;
+        let portal = crate::portal::PortalCredentials {
+            redactor: run.credentials.redactor.clone(),
+            home: dir.clone(),
+            projection: None,
+        };
+        let handle = tokio::runtime::Handle::current();
+        ensure!(
+            handle.block_on(crate::portal::publish(
+                &state,
+                &vm.id,
+                &run.credentials.services.session,
+                req.timeout_ms.map(|ms| now_ms().saturating_add(ms)),
+                crate::portal::Endpoint::Vm(vm.clone()),
+                portal,
+                &run.profile
+            )),
+            "portal registration failed"
+        );
+        vm.admit(|| *vm.services.lock().unwrap() = Some(run.credentials.services.clone()))?;
+        let command = atomium_vm_proto::HostToGuest::RunExec {
+            argv,
+            env: std::mem::take(&mut req.env),
+        };
+        let status = host.execute(&vm, command, end, &manifest, || {
             state.l3.phase(&vm, VmPhase::Running)?;
             journal.phase = VmPhase::Running;
             journal.write(&dir)?;
@@ -936,6 +1003,14 @@ fn supervise(
         }
         Ok(status)
     })();
+    vm.disable_services();
+    if published {
+        tokio::runtime::Handle::current().block_on(crate::portal::close(
+            &state,
+            Some(&vm.id),
+            atomium_protocol::PortalDecidedBy::Policy,
+        ));
+    }
     let (keep, deadline) = vm
         .inner
         .lock()
@@ -962,9 +1037,10 @@ fn supervise(
         journal.xpc = host.xpc;
     }
     #[cfg(all(test, target_os = "macos"))]
-    if let (Some(host), Some(canary)) =
-        (&mut backend, state.l3.hooks.canary.lock().unwrap().as_ref())
-    {
+    if let (Some(host), Some(canary)) = (
+        &mut backend,
+        state.l3.hooks.canaries.lock().unwrap().as_ref(),
+    ) {
         host.check_output(canary);
         state
             .l3
@@ -1077,8 +1153,10 @@ fn supervise(
     } else {
         state.l3.release(&vm);
     }
+    // The stop receipt includes release of profile and workspace ownership.
+    let starter = run.and_then(|r| r.started);
     vm.done.send_replace(Some(verified && terminal_ok));
-    if let Some(tx) = run.and_then(|r| r.started) {
+    if let Some(tx) = starter {
         let _ = tx.send(Err(anyhow::anyhow!("VM preparation refused")));
     }
     passed
