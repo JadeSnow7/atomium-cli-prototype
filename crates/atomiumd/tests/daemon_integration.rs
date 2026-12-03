@@ -24,7 +24,22 @@ struct TempDirGuard {
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        let short = &prefix[..prefix.len().min(6)];
+        let name = format!("{short}-{:x}-{id}", std::process::id());
+        let env_tmp = std::env::temp_dir();
+        let canon = std::fs::canonicalize(&env_tmp).unwrap_or_else(|_| env_tmp.clone());
+        let base = if canon
+            .join(&name)
+            .join("runs/p/000000000000.s")
+            .as_os_str()
+            .len()
+            <= 103
+        {
+            env_tmp
+        } else {
+            PathBuf::from("/tmp")
+        };
+        let dir = base.join(name);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self { path: dir }
     }

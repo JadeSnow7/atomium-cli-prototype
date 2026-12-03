@@ -393,7 +393,7 @@ mod tests {
     use atomium_protocol::{RunStartRequest, TaskEventPayload};
 
     fn setup() -> (std::path::PathBuf, Arc<DaemonState>) {
-        let root = std::env::temp_dir().join(format!("atomium-panic-{}", uuid::Uuid::now_v7()));
+        let root = crate::state::test_socket_temp_dir("pc");
         std::fs::create_dir(&root).unwrap();
         let state = Arc::new(
             DaemonState::open(&root.join("state.sqlite"))
@@ -622,7 +622,9 @@ mod tests {
         *state.before_spawn_hook.lock().await = Some((entered.clone(), resume));
         let child_state = state.clone();
         let task = tokio::spawn(async move { start(&child_state, "sleep 60").await });
-        entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("spawn hook timed out");
         let result = panic(&state, None).await.unwrap();
         assert_eq!(result.stopped_runs.len(), 1);
         assert_eq!(task.await.unwrap().unwrap_err().0, -32002);
@@ -750,7 +752,9 @@ mod tests {
         let task = tokio::spawn(async move {
             start(&child_state, r#"echo $$ > "$HOME/test-pid"; exec sleep 30"#).await
         });
-        entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("spawn hook timed out");
         let id = state.runs.list().unwrap().pop().unwrap().run_id;
         let pid_file = state.runs_dir.join(&id).join("home/test-pid");
         let pid: i64 = tokio::time::timeout(Duration::from_secs(3), async {
@@ -822,7 +826,9 @@ mod tests {
         *state.after_spawn_hook.lock().await = Some((entered.clone(), resume.clone()));
         let child_state = state.clone();
         let request = tokio::spawn(async move { start(&child_state, "exit 0").await });
-        entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("spawn hook timed out");
         let completed = tokio::time::timeout(Duration::from_secs(2), async {
             while !state.active_runs.lock().await.is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -874,7 +880,9 @@ mod tests {
         *state.after_spawn_hook.lock().await = Some((entered.clone(), resume.clone()));
         let child_state = state.clone();
         let task = tokio::spawn(async move { start(&child_state, "sleep 60").await });
-        entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("spawn hook timed out");
         let portal_parent = state.runs_dir.join("p");
         assert_eq!(std::fs::read_dir(&portal_parent).unwrap().count(), 1);
         let db =
@@ -1044,7 +1052,9 @@ mod tests {
         });
         let child_state = state.clone();
         let task = tokio::spawn(async move { start(&child_state, "true").await });
-        entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("spawn hook timed out");
         assert_eq!(state.preflight_runs.lock().await.len(), 1);
         let result = panic(&state, None).await.unwrap();
         assert!(result.stopped_runs.is_empty());

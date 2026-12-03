@@ -581,3 +581,24 @@ pub async fn run_daemon() -> Result<()> {
 
     serve_listener(listener, state).await
 }
+
+#[cfg(test)]
+pub(crate) fn test_socket_temp_dir(prefix: &str) -> PathBuf {
+    let short = &prefix[..prefix.len().min(4)];
+    let suffix = &uuid::Uuid::now_v7().simple().to_string()[20..];
+    let name = format!("{short}-{suffix}");
+    let env_tmp = std::env::temp_dir();
+    let canon = std::fs::canonicalize(&env_tmp).unwrap_or_else(|_| env_tmp.clone());
+    let base = if canon
+        .join(&name)
+        .join("runs/p/000000000000.s")
+        .as_os_str()
+        .len()
+        <= 103
+    {
+        env_tmp
+    } else {
+        PathBuf::from("/tmp")
+    };
+    base.join(name)
+}

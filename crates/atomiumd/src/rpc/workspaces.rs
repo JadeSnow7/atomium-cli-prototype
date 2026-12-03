@@ -625,8 +625,7 @@ mod workspace_freeze_review_tests {
 
     #[tokio::test]
     async fn approval_checks_actual_parent_spelling_before_persisting() {
-        let root =
-            std::env::temp_dir().join(format!("atomium-approval-path-{}", uuid::Uuid::now_v7()));
+        let root = crate::state::test_socket_temp_dir("ws");
         let host = root.join("host");
         fs::create_dir_all(host.join("SOURCE")).unwrap();
         let state = DaemonState::open(&root.join("state.sqlite")).unwrap();
@@ -676,8 +675,7 @@ mod workspace_freeze_review_tests {
 
     #[tokio::test]
     async fn freeze_rejects_workspace_lease_before_active_run_registration() {
-        let root =
-            std::env::temp_dir().join(format!("atomium-freeze-review-{}", uuid::Uuid::now_v7()));
+        let root = crate::state::test_socket_temp_dir("ws");
         fs::create_dir_all(root.join("host")).unwrap();
         fs::write(root.join("host/file"), b"baseline").unwrap();
         let state = Arc::new(DaemonState::open(&root.join("state.sqlite")).unwrap());
@@ -723,8 +721,7 @@ mod workspace_freeze_review_tests {
 
     #[tokio::test]
     async fn freeze_is_rejected_at_spawn_hook_and_failed_spawn_removes_pending_run() {
-        let root =
-            std::env::temp_dir().join(format!("atomium-spawn-review-{}", uuid::Uuid::now_v7()));
+        let root = crate::state::test_socket_temp_dir("ws");
         fs::create_dir_all(root.join("host")).unwrap();
         fs::write(root.join("host/file"), b"baseline").unwrap();
         let state = Arc::new(

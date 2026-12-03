@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn shim_updates_old_binary_and_rejects_files() {
-        let root = std::env::temp_dir().join(format!("ps-{}", uuid::Uuid::now_v7()));
+        let root = crate::state::test_socket_temp_dir("ps");
         fs::create_dir(&root).unwrap();
         let old = root.as_path().join("old");
         let current = root.as_path().join("current");
@@ -268,7 +268,7 @@ mod tests {
 
     #[tokio::test]
     async fn crash_recovery_removes_only_secure_socket_nodes() {
-        let root = std::env::temp_dir().join(format!("ps-{}", uuid::Uuid::now_v7()));
+        let root = crate::state::test_socket_temp_dir("ps");
         fs::create_dir(&root).unwrap();
         let socket = root.as_path().join("p/test.s");
         let (listener, node) = SocketNode::bind(&socket).unwrap();
@@ -287,10 +287,7 @@ mod tests {
 
     #[tokio::test]
     async fn path_budget_and_no_clobber() {
-        let base = std::env::temp_dir().join(format!(
-            "ps-{}",
-            &uuid::Uuid::now_v7().simple().to_string()[20..]
-        ));
+        let base = crate::state::test_socket_temp_dir("ps");
         fs::create_dir(&base).unwrap();
         let base = fs::canonicalize(base).unwrap();
         let padding = 103 - base.as_os_str().len() - "/a/p/000000000000.s".len() + 1;

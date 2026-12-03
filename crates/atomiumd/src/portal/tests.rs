@@ -52,10 +52,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new(projection: Option<&str>, opener_waits: bool) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "pt-{}",
-            &uuid::Uuid::now_v7().simple().to_string()[20..]
-        ));
+        let root = crate::state::test_socket_temp_dir("pt");
         let mut state = DaemonState::open(&root.join("s.db")).unwrap();
         let mock = Arc::new(Mock {
             count: AtomicU32::new(0),
@@ -1131,10 +1128,7 @@ async fn pending_is_lost_on_restart_and_incomplete_run_grants_are_revoked() {
 
 #[tokio::test]
 async fn host_keychain_slot_run_denies_url_open_with_reason_only_audit() {
-    let root = std::env::temp_dir().join(format!(
-        "pt-{}",
-        &uuid::Uuid::now_v7().simple().to_string()[20..]
-    ));
+    let root = crate::state::test_socket_temp_dir("pt");
     let mut state = DaemonState::open(&root.join("s.db"))
         .unwrap()
         .with_unsandboxed_dev_mode(true);
