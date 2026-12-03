@@ -42,3 +42,22 @@ percent-encoding = "2.3"
 aes-gcm = "0.10"
 rand = "0.8"
 dirs = "5.0"
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+[profile.test.package."*"]
+debug = 0
+
+[profile.dev-lldb]
+inherits = "dev"
+debug = 2
+split-debuginfo = "packed"
