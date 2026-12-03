@@ -1,6 +1,6 @@
 # Atomium 开发状态与验收基线
 
-更新于 2026-11-27。当前实现协议为 v1.2（代码基线 `a4ae5f4`）。本轮续审环境为 macOS 26.7.3（25G342）arm64。产品决策见 [docs/product-spec.md](docs/product-spec.md)，系统分层与阶段路线见 [docs/architecture-design.md](docs/architecture-design.md)，协议见 [docs/protocol-v2.md](docs/protocol-v2.md)。
+更新于 2026-11-28。当前主线实现协议为 v1.3（代码基线 `main` @ `3431436`，已合入 PR #5 / #7 / #8）；下方 §2–§5 保留 PR #4（协议 v1.2，`a4ae5f4`）在 macOS 26.7.3（25G342）arm64 上的完整复核记录。产品决策见 [docs/product-spec.md](docs/product-spec.md)，系统分层与阶段路线见 [docs/architecture-design.md](docs/architecture-design.md)，协议见 [docs/protocol-v2.md](docs/protocol-v2.md)。
 
 ---
 
@@ -13,6 +13,8 @@
 | PR #3（Broker 与最小面板） | 已合入 `main` | `WorkspaceBroker`（导入时拒绝符号链接、特殊文件和路径穿越；确定性的 baseline / candidate / patch 摘要；复核基线后原子导出）；`workspace` / `candidate` / `approval` 全链路；最小 Desktop Panel |
 | PR #4 / **协议 v1.2**（含 v1.1 迁移与安全加固） | 已合入 `main`（`a4ae5f4`） | 记录产品决策（product-spec）；确定协议 v1.2；`accounts.*` → `subscriptions.*`；删除地区和代理对齐字段；删除 RPC 中的无沙盒运行与任意宿主路径入口；时区和语言改为手动设置；补齐网关防走私、精确脱敏、崩溃可恢复导出与 Seatbelt realpath 修复 |
 | **M4 / S1 原型**（原生窗口 GUI Box） | **已完成（判定：`no-go`）** | 交付 `native-helpers/macos-box-host`（`BoxCore`、`AtomiumBoxCtl`、`AtomiumBoxProbe`、`AtomiumBoxAgent`、`AtomiumBoxClip`、`AtomiumBoxOverlay`，接入 macOS CI）；在 macOS 26.6.2 (`25G83`) 实测 V1–V4 与 S2a–S2h/§4.9：跨 UID 原生窗口全部 `onscreen=0` 且画面透明无内容、`user/<uid>` Background 域被 `runningboardd` 拒绝启动 `.app`（Code 125）、V1 泄露宿主剪贴板并经 `responsible_pid` 继承终端 TCC、Electron 无法嵌套外层 `sandbox-exec`（`SIGTRAP` exit 5）。据此完成架构收敛（见 `docs/architecture-design.md`）：Phase 1 聚焦免 `sudo` L1 CLI 工作区与专用链式网关，Phase 2 引入 L3 轻量 Linux VM 容器与宿主机插件，统一采用 Tauri 主面板 |
+| PR #5 / PR #7（P1.0 文档与模块收口） | 已合入 `main`（`cb8a448`、`b8b8606`） | 产品/架构/协议路线收敛、多模型协作章程 v0.1；`RuntimeBackend` 生命周期下沉与 `atomiumd` 按职责模块拆分 |
+| PR #8 / **协议 v1.3**（PR 1.1a 强探针、熔断与 LaunchAgent） | 已合入 `main`（`3431436`） | 7 项启动前强探针与策略装载预检、IOKit 身份拦截、`privacy.matrix`/`probe`、5 秒端到端 `daemon.panic` 熔断锁存、DB+socket 双实例锁与用户态 `LaunchAgent` 生成器 |
 
 ## 2. Astra 6.2 审核意见处理状态
 

@@ -15,6 +15,8 @@ export interface ReviewApprovalPanelProps {
   onResolveApproval: (approval: ApprovalRequest, approved: boolean) => void;
 }
 
+const rescueWarning = "Recovered after a forced stop. Files may contain incomplete writes. Review the diff before exporting.";
+
 function candidateStatusClass(status: CandidateSnapshot["status"]): string {
   switch (status) {
     case "frozen":
@@ -120,6 +122,7 @@ export function ReviewApprovalPanel({
                   </div>
                 </div>
 
+                {linkedCand?.crash_consistent_only && <p className="banner warn">{rescueWarning}</p>}
                 <div>{appr.summary}</div>
 
                 <div className="digest-grid">
@@ -189,6 +192,7 @@ export function ReviewApprovalPanel({
                 </div>
 
                 <div className="digest-grid">
+                  {cand.crash_consistent_only && <p className="banner warn">{rescueWarning}</p>}
                   <div>baseline_digest: {cand.baseline_digest}</div>
                   <div>candidate_digest: {cand.candidate_digest}</div>
                   <div>patch_digest: {cand.patch_digest}</div>

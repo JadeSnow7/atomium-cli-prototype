@@ -35,6 +35,7 @@ pub(crate) fn host_slot_key(service: &str, account: &str) -> String {
 }
 
 pub(crate) struct ActiveRunControl {
+    pub(crate) cancel_in_progress: bool,
     pub(crate) cancel_tx: watch::Sender<Option<String>>,
     pub(crate) egress_handle: Arc<Mutex<Option<EgressProxyHandle>>>,
     pub(crate) done_notify: Arc<Notify>,
@@ -64,6 +65,7 @@ pub(crate) struct PolicyRenderInjector {
 }
 
 pub struct DaemonState {
+    pub(crate) portals: crate::portal::Portals,
     pub(crate) isolation: crate::isolation::IsolationState,
     #[cfg(test)]
     pub(crate) probe_outcome_injector: std::sync::Mutex<Option<ProbeOutcomeInjector>>,
@@ -94,9 +96,12 @@ pub struct DaemonState {
     pub(crate) active_runs: Mutex<HashMap<String, ActiveRunControl>>,
     #[cfg(test)]
     pub(crate) before_spawn_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    #[cfg(test)]
+    pub(crate) after_spawn_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     pub(crate) broker_lock: Mutex<()>,
     pub(crate) run_slot_semaphore: Arc<Semaphore>,
-    pub(crate) unsandboxed_dev_mode: bool,
+    pub(crate) backend: atomium_runtime::BackendConfig,
+    pub(crate) l3: crate::l3::Lifecycle,
 }
 
 impl DaemonState {
@@ -118,14 +123,6 @@ impl DaemonState {
         master_key_provider: &dyn MasterKeyProvider,
         keychain: Arc<dyn KeychainAdapter>,
     ) -> Result<Self> {
-        fs::create_dir_all(runs_dir)?;
-        fs::set_permissions(runs_dir, fs::Permissions::from_mode(0o700))?;
-
-        let leases = LeaseManager::open(db_path)?;
-        let profiles = ProfileStore::open(db_path)?;
-        let runs = RunStore::open(db_path)?;
-        let panic_latched = runs.panic_latched()?;
-        let approvals = ApprovalStore::open(db_path)?;
         let broker_dir = std::env::var("ATOMIUM_BROKER_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
@@ -134,13 +131,69 @@ impl DaemonState {
                     .unwrap_or_else(|| Path::new("."))
                     .join("broker")
             });
-        let broker = WorkspaceBroker::open(db_path, &broker_dir)?;
+        Self::open_at(
+            db_path,
+            vault_dir,
+            runs_dir,
+            &broker_dir,
+            master_key_provider,
+            keychain,
+        )
+    }
+
+    /// Probe recovery must never inherit the business broker override or a system opener.
+    pub(crate) fn open_probe(root: &Path) -> Result<Self> {
+        let vault = root.join("vault");
+        Self::open_at(
+            &root.join("state.sqlite"),
+            &vault,
+            &root.join("runs"),
+            &root.join("broker"),
+            &atomium_core::InMemoryMasterKeyProvider::random(),
+            Arc::new(InMemoryKeychainAdapter::new()),
+        )
+    }
+
+    fn open_at(
+        db_path: &Path,
+        vault_dir: &Path,
+        runs_dir: &Path,
+        broker_dir: &Path,
+        master_key_provider: &dyn MasterKeyProvider,
+        keychain: Arc<dyn KeychainAdapter>,
+    ) -> Result<Self> {
+        fs::create_dir_all(runs_dir)?;
+        fs::set_permissions(runs_dir, fs::Permissions::from_mode(0o700))?;
+
+        let leases = LeaseManager::open(db_path)?;
+        let profiles = ProfileStore::open(db_path)?;
+        let runs = RunStore::open(db_path)?;
+        let panic_latched = runs.panic_latched()?;
+        let approvals = ApprovalStore::open(db_path)?;
+        let broker = WorkspaceBroker::open(db_path, broker_dir)?;
+        broker.recover_unpublished_trees()?;
         let vault = EncryptedVault::with_provider(vault_dir, master_key_provider)?;
 
         // 1. Terminate any orphaned run process groups left behind by a crashed daemon BEFORE
         //    reclaiming leases or marking runs Interrupted (verified with proc_start to avoid PID reuse).
+        match crate::portal::cleanup_stale_sockets(runs_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(error) => return Err(error.into()),
+        }
+        let l3 = crate::l3::recover(runs_dir, &runs, &broker, panic_latched)?;
         let incomplete = runs.list_incomplete_runs_with_child()?;
         for item in incomplete {
+            if l3.get(&item.record.run_id).is_some() {
+                continue;
+            }
+            if let Some(session_id) = &item.record.session_id {
+                runs.revoke_portal_sessions(&[(
+                    item.record.run_id.clone(),
+                    session_id.clone(),
+                    vec![],
+                )])?;
+            }
             if let Some(pgid) = item.child_pgid {
                 let proc_start = item.child_proc_start.unwrap_or(0);
                 if pgid > 0 && is_process_alive(pgid, proc_start) {
@@ -194,6 +247,7 @@ impl DaemonState {
         }
 
         Ok(Self {
+            portals: Default::default(),
             isolation: crate::isolation::IsolationState::default(),
             #[cfg(test)]
             probe_outcome_injector: std::sync::Mutex::new(None),
@@ -220,23 +274,47 @@ impl DaemonState {
             active_runs: Mutex::new(HashMap::new()),
             #[cfg(test)]
             before_spawn_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_spawn_hook: Mutex::new(None),
             broker_lock: Mutex::new(()),
             run_slot_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RUNS)),
-            unsandboxed_dev_mode: false,
+            backend: atomium_runtime::BackendConfig::MacOsSeatbelt,
+            l3,
         })
     }
 
     /// 开发/测试专用：允许 runs.start 在没有隔离后端时直接以干净环境运行子进程。
     /// 只能由守护进程启动方开启（`ATOMIUM_DEV_UNSANDBOXED=1`），RPC 调用方无法请求。
     pub fn with_unsandboxed_dev_mode(mut self, enabled: bool) -> Self {
-        self.unsandboxed_dev_mode = enabled;
+        self.backend = if enabled {
+            atomium_runtime::BackendConfig::UnsandboxedDev
+        } else {
+            atomium_runtime::BackendConfig::MacOsSeatbelt
+        };
         self
+    }
+
+    pub fn with_l3_linux_vm(mut self, config: atomium_runtime::L3VmConfig) -> Self {
+        self.backend = atomium_runtime::BackendConfig::L3LinuxVm(config);
+        self
+    }
+    pub(crate) fn is_dev(&self) -> bool {
+        matches!(self.backend, atomium_runtime::BackendConfig::UnsandboxedDev)
+    }
+    pub(crate) fn l3_config(&self) -> Option<&atomium_runtime::L3VmConfig> {
+        match &self.backend {
+            atomium_runtime::BackendConfig::L3LinuxVm(c) => Some(c),
+            _ => None,
+        }
     }
 
     pub(crate) fn select_runtime_backend(
         &self,
     ) -> std::result::Result<Arc<dyn RuntimeBackend>, &'static str> {
-        atomium_runtime::select_runtime_backend(self.unsandboxed_dev_mode)
+        if self.l3_config().is_some() {
+            return Err("L3 requires a VM lifecycle handle");
+        }
+        atomium_runtime::select_runtime_backend(self.is_dev())
     }
 
     pub async fn register_pending_approval(&self, req: ApprovalRequest) {
@@ -254,7 +332,7 @@ impl DaemonState {
     }
 
     pub fn emit_event(&self, run_id: &str, payload: &TaskEventPayload) -> Result<TaskEvent> {
-        let ev = self.leases.append_event(run_id, payload)?;
+        let ev = self.leases.append_run_event(run_id, payload)?;
         let _ = self.event_tx.send(ev.clone());
         Ok(ev)
     }
@@ -460,17 +538,67 @@ pub async fn run_daemon() -> Result<()> {
         if unsandboxed_dev_mode {
             tracing::warn!("ATOMIUM_DEV_UNSANDBOXED=1: runs execute WITHOUT an isolation backend");
         }
-        Arc::new(state.with_unsandboxed_dev_mode(unsandboxed_dev_mode))
+        let mut state = state.with_unsandboxed_dev_mode(unsandboxed_dev_mode);
+        if let Some(path) = std::env::var_os("ATOMIUM_L3_MANIFEST") {
+            anyhow::ensure!(
+                !unsandboxed_dev_mode,
+                "conflicting daemon isolation settings"
+            );
+            state = state.with_l3_linux_vm(atomium_runtime::L3VmConfig::from_manifest(path.into()));
+        }
+        if state.l3_config().is_some() {
+            state.portals.opener = Some(Arc::new(crate::portal::SystemOpener));
+        } else {
+            let executable = std::env::current_exe()?.with_file_name("atomium-portal");
+            match crate::portal::portal_parent(&state.runs_dir) {
+                Err(error) => {
+                    state.portals.unavailable = Some(if error.1 == "portal_dir_insecure" {
+                        "portal_dir_insecure"
+                    } else {
+                        "portal_path_too_long"
+                    });
+                }
+                Ok(_) => match crate::portal::Shim::install(&state.runs_dir, &executable) {
+                    Ok(shim) => {
+                        state.portals.shim = Some(shim);
+                        state.portals.opener = Some(Arc::new(crate::portal::SystemOpener));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        state.portals.unavailable = Some("atomium-portal binary missing");
+                    }
+                    Err(_) => anyhow::bail!("portal shim could not be installed safely"),
+                },
+            }
+        }
+        Arc::new(state)
     };
 
+    crate::l3::start_reaper(&state);
     let listener = bind_socket(&sock_path)?;
     crate::isolation::begin_live(&state, sock_path.clone()).await;
 
-    tracing::info!(
-        socket = %sock_path.display(),
-        db = %db_path.display(),
-        "atomiumd listening on 0600 unix socket"
-    );
+    tracing::info!("atomiumd listening on 0600 unix socket");
 
     serve_listener(listener, state).await
+}
+
+#[cfg(test)]
+pub(crate) fn test_socket_temp_dir(prefix: &str) -> PathBuf {
+    let short = &prefix[..prefix.len().min(4)];
+    let suffix = &uuid::Uuid::now_v7().simple().to_string()[20..];
+    let name = format!("{short}-{suffix}");
+    let env_tmp = std::env::temp_dir();
+    let canon = std::fs::canonicalize(&env_tmp).unwrap_or_else(|_| env_tmp.clone());
+    let base = if canon
+        .join(&name)
+        .join("runs/p/000000000000.s")
+        .as_os_str()
+        .len()
+        <= 103
+    {
+        env_tmp
+    } else {
+        PathBuf::from("/tmp")
+    };
+    base.join(name)
 }

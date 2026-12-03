@@ -7,15 +7,18 @@ use atomium_protocol::{
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const EXCLUDED_DIRS: &[&str] = &[".git", "target", "node_modules", ".build"];
+mod fd;
+mod names;
+mod transaction;
+
 const MAX_DIFF_TEXT_BYTES: usize = 256 * 1024;
 
 /// Daemon-side hard ceilings for caller-supplied workspace import/freeze limits.
@@ -44,6 +47,13 @@ pub enum BrokerError {
 
     #[error("path_traversal_rejected: invalid relative path {0}")]
     PathTraversalRejected(String),
+
+    #[error("reserved_path: {0}")]
+    ReservedPath(String),
+    #[error("case_fold_collision: {0}")]
+    CaseFoldCollision(String),
+    #[error("case_only_rename_unsupported: {0}")]
+    CaseOnlyRename(String),
 
     #[error("limit_exceeded: {0}")]
     LimitExceeded(String),
@@ -87,7 +97,10 @@ impl BrokerError {
             Self::BaselineConflict { .. } => -32010,
             Self::CandidateInvalidated(_) | Self::AlreadyExported(_) => -32011,
             Self::ExportInconsistent(_) => -32018,
-            Self::SymlinkRejected(_)
+            Self::ReservedPath(_)
+            | Self::CaseFoldCollision(_)
+            | Self::CaseOnlyRename(_)
+            | Self::SymlinkRejected(_)
             | Self::SpecialFileRejected(_)
             | Self::PathTraversalRejected(_)
             | Self::LimitExceeded(_)
@@ -106,18 +119,6 @@ pub struct ImportedTree {
     pub file_count: u32,
     pub total_bytes: u64,
     pub excluded_count: u32,
-}
-
-fn is_excluded_dir_name(name: &str) -> bool {
-    EXCLUDED_DIRS.contains(&name)
-}
-
-fn is_excluded_file_name(name: &str) -> bool {
-    if name == ".env" || name.starts_with(".env.") {
-        return true;
-    }
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".pem") || lower.ends_with(".key")
 }
 
 /// Validates a relative path contains strictly normal segments (no `..`, `.`, empty segments, root, or NUL).
@@ -167,7 +168,7 @@ pub fn compute_tree_digest(entries: &[SnapshotFileEntry]) -> String {
 
 struct ScannedFile {
     entry: SnapshotFileEntry,
-    source_path: PathBuf,
+    bytes: Vec<u8>,
 }
 
 fn validate_workspace_import_limits(
@@ -198,167 +199,128 @@ fn scan_directory_tree(
     root: &Path,
     limits: &WorkspaceImportLimits,
 ) -> std::result::Result<(Vec<ScannedFile>, u64, u32), BrokerError> {
-    if !root.exists() {
-        return Err(BrokerError::InvalidDirectory(format!(
-            "directory does not exist: {}",
-            root.display()
-        )));
+    scan(&fd::Dir::workspace(root)?, limits, false)
+}
+
+fn scan(
+    root: &fd::Dir,
+    limits: &WorkspaceImportLimits,
+    candidate: bool,
+) -> Result<(Vec<ScannedFile>, u64, u32), BrokerError> {
+    struct Scan<'a> {
+        limits: &'a WorkspaceImportLimits,
+        candidate: bool,
+        files: Vec<ScannedFile>,
+        total: u64,
+        excluded: u32,
+        dirs: u32,
     }
-    let link_meta = fs::symlink_metadata(root)?;
-    if link_meta.file_type().is_symlink() {
-        return Err(BrokerError::SymlinkRejected(
-            root.to_string_lossy().into_owned(),
-        ));
-    }
-    let meta = fs::metadata(root)?;
-    if !meta.is_dir() {
-        return Err(BrokerError::InvalidDirectory(format!(
-            "path is not a directory: {}",
-            root.display()
-        )));
-    }
-    let canonical_root = fs::canonicalize(root)?;
-
-    struct ScanState {
-        scanned: Vec<ScannedFile>,
-        total_bytes: u64,
-        excluded_count: u32,
-        dir_count: u32,
-    }
-
-    fn walk(
-        current: &Path,
-        rel_prefix: &str,
-        depth: usize,
-        limits: &WorkspaceImportLimits,
-        state: &mut ScanState,
-    ) -> std::result::Result<(), BrokerError> {
-        if depth > MAX_WORKSPACE_IMPORT_DEPTH {
-            return Err(BrokerError::LimitExceeded(format!(
-                "directory depth exceeds daemon ceiling {MAX_WORKSPACE_IMPORT_DEPTH}"
-            )));
-        }
-        let mut dir_entries: Vec<fs::DirEntry> = Vec::new();
-        for item in fs::read_dir(current)? {
-            dir_entries.push(item?);
-        }
-        dir_entries.sort_by_key(|e| e.file_name());
-
-        for entry in dir_entries {
-            let file_name_os = entry.file_name();
-            let Some(name) = file_name_os.to_str() else {
-                return Err(BrokerError::PathTraversalRejected(
-                    file_name_os.to_string_lossy().into_owned(),
-                ));
-            };
-            let rel_path = if rel_prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
-            validate_relative_path(&rel_path)?;
-
-            let full_path = entry.path();
-            let meta = fs::symlink_metadata(&full_path)?;
-            let ft = meta.file_type();
-
-            if ft.is_symlink() {
-                return Err(BrokerError::SymlinkRejected(rel_path));
+    impl Scan<'_> {
+        fn walk(
+            &mut self,
+            dir: &fd::Dir,
+            prefix: &str,
+            depth: usize,
+            names_only: bool,
+        ) -> Result<(), BrokerError> {
+            if depth > MAX_WORKSPACE_IMPORT_DEPTH {
+                return Err(BrokerError::LimitExceeded("directory depth".into()));
             }
-            if ft.is_dir() {
-                state.dir_count = state.dir_count.saturating_add(1);
-                if state.dir_count > MAX_WORKSPACE_IMPORT_DIRS {
-                    return Err(BrokerError::LimitExceeded(format!(
-                        "directory count exceeds daemon ceiling {MAX_WORKSPACE_IMPORT_DIRS}"
-                    )));
+            if self.dirs > MAX_WORKSPACE_IMPORT_DIRS {
+                return Err(BrokerError::LimitExceeded("directory count".into()));
+            }
+            let mut spellings = BTreeSet::new();
+            for name in dir.names()? {
+                let rel = format!("{prefix}{name}");
+                validate_relative_path(&rel)?;
+                if !spellings.insert(names::key(&name)) {
+                    return Err(BrokerError::CaseFoldCollision(rel));
                 }
-                if is_excluded_dir_name(name) {
-                    state.excluded_count = state.excluded_count.saturating_add(1);
+                let reserved = names::reserved(&name);
+                if reserved && self.candidate {
+                    return Err(BrokerError::ReservedPath(rel));
+                }
+                let stat = dir
+                    .stat(&name)?
+                    .ok_or_else(|| BrokerError::InvalidDirectory(rel.clone()))?;
+                let kind = stat.st_mode & libc::S_IFMT;
+                if (reserved && matches!(kind, libc::S_IFREG | libc::S_IFDIR))
+                    || (!self.candidate && kind == libc::S_IFDIR && names::cache(&name))
+                {
+                    self.excluded += 1;
                     continue;
                 }
-                walk(&full_path, &rel_path, depth + 1, limits, state)?;
-                continue;
+                // Under an excluded candidate cache only names enter policy checks.
+                // No file contents or symlink targets from that subtree are read.
+                if names_only && kind != libc::S_IFDIR {
+                    continue;
+                }
+                match kind {
+                    libc::S_IFLNK => return Err(BrokerError::SymlinkRejected(rel)),
+                    libc::S_IFDIR => {
+                        self.dirs += 1;
+                        let child = dir.child(&name)?;
+                        if !fd::same_stat(&stat, &child.0)? {
+                            return Err(BrokerError::InvalidDirectory(rel));
+                        }
+                        self.walk(
+                            &child,
+                            &format!("{rel}/"),
+                            depth + 1,
+                            names_only || names::cache(&name),
+                        )?;
+                    }
+                    libc::S_IFREG => {
+                        if self.files.len() >= self.limits.max_files as usize {
+                            return Err(BrokerError::LimitExceeded("file count".into()));
+                        }
+                        let file = dir.regular(&name)?;
+                        if !fd::same_stat(&stat, &file)? {
+                            return Err(BrokerError::InvalidDirectory(rel));
+                        }
+                        let limit = self
+                            .limits
+                            .max_file_bytes
+                            .min(self.limits.max_total_bytes - self.total);
+                        let bytes = fd::bytes(&file, limit).map_err(|err| match err {
+                            BrokerError::LimitExceeded(_) => BrokerError::LimitExceeded(
+                                if limit == self.limits.max_file_bytes {
+                                    "max_file_bytes"
+                                } else {
+                                    "max_total_bytes"
+                                }
+                                .into(),
+                            ),
+                            other => other,
+                        })?;
+                        let size_bytes = bytes.len() as u64;
+                        self.total += size_bytes;
+                        let entry = SnapshotFileEntry {
+                            relative_path: rel,
+                            size_bytes,
+                            executable: file.metadata()?.permissions().mode() & 0o111 != 0,
+                            sha256: hex::encode(Sha256::digest(&bytes)),
+                        };
+                        self.files.push(ScannedFile { entry, bytes });
+                    }
+                    _ => return Err(BrokerError::SpecialFileRejected(rel)),
+                }
             }
-            if !ft.is_file() {
-                return Err(BrokerError::SpecialFileRejected(rel_path));
-            }
-            if is_excluded_file_name(name) {
-                state.excluded_count = state.excluded_count.saturating_add(1);
-                continue;
-            }
-
-            let next_count = (state.scanned.len() + 1) as u32;
-            if next_count > limits.max_files {
-                return Err(BrokerError::LimitExceeded(format!(
-                    "file count exceeds limit ({} > {})",
-                    next_count, limits.max_files
-                )));
-            }
-
-            let size = meta.len();
-            if size > limits.max_file_bytes {
-                return Err(BrokerError::LimitExceeded(format!(
-                    "file '{}' size {} exceeds max_file_bytes {}",
-                    rel_path, size, limits.max_file_bytes
-                )));
-            }
-            let next_total = state.total_bytes.saturating_add(size);
-            if next_total > limits.max_total_bytes {
-                return Err(BrokerError::LimitExceeded(format!(
-                    "total workspace bytes {} exceeds max_total_bytes {}",
-                    next_total, limits.max_total_bytes
-                )));
-            }
-
-            // Read actual bytes and verify limits again against real read size.
-            let bytes = fs::read(&full_path)?;
-            let actual_size = bytes.len() as u64;
-            if actual_size > limits.max_file_bytes {
-                return Err(BrokerError::LimitExceeded(format!(
-                    "file '{}' read size {} exceeds max_file_bytes {}",
-                    rel_path, actual_size, limits.max_file_bytes
-                )));
-            }
-            let actual_total = state.total_bytes.saturating_add(actual_size);
-            if actual_total > limits.max_total_bytes {
-                return Err(BrokerError::LimitExceeded(format!(
-                    "total workspace bytes {} exceeds max_total_bytes {}",
-                    actual_total, limits.max_total_bytes
-                )));
-            }
-            state.total_bytes = actual_total;
-
-            let executable = (meta.permissions().mode() & 0o111) != 0;
-            let sha256 = hex::encode(Sha256::digest(&bytes));
-            state.scanned.push(ScannedFile {
-                entry: SnapshotFileEntry {
-                    relative_path: rel_path,
-                    size_bytes: actual_size,
-                    executable,
-                    sha256,
-                },
-                source_path: full_path,
-            });
+            Ok(())
         }
-        Ok(())
     }
-
-    let mut state = ScanState {
-        scanned: Vec::new(),
-        total_bytes: 0,
-        excluded_count: 0,
-        dir_count: 0,
+    let mut scan = Scan {
+        limits,
+        candidate,
+        files: Vec::new(),
+        total: 0,
+        excluded: 0,
+        dirs: 0,
     };
-    walk(&canonical_root, "", 0, limits, &mut state)?;
-
-    state.scanned.sort_by(|a, b| {
-        a.entry
-            .relative_path
-            .as_bytes()
-            .cmp(b.entry.relative_path.as_bytes())
-    });
-
-    Ok((state.scanned, state.total_bytes, state.excluded_count))
+    scan.walk(root, "", 0, false)?;
+    scan.files
+        .sort_by(|a, b| a.entry.relative_path.cmp(&b.entry.relative_path));
+    Ok((scan.files, scan.total, scan.excluded))
 }
 
 fn copy_scanned_tree(
@@ -366,42 +328,39 @@ fn copy_scanned_tree(
     dest_dir: &Path,
     read_only_files: bool,
 ) -> std::result::Result<(), BrokerError> {
-    if dest_dir.exists() {
-        fs::remove_dir_all(dest_dir)?;
-    }
-    fs::create_dir_all(dest_dir)?;
-    fs::set_permissions(dest_dir, fs::Permissions::from_mode(0o700))?;
-
+    let path = fd::absolute(dest_dir)?;
+    let parent = fd::Dir::ensure(path.parent().ok_or_else(|| {
+        BrokerError::InvalidDirectory("snapshot destination needs a parent".into())
+    })?)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| BrokerError::InvalidDirectory("invalid snapshot destination".into()))?;
+    parent.remove_tree(name)?;
+    let root = parent.mkdir(name)?;
     let res = (|| -> std::result::Result<(), BrokerError> {
         for item in scanned {
-            let rel_clean = validate_relative_path(&item.entry.relative_path)?;
-            let target = dest_dir.join(&rel_clean);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-            }
-            let bytes = fs::read(&item.source_path)?;
-            let actual_sha = hex::encode(Sha256::digest(&bytes));
-            if actual_sha != item.entry.sha256 {
-                return Err(BrokerError::Io(std::io::Error::other(format!(
-                    "source file changed during import: {}",
-                    item.entry.relative_path
-                ))));
-            }
-            fs::write(&target, &bytes)?;
+            let rel = &item.entry.relative_path;
+            let dir = root.parent(rel, true)?.expect("creation requested");
+            let mut file = dir.create(transaction::leaf(rel))?;
+            file.write_all(&item.bytes)?;
             let mode = match (read_only_files, item.entry.executable) {
                 (true, true) => 0o500,
                 (true, false) => 0o400,
                 (false, true) => 0o700,
                 (false, false) => 0o600,
             };
-            fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            if read_only_files {
+                file.sync_all()?;
+                dir.0.sync_all()?;
+            }
         }
         Ok(())
     })();
 
     if res.is_err() {
-        let _ = fs::remove_dir_all(dest_dir);
+        parent.remove_tree(name)?;
     }
     res
 }
@@ -581,6 +540,8 @@ fn compute_diff_summary(
     candidate_files: &[SnapshotFileEntry],
     candidate_digest: &str,
 ) -> std::result::Result<CandidateDiffSummary, BrokerError> {
+    let baseline = fd::Dir::root(baseline_dir)?;
+    let frozen = fd::Dir::root(candidate_dir)?;
     let base_map: BTreeMap<&str, &SnapshotFileEntry> = baseline_files
         .iter()
         .map(|f| (f.relative_path.as_str(), f))
@@ -607,7 +568,7 @@ fn compute_diff_summary(
         match (b, c) {
             (None, Some(cf)) => {
                 added_files += 1;
-                let bytes = fs::read(candidate_dir.join(rel_path))?;
+                let bytes = transaction::snapshot_bytes(&frozen, cf)?;
                 let is_bin = is_probably_binary(&bytes) || bytes.len() > MAX_DIFF_TEXT_BYTES;
                 let file_diff = if is_bin {
                     combined_diff.push_str(&format!("Binary file b/{rel_path} added\n"));
@@ -631,7 +592,7 @@ fn compute_diff_summary(
             }
             (Some(bf), None) => {
                 deleted_files += 1;
-                let bytes = fs::read(baseline_dir.join(rel_path))?;
+                let bytes = transaction::snapshot_bytes(&baseline, bf)?;
                 let is_bin = is_probably_binary(&bytes) || bytes.len() > MAX_DIFF_TEXT_BYTES;
                 let file_diff = if is_bin {
                     combined_diff.push_str(&format!("Binary file a/{rel_path} deleted\n"));
@@ -655,8 +616,8 @@ fn compute_diff_summary(
             }
             (Some(bf), Some(cf)) if bf.sha256 != cf.sha256 || bf.executable != cf.executable => {
                 modified_files += 1;
-                let old_bytes = fs::read(baseline_dir.join(rel_path))?;
-                let new_bytes = fs::read(candidate_dir.join(rel_path))?;
+                let old_bytes = transaction::snapshot_bytes(&baseline, bf)?;
+                let new_bytes = transaction::snapshot_bytes(&frozen, cf)?;
                 let is_bin = is_probably_binary(&old_bytes)
                     || is_probably_binary(&new_bytes)
                     || old_bytes.len() > MAX_DIFF_TEXT_BYTES
@@ -698,6 +659,22 @@ fn compute_diff_summary(
         }
     }
 
+    let patch_digest = patch_digest(baseline_digest, candidate_digest, &entries);
+    Ok(CandidateDiffSummary {
+        added_files,
+        modified_files,
+        deleted_files,
+        patch_digest,
+        unified_diff: combined_diff,
+        entries,
+    })
+}
+
+fn patch_digest(
+    baseline_digest: &str,
+    candidate_digest: &str,
+    entries: &[FileDiffEntry],
+) -> String {
     // Deterministic patch digest over baseline, candidate, and every change entry.
     let mut hasher = Sha256::new();
     hasher.update(b"atomium-patch-v1\n");
@@ -705,7 +682,7 @@ fn compute_diff_summary(
     hasher.update(b"\n");
     hasher.update(candidate_digest.as_bytes());
     hasher.update(b"\n");
-    for e in &entries {
+    for e in entries {
         let kind_tag = match e.kind {
             FileChangeKind::Added => "A",
             FileChangeKind::Modified => "M",
@@ -732,16 +709,7 @@ fn compute_diff_summary(
         });
         hasher.update(b"\n");
     }
-    let patch_digest = format!("sha256:{}", hex::encode(hasher.finalize()));
-
-    Ok(CandidateDiffSummary {
-        added_files,
-        modified_files,
-        deleted_files,
-        patch_digest,
-        unified_diff: combined_diff,
-        entries,
-    })
+    format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
 fn find_drifted_paths(expected: &[SnapshotFileEntry], actual: &[SnapshotFileEntry]) -> Vec<String> {
@@ -780,6 +748,8 @@ struct ExportJournalOperation {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ExportJournal {
+    #[serde(default)]
+    evidence: Option<transaction::Evidence>,
     phase: String,
     export_id: String,
     #[serde(default)]
@@ -794,21 +764,6 @@ struct ExportJournal {
     error: Option<String>,
 }
 
-fn fsync_dir(path: &Path) -> std::io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
-fn fsync_parent(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        match fsync_dir(parent) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 fn write_export_journal(export_dir: &Path, journal: &ExportJournal) -> std::io::Result<()> {
     #[cfg(test)]
     if EXPORT_JOURNAL_FAIL_PHASE.with(|hook| {
@@ -819,16 +774,18 @@ fn write_export_journal(export_dir: &Path, journal: &ExportJournal) -> std::io::
     {
         return Err(std::io::Error::other("injected journal write failure"));
     }
-    fs::create_dir_all(export_dir)?;
-    let journal_path = export_dir.join("journal.json");
-    let tmp_path = export_dir.join("journal.json.tmp");
-    let bytes = serde_json::to_vec_pretty(journal).map_err(std::io::Error::other)?;
-    {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+    let dir = fd::Dir::ensure(export_dir).map_err(std::io::Error::other)?;
+    let bytes = crate::private_paths::to_string(journal)
+        .map_err(std::io::Error::other)?
+        .into_bytes();
+    if bytes.len() as u64 > MAX_WORKSPACE_IMPORT_TOTAL_BYTES {
+        return Err(std::io::Error::other("journal too large"));
     }
-    fs::rename(&tmp_path, &journal_path)?;
+    let mut file = dir.journal_temp().map_err(std::io::Error::other)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    dir.rename("journal.json.tmp", "journal.json")
+        .map_err(std::io::Error::other)?;
     #[cfg(test)]
     if EXPORT_JOURNAL_FAIL_AFTER_RENAME
         .with(|hook| hook.borrow().as_deref() == Some(journal.phase.as_str()))
@@ -837,68 +794,26 @@ fn write_export_journal(export_dir: &Path, journal: &ExportJournal) -> std::io::
             "injected journal directory sync failure",
         ));
     }
-    fsync_dir(export_dir)?;
+    dir.0.sync_all()?;
     Ok(())
 }
 
+#[cfg(test)]
 fn read_export_journal(path: &Path) -> std::result::Result<ExportJournal, BrokerError> {
-    let bytes = fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(|e| BrokerError::Storage(e.to_string()))
+    let parent = fd::Dir::root(
+        path.parent()
+            .ok_or_else(|| BrokerError::InvalidDirectory("journal needs parent".into()))?,
+    )?;
+    let file = parent.regular("journal.json")?;
+    decode_journal(&file)
 }
 
-fn copy_file_preserving_mode(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::copy(src, dst)?;
-    let mode = fs::metadata(src)?.permissions();
-    fs::set_permissions(dst, mode)?;
-    File::open(dst)?.sync_all()?;
-    fsync_parent(dst)?;
-    Ok(())
-}
-
-fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
-    Ok(hex::encode(Sha256::digest(fs::read(path)?)))
-}
-
-fn copy_file_contents_create_new(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let bytes = fs::read(src)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dst)?;
-    #[cfg(test)]
-    record_temp_file_creation(&file, true);
-    file.write_all(&bytes)?;
-    file.set_permissions(fs::metadata(src)?.permissions())?;
-    file.sync_all()?;
-    Ok(())
-}
-
-/// Restores a backup through a same-directory temporary file and atomic rename. Unlike a
-/// direct copy, rename replaces a maliciously swapped symlink itself instead of following it.
-fn restore_backup_preserving_mode(backup: &Path, final_path: &Path) -> std::io::Result<()> {
-    let parent = final_path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("rollback final path has no parent"))?;
-    fs::create_dir_all(parent)?;
-    let temp_path = parent.join(format!(
-        ".atomium-rollback-{}.tmp",
-        uuid::Uuid::now_v7().simple()
-    ));
-    let copy_result = copy_file_contents_create_new(backup, &temp_path);
-    if let Err(err) = copy_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&temp_path, final_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
-    fsync_parent(final_path)?;
-    Ok(())
+fn decode_journal(file: &File) -> Result<ExportJournal, BrokerError> {
+    let bytes = fd::bytes(file, MAX_WORKSPACE_IMPORT_TOTAL_BYTES)?;
+    crate::private_paths::from_str(
+        std::str::from_utf8(&bytes).map_err(|e| BrokerError::Storage(e.to_string()))?,
+    )
+    .map_err(|e| BrokerError::Storage(e.to_string()))
 }
 
 #[cfg(test)]
@@ -957,168 +872,6 @@ fn export_file_mode(existing_mode: Option<u32>, executable: bool) -> u32 {
     }
 }
 
-fn digest_if_regular_file(path: &Path) -> std::result::Result<Option<String>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
-    };
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "export recovery path is not a regular file: {}",
-            path.display()
-        ));
-    }
-    sha256_file_hex(path)
-        .map(Some)
-        .map_err(|e| format!("cannot digest {}: {e}", path.display()))
-}
-
-/// Infers whether a commit operation reached the host filesystem when a crash prevented the
-/// corresponding done_ops journal append. Rename and unlink are atomic, so the presence or
-/// digest of the final path and staged temporary path is sufficient to classify the operation;
-/// ambiguous states fail closed and mark the workspace inconsistent.
-fn infer_export_operation_state(op: &ExportJournalOperation) -> std::result::Result<bool, String> {
-    match op.op.as_str() {
-        "write" => {
-            if op
-                .temp_path
-                .as_deref()
-                .is_some_and(|temp| Path::new(temp).exists())
-            {
-                return Ok(false);
-            }
-            let final_path = Path::new(&op.final_path);
-            let final_digest = digest_if_regular_file(final_path)?;
-            if let (Some(expected), Some(actual)) = (&op.expected_sha256, &final_digest) {
-                if actual == expected {
-                    return Ok(true);
-                }
-            }
-            if let Some(backup) = &op.backup_path {
-                let backup_digest = digest_if_regular_file(Path::new(backup))?
-                    .ok_or_else(|| format!("write rollback backup is missing: {backup}"))?;
-                if final_digest.as_deref() == Some(backup_digest.as_str()) {
-                    return Ok(false);
-                }
-                return Err(format!(
-                    "cannot infer write operation state for {}; final path matches neither candidate nor backup",
-                    op.final_path
-                ));
-            }
-            match final_digest {
-                None => Ok(false),
-                Some(_) => Err(format!(
-                    "cannot infer added-file operation state for {}; unexpected final file",
-                    op.final_path
-                )),
-            }
-        }
-        "delete" => {
-            let backup = op
-                .backup_path
-                .as_deref()
-                .ok_or_else(|| format!("delete operation has no backup path: {}", op.final_path))?;
-            let backup_digest = digest_if_regular_file(Path::new(backup))?
-                .ok_or_else(|| format!("delete rollback backup is missing: {backup}"))?;
-            match digest_if_regular_file(Path::new(&op.final_path))? {
-                None => Ok(true),
-                Some(actual) if actual == backup_digest => Ok(false),
-                Some(_) => Err(format!(
-                    "cannot infer delete operation state for {}; final path differs from backup",
-                    op.final_path
-                )),
-            }
-        }
-        other => Err(format!("unknown export journal operation: {other}")),
-    }
-}
-
-fn rollback_export_journal(journal: &ExportJournal) -> std::result::Result<(), String> {
-    #[cfg(test)]
-    if EXPORT_ROLLBACK_FAIL.with(|hook| hook.get()) {
-        return Err("injected rollback failure".into());
-    }
-    if journal
-        .done_ops
-        .iter()
-        .any(|index| *index >= journal.operations.len())
-    {
-        return Err("journal done_op index is out of range".to_string());
-    }
-    let recorded_done: BTreeSet<usize> = journal.done_ops.iter().copied().collect();
-    let mut completed_ops = Vec::new();
-    for (index, op) in journal.operations.iter().enumerate() {
-        if journal.phase == "preparing" && !op.prepared {
-            // An incomplete preparation has no trustworthy backup or final mutation.
-            continue;
-        }
-        let completed = if journal.phase == "preparing" {
-            false
-        } else if recorded_done.contains(&index) {
-            true
-        } else {
-            infer_export_operation_state(op)
-                .map_err(|e| format!("cannot recover journal op {index}: {e}"))?
-        };
-        if completed {
-            completed_ops.push(index);
-        }
-    }
-
-    for index in completed_ops.iter().rev() {
-        let op = journal
-            .operations
-            .get(*index)
-            .ok_or_else(|| format!("journal done_op index {index} is out of range"))?;
-        let final_path = PathBuf::from(&op.final_path);
-        let result = if let Some(backup) = &op.backup_path {
-            restore_backup_preserving_mode(Path::new(backup), &final_path)
-                .map_err(|e| e.to_string())
-        } else if op.op == "write" {
-            match fs::remove_file(&final_path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.to_string()),
-            }
-        } else {
-            Err("delete operation has no backup to restore".to_string())
-        };
-        result.map_err(|e| format!("rollback op {index} {} failed: {e}", op.final_path))?;
-        fsync_parent(&final_path)
-            .map_err(|e| format!("rollback could not fsync parent for {}: {e}", op.final_path))?;
-    }
-    // Staged temp files are host-directory mutations too. Remove any that were never renamed,
-    // including when the process crashed after prepare but before the first commit operation.
-    for op in &journal.operations {
-        if let Some(temp) = &op.temp_path {
-            match fs::remove_file(temp) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    return Err(format!(
-                        "rollback could not remove staged temp file {temp}: {e}"
-                    ))
-                }
-            }
-            fsync_parent(Path::new(temp))
-                .map_err(|e| format!("rollback could not fsync temp parent for {temp}: {e}"))?;
-        }
-    }
-    Ok(())
-}
-
-fn verify_export_journal(journal: &ExportJournal) -> bool {
-    journal.operations.iter().all(|op| match op.op.as_str() {
-        "write" => match (&op.expected_sha256, digest_if_regular_file(Path::new(&op.final_path))) {
-            (Some(expected), Ok(Some(actual))) => &actual == expected,
-            _ => false,
-        },
-        "delete" => matches!(fs::symlink_metadata(&op.final_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
-        _ => false,
-    })
-}
-
 fn export_receipt(candidate: &CandidateSnapshot, approval_id: &str, target: &Path) -> ExportResult {
     ExportResult {
         exported: true,
@@ -1137,7 +890,34 @@ fn export_receipt(candidate: &CandidateSnapshot, approval_id: &str, target: &Pat
     }
 }
 
-/// Persistent SQLite + filesystem Host Workspace Broker.
+/// Owns one freshly created tree until it has been durably published.
+pub struct PrivateTree(Option<PathBuf>);
+impl PrivateTree {
+    pub fn path(&self) -> &Path {
+        self.0.as_deref().expect("owned staging")
+    }
+}
+impl Drop for PrivateTree {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            if fs::remove_dir_all(path).is_err() {
+                eprintln!("broker_staging_cleanup_failed");
+            }
+        }
+    }
+}
+
+pub struct PreparedCandidate {
+    pub snapshot: CandidateSnapshot,
+    tree: PrivateTree,
+}
+impl PreparedCandidate {
+    fn keep(mut self) -> CandidateSnapshot {
+        self.tree.0.take();
+        self.snapshot
+    }
+}
+
 pub struct WorkspaceBroker {
     db_path: PathBuf,
     broker_dir: PathBuf,
@@ -1151,8 +931,10 @@ impl WorkspaceBroker {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::create_dir_all(&broker_dir)?;
-        fs::set_permissions(&broker_dir, fs::Permissions::from_mode(0o700))?;
+        let broker_root = fd::Dir::ensure(&broker_dir)?;
+        broker_root
+            .0
+            .set_permissions(fs::Permissions::from_mode(0o700))?;
 
         let conn = SecureSqliteConnection::open(&db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -1169,6 +951,9 @@ impl WorkspaceBroker {
             CREATE INDEX IF NOT EXISTS idx_workspace_snapshots_created
                 ON workspace_snapshots(created_at_ms DESC);
 
+            CREATE TABLE IF NOT EXISTS workspace_vm_generation (
+                workspace_id TEXT NOT NULL, run_id TEXT PRIMARY KEY, baseline_digest TEXT NOT NULL, credential_guard TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS candidate_snapshots (
                 candidate_id     TEXT PRIMARY KEY,
                 workspace_id     TEXT NOT NULL,
@@ -1204,33 +989,35 @@ impl WorkspaceBroker {
             broker_dir,
             pending_exports: Mutex::new(BTreeMap::new()),
         };
-        let exports_root = broker.broker_dir.join("exports");
-        match fs::read_dir(exports_root) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry?;
-                    if !entry.file_type()?.is_dir() {
-                        continue;
-                    }
-                    let path = entry.path().join("journal.json");
-                    match read_export_journal(&path) {
-                        Ok(journal) => {
-                            if journal.phase != "committed" && journal.phase != "rolled_back" {
-                                broker.track_pending_export(&journal);
-                            }
-                        }
-                        Err(BrokerError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                        }
-                        // Malformed historical journals retain the existing startup handling.
-                        Err(BrokerError::Storage(_)) => {}
-                        Err(err) => return Err(err.into()),
-                    }
-                }
+        broker.visit_journals(|_, journal| {
+            if journal.phase != "committed" && journal.phase != "rolled_back" {
+                broker.track_pending_export(&journal);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
+        })?;
         Ok(broker)
+    }
+
+    fn visit_journals(
+        &self,
+        mut visit: impl FnMut(PathBuf, ExportJournal),
+    ) -> Result<(), BrokerError> {
+        let exports = self.broker_dir.join("exports");
+        let root = match fd::Dir::root(&exports) {
+            Err(BrokerError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+
+        for name in root.names()? {
+            let dir = root.child(&name)?;
+            let path = exports.join(&name);
+            let file = match dir.regular("journal.json") {
+                Err(BrokerError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            let journal = decode_journal(&file)?;
+            visit(path, journal);
+        }
+        Ok(())
     }
 
     pub fn import_and_record(
@@ -1243,50 +1030,49 @@ impl WorkspaceBroker {
         let ws_id = workspace_id.unwrap_or_else(|| format!("ws-{}", uuid::Uuid::now_v7()));
         validate_broker_id("workspace_id", &ws_id)?;
 
-        let canonical_source = fs::canonicalize(source_dir).map_err(|_| {
-            BrokerError::InvalidDirectory(format!(
-                "source directory does not exist: {}",
-                source_dir.display()
-            ))
-        })?;
+        let canonical_source = fd::absolute(source_dir)?;
+        let source = fd::Dir::workspace(&canonical_source)?;
+        validate_workspace_import_limits(&limits)?;
         let ws_root = self.broker_dir.join("workspaces").join(&ws_id);
         let baseline_dir = ws_root.join("baseline");
         let working_dir = ws_root.join("working");
 
-        // Import once into baseline_dir, then clone into writable working_dir.
-        let imported = import_workspace(&canonical_source, &baseline_dir, &limits)?;
-        if let Err(err) = import_workspace(&baseline_dir, &working_dir, &limits) {
-            let _ = fs::remove_dir_all(&ws_root);
-            return Err(err);
-        }
-
-        // Harden baseline_dir files to read-only so nothing can mutate the baseline reference.
-        for entry in &imported.files {
-            let p = baseline_dir.join(&entry.relative_path);
-            let mode = if entry.executable { 0o500 } else { 0o400 };
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode));
-        }
-
+        let (scanned, total_bytes, excluded_count) = scan(&source, &limits, false)?;
+        copy_scanned_tree(&scanned, &baseline_dir, true)?;
+        copy_scanned_tree(&scanned, &working_dir, false)?;
+        let files: Vec<_> = scanned.into_iter().map(|s| s.entry).collect();
         let snapshot = WorkspaceSnapshot {
             workspace_id: ws_id.clone(),
             source_dir: canonical_source.to_string_lossy().into_owned(),
             baseline_dir: baseline_dir.to_string_lossy().into_owned(),
             working_dir: working_dir.to_string_lossy().into_owned(),
-            baseline_digest: imported.baseline_digest.clone(),
-            file_count: imported.file_count,
-            total_bytes: imported.total_bytes,
-            excluded_count: imported.excluded_count,
-            files: imported.files,
+            baseline_digest: compute_tree_digest(&files),
+            file_count: files.len() as u32,
+            total_bytes,
+            excluded_count,
+            files,
             created_at_ms: now_ms(),
         };
 
-        let conn = SecureSqliteConnection::open(&self.db_path)
+        let mut conn = SecureSqliteConnection::open(&self.db_path)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
         conn.pragma_update(None, "busy_timeout", 5000)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
-        let json =
-            serde_json::to_string(&snapshot).map_err(|e| BrokerError::Storage(e.to_string()))?;
-        conn.execute(
+        let mut record =
+            serde_json::to_value(&snapshot).map_err(|e| BrokerError::Storage(e.to_string()))?;
+        record["broker_root_id"] = serde_json::to_value(fd::id(&source.0)?)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        let json = crate::private_paths::to_string(&record)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM workspace_vm_generation WHERE workspace_id=?1",
+            [&snapshot.workspace_id],
+        )
+        .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        tx.execute(
             r#"INSERT INTO workspace_snapshots (workspace_id, source_dir, baseline_digest, snapshot_json, created_at_ms)
                VALUES (?1, ?2, ?3, ?4, ?5)
                ON CONFLICT(workspace_id) DO UPDATE SET
@@ -1296,7 +1082,7 @@ impl WorkspaceBroker {
                  created_at_ms = excluded.created_at_ms"#,
             params![
                 &snapshot.workspace_id,
-                &snapshot.source_dir,
+                crate::private_paths::display_path(&snapshot.source_dir),
                 &snapshot.baseline_digest,
                 json,
                 snapshot.created_at_ms
@@ -1304,6 +1090,8 @@ impl WorkspaceBroker {
         )
         .map_err(|e| BrokerError::Storage(e.to_string()))?;
 
+        tx.commit()
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
         Ok(snapshot)
     }
 
@@ -1326,8 +1114,8 @@ impl WorkspaceBroker {
             let json: String = row
                 .get(0)
                 .map_err(|e| BrokerError::Storage(e.to_string()))?;
-            let snap: WorkspaceSnapshot =
-                serde_json::from_str(&json).map_err(|e| BrokerError::Storage(e.to_string()))?;
+            let snap: WorkspaceSnapshot = crate::private_paths::from_str(&json)
+                .map_err(|e| BrokerError::Storage(e.to_string()))?;
             Ok(Some(snap))
         } else {
             Ok(None)
@@ -1345,7 +1133,7 @@ impl WorkspaceBroker {
         let items = stmt
             .query_map([], |r| {
                 let json: String = r.get(0)?;
-                serde_json::from_str::<WorkspaceSnapshot>(&json).map_err(|e| {
+                crate::private_paths::from_str::<WorkspaceSnapshot>(&json).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
                         0,
                         rusqlite::types::Type::Text,
@@ -1375,21 +1163,129 @@ impl WorkspaceBroker {
             BrokerError::NotFound(format!("workspace_id not found: {workspace_id}"))
         })?;
 
-        let source_working_dir = match run_workspace_dir {
-            Some(p) => p.to_path_buf(),
-            None => PathBuf::from(&workspace.working_dir),
-        };
-        let limits = limits.unwrap_or_default();
-        validate_workspace_import_limits(&limits)?;
+        let working = run_workspace_dir.unwrap_or_else(|| Path::new(&workspace.working_dir));
+        let pending = self.prepare_candidate(
+            &workspace,
+            working,
+            run_id,
+            limits.unwrap_or_default(),
+            &self.broker_dir.join("candidates"),
+        )?;
+        let invalidated = self.invalidate_workspace_candidates(workspace_id)?;
+        self.upsert_candidate(&pending.snapshot)?;
+        Ok((pending.keep(), invalidated))
+    }
 
-        let candidate_id = format!("cand-{}", uuid::Uuid::now_v7());
-        let frozen_dir = self
+    pub fn vm_workspace_run(&self, workspace_id: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(SecureSqliteConnection::open(&self.db_path)?
+            .query_row(
+                "SELECT run_id FROM workspace_vm_generation WHERE workspace_id=?1 ORDER BY rowid DESC LIMIT 1",
+                [workspace_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn stream_root(&self) -> Result<PathBuf, BrokerError> {
+        let db = fd::absolute(&self.db_path)?;
+        Ok(self
             .broker_dir
-            .join("candidates")
-            .join(&candidate_id)
-            .join("snapshot");
+            .join("vm-streams")
+            .join(hex::encode(Sha256::digest(
+                db.as_os_str().as_encoded_bytes(),
+            ))))
+    }
 
-        let (scanned, total_bytes, _excluded) = scan_directory_tree(&source_working_dir, &limits)?;
+    /// Called under the daemon instance lock, before accepting any connections.
+    pub fn recover_unpublished_trees(&self) -> Result<(), BrokerError> {
+        for (directory, prefix) in [("streams", ""), ("candidates", "cand-")] {
+            let root = match fd::Dir::root(&self.stream_root()?.join(directory)) {
+                Err(BrokerError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            for name in root.names()? {
+                if name
+                    .strip_prefix(prefix)
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .is_none()
+                {
+                    continue;
+                }
+                if directory == "streams" || self.get_candidate(&name)?.is_none() {
+                    root.remove_tree(&name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn bind_vm_workspace(
+        &self,
+        ws: &WorkspaceSnapshot,
+        run_id: &str,
+        guard: &str,
+    ) -> Result<()> {
+        SecureSqliteConnection::open(&self.db_path)?.execute(
+            "INSERT INTO workspace_vm_generation VALUES (?1,?2,?3,?4)",
+            params![ws.workspace_id, run_id, ws.baseline_digest, guard],
+        )?;
+        Ok(())
+    }
+
+    pub fn vm_binding_matches(&self, ws: &str, run: &str, baseline: &str) -> Result<bool> {
+        Ok(SecureSqliteConnection::open(&self.db_path)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_vm_generation WHERE workspace_id=?1 AND run_id=?2 AND baseline_digest=?3)",params![ws,run,baseline],|r|r.get(0))?)
+    }
+    pub fn vm_credential_guard(&self, ws: &str, run: &str) -> Result<String> {
+        Ok(SecureSqliteConnection::open(&self.db_path)?.query_row("SELECT credential_guard FROM workspace_vm_generation WHERE workspace_id=?1 AND run_id=?2",params![ws,run],|r|r.get(0))?)
+    }
+    pub fn save_vm_credential_guard(&self, ws: &str, run: &str, guard: &str) -> Result<()> {
+        let c = SecureSqliteConnection::open_with_busy_timeout(
+            &self.db_path,
+            std::time::Duration::from_millis(200),
+        )?;
+        anyhow::ensure!(c.execute("UPDATE workspace_vm_generation SET credential_guard=?3 WHERE workspace_id=?1 AND run_id=?2",params![ws,run,guard])?==1,"workspace generation superseded");
+        Ok(())
+    }
+
+    pub fn stream_staging(&self) -> Result<PrivateTree, BrokerError> {
+        let root = self.stream_root()?.join("streams");
+        let name = uuid::Uuid::now_v7().to_string();
+        fd::Dir::ensure(&root)?.mkdir(&name)?;
+        Ok(PrivateTree(Some(root.join(name))))
+    }
+
+    pub fn prepare_stream_candidate(
+        &self,
+        workspace: &WorkspaceSnapshot,
+        source: &Path,
+        run_id: String,
+        limits: WorkspaceImportLimits,
+    ) -> Result<PreparedCandidate, BrokerError> {
+        self.prepare_candidate(
+            workspace,
+            source,
+            Some(run_id),
+            limits,
+            &self.stream_root()?.join("candidates"),
+        )
+    }
+    fn prepare_candidate(
+        &self,
+        workspace: &WorkspaceSnapshot,
+        source_working_dir: &Path,
+        run_id: Option<String>,
+        limits: WorkspaceImportLimits,
+        root: &Path,
+    ) -> Result<PreparedCandidate, BrokerError> {
+        validate_workspace_import_limits(&limits)?;
+        let candidate_id = format!("cand-{}", uuid::Uuid::now_v7());
+        fd::Dir::ensure(root)?.mkdir(&candidate_id)?;
+        let tree = PrivateTree(Some(root.join(&candidate_id)));
+        let frozen_dir = tree.path().join("snapshot");
+        let (scanned, total_bytes, _excluded) =
+            scan(&fd::Dir::root(source_working_dir)?, &limits, true)?;
         copy_scanned_tree(&scanned, &frozen_dir, true)?;
 
         let files: Vec<SnapshotFileEntry> = scanned.into_iter().map(|s| s.entry).collect();
@@ -1406,6 +1302,9 @@ impl WorkspaceBroker {
         )?;
 
         let candidate = CandidateSnapshot {
+            crash_consistent_only: false,
+            retained_disk_id: None,
+            source_disk_sha256: None,
             candidate_id: candidate_id.clone(),
             workspace_id: workspace.workspace_id.clone(),
             run_id,
@@ -1421,11 +1320,33 @@ impl WorkspaceBroker {
             created_at_ms: now_ms(),
         };
 
-        // Invalidate older Frozen candidates for the same workspace so old reviews/approvals expire immediately.
-        let invalidated_ids = self.invalidate_workspace_candidates(&workspace.workspace_id)?;
-        self.upsert_candidate(&candidate)?;
+        Ok(PreparedCandidate {
+            snapshot: candidate,
+            tree,
+        })
+    }
 
-        Ok((candidate, invalidated_ids))
+    /// The staged bytes and diff are complete before this short SQLite transaction.
+    pub fn publish_stream(&self, pending: PreparedCandidate) -> Result<CandidateSnapshot> {
+        let candidate = &pending.snapshot;
+        let mut conn = SecureSqliteConnection::open_with_busy_timeout(
+            &self.db_path,
+            std::time::Duration::from_millis(200),
+        )?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: String = tx.query_row(
+            "SELECT baseline_digest FROM workspace_snapshots WHERE workspace_id=?1",
+            [&candidate.workspace_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(current == candidate.baseline_digest, "baseline changed");
+        let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM workspace_vm_generation WHERE workspace_id=?1 AND run_id=?2 AND baseline_digest=?3)",params![candidate.workspace_id,candidate.run_id,candidate.baseline_digest],|r|r.get(0))?;
+        anyhow::ensure!(matches, "workspace generation superseded");
+        tx.execute("DELETE FROM pending_approvals WHERE json_extract(request_json,'$.candidate_id') IN (SELECT candidate_id FROM candidate_snapshots WHERE workspace_id=?1 AND status='frozen')", [&candidate.workspace_id])?;
+        tx.execute("UPDATE candidate_snapshots SET status='invalidated', snapshot_json=json_set(snapshot_json,'$.status','invalidated') WHERE workspace_id=?1 AND status='frozen'",[&candidate.workspace_id])?;
+        tx.execute("INSERT INTO candidate_snapshots (candidate_id,workspace_id,run_id,candidate_digest,status,snapshot_json,created_at_ms) VALUES (?1,?2,?3,?4,'frozen',?5,?6)",params![candidate.candidate_id,candidate.workspace_id,candidate.run_id,candidate.candidate_digest,crate::private_paths::to_string(candidate)?,candidate.created_at_ms])?;
+        tx.commit()?;
+        Ok(pending.keep())
     }
 
     fn upsert_candidate(
@@ -1439,8 +1360,8 @@ impl WorkspaceBroker {
         let status_json = serde_json::to_string(&candidate.status)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
         let status_str = status_json.trim_matches('"');
-        let json =
-            serde_json::to_string(candidate).map_err(|e| BrokerError::Storage(e.to_string()))?;
+        let json = crate::private_paths::to_string(candidate)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
         conn.execute(
             r#"INSERT INTO candidate_snapshots
                (candidate_id, workspace_id, run_id, candidate_digest, status, snapshot_json, created_at_ms)
@@ -1513,8 +1434,8 @@ impl WorkspaceBroker {
             let json: String = row
                 .get(0)
                 .map_err(|e| BrokerError::Storage(e.to_string()))?;
-            let snap: CandidateSnapshot =
-                serde_json::from_str(&json).map_err(|e| BrokerError::Storage(e.to_string()))?;
+            let snap: CandidateSnapshot = crate::private_paths::from_str(&json)
+                .map_err(|e| BrokerError::Storage(e.to_string()))?;
             Ok(Some(snap))
         } else {
             Ok(None)
@@ -1543,8 +1464,8 @@ impl WorkspaceBroker {
             let json: String = row
                 .get(0)
                 .map_err(|e| BrokerError::Storage(e.to_string()))?;
-            let snap: CandidateSnapshot =
-                serde_json::from_str(&json).map_err(|e| BrokerError::Storage(e.to_string()))?;
+            let snap: CandidateSnapshot = crate::private_paths::from_str(&json)
+                .map_err(|e| BrokerError::Storage(e.to_string()))?;
             Ok(Some(snap))
         } else {
             Ok(None)
@@ -1566,7 +1487,7 @@ impl WorkspaceBroker {
             let collected = stmt
                 .query_map(params![ws_id], |r| {
                     let json: String = r.get(0)?;
-                    serde_json::from_str::<CandidateSnapshot>(&json).map_err(|e| {
+                    crate::private_paths::from_str::<CandidateSnapshot>(&json).map_err(|e| {
                         rusqlite::Error::FromSqlConversionFailure(
                             0,
                             rusqlite::types::Type::Text,
@@ -1587,7 +1508,7 @@ impl WorkspaceBroker {
             let collected = stmt
                 .query_map([], |r| {
                     let json: String = r.get(0)?;
-                    serde_json::from_str::<CandidateSnapshot>(&json).map_err(|e| {
+                    crate::private_paths::from_str::<CandidateSnapshot>(&json).map_err(|e| {
                         rusqlite::Error::FromSqlConversionFailure(
                             0,
                             rusqlite::types::Type::Text,
@@ -1728,6 +1649,7 @@ impl WorkspaceBroker {
         export_dir: &Path,
         journal: &mut ExportJournal,
     ) -> std::result::Result<(), BrokerError> {
+        let interrupted = journal.phase.clone();
         if journal.phase != "preparing" {
             journal.phase = "rolling_back".into();
             if let Err(err) = write_export_journal(export_dir, journal) {
@@ -1737,13 +1659,15 @@ impl WorkspaceBroker {
                 ));
             }
         }
-        let rollback = rollback_export_journal(journal).and_then(|()| {
-            if let Some(receipt) = &journal.receipt {
-                self.save_export_completion(receipt, false)
-                    .map_err(|err| err.to_string())?;
-            }
-            Ok(())
-        });
+        let rollback = transaction::rollback(journal, export_dir, &interrupted)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                if let Some(receipt) = &journal.receipt {
+                    self.save_export_completion(receipt, false)
+                        .map_err(|err| err.to_string())?;
+                }
+                Ok(())
+            });
         if let Err(reason) = rollback {
             return Err(self.quarantine_export(export_dir, journal, reason));
         }
@@ -1754,22 +1678,7 @@ impl WorkspaceBroker {
     /// Recover interrupted exports before allowing new mutations of their workspaces.
     pub fn recover_interrupted_exports(&self) -> Vec<(String, String)> {
         let mut inconsistent = Vec::new();
-        let exports_root = self.broker_dir.join("exports");
-        let Ok(entries) = fs::read_dir(&exports_root) else {
-            return inconsistent;
-        };
-        for entry in entries.flatten() {
-            let export_dir = entry.path();
-            if !export_dir.is_dir() {
-                continue;
-            }
-            let journal_path = export_dir.join("journal.json");
-            if !journal_path.exists() {
-                continue;
-            }
-            let Ok(mut journal) = read_export_journal(&journal_path) else {
-                continue;
-            };
+        let visitation = self.visit_journals(|export_dir, mut journal| {
             if journal.phase == "committed" || journal.phase == "rolled_back" {
                 let pending = self
                     .pending_exports
@@ -1778,21 +1687,42 @@ impl WorkspaceBroker {
                     .get(&journal.workspace_id)
                     .is_some_and(|exports| exports.contains(&journal.export_id));
                 if pending {
+                    let validation = self
+                        .bind_recovery(&journal, &export_dir)
+                        .and_then(|()| transaction::terminal(&mut journal));
+                    if let Err(err) = validation {
+                        let error =
+                            self.quarantine_export(&export_dir, &mut journal, err.to_string());
+                        inconsistent.push((journal.workspace_id.clone(), error.to_string()));
+                        return;
+                    }
                     if let Err(err) = self.finish_export_journal(&export_dir, &journal) {
                         inconsistent.push((journal.workspace_id.clone(), err.to_string()));
                     }
                 }
-                continue;
+                return;
             }
             self.track_pending_export(&journal);
-            let recovery = if journal.phase == "inconsistent" {
+            let binding = self.bind_recovery(&journal, &export_dir);
+            let recovery = if let Err(error) = binding {
+                Err(self.quarantine_export(&export_dir, &mut journal, error.to_string()))
+            } else if journal.phase == "inconsistent" {
                 let reason = journal
                     .error
                     .clone()
                     .unwrap_or_else(|| "export recovery failed".into());
                 Err(self.quarantine_export(&export_dir, &mut journal, reason))
-            } else if journal.phase == "verifying" && verify_export_journal(&journal) {
+            } else if journal.phase == "verifying" && transaction::verify(&mut journal).is_ok() {
                 (|| -> std::result::Result<(), BrokerError> {
+                    if let Err(e) = transaction::verify_backups(&journal, &export_dir)
+                        .and_then(|()| transaction::cleanup(&mut journal))
+                    {
+                        return Err(self.quarantine_export(
+                            &export_dir,
+                            &mut journal,
+                            e.to_string(),
+                        ));
+                    }
                     let receipt = journal.receipt.as_ref().ok_or_else(|| {
                         BrokerError::Storage("verifying journal lacks receipt".into())
                     })?;
@@ -1807,16 +1737,67 @@ impl WorkspaceBroker {
             ) {
                 self.rollback_export(&export_dir, &mut journal)
             } else {
-                Err(BrokerError::ExportInconsistent(format!(
-                    "unknown export phase: {}",
-                    journal.phase
-                )))
+                let reason = format!("unknown export phase: {}", journal.phase);
+                Err(self.quarantine_export(&export_dir, &mut journal, reason))
             };
             if let Err(err) = recovery {
                 inconsistent.push((journal.workspace_id.clone(), err.to_string()));
             }
+        });
+        if let Err(err) = visitation {
+            inconsistent.push((String::new(), err.to_string()));
         }
         inconsistent
+    }
+
+    fn bind_recovery(&self, journal: &ExportJournal, dir: &Path) -> Result<(), BrokerError> {
+        let ev = journal.evidence.as_ref().ok_or_else(|| {
+            BrokerError::ExportInconsistent("historical journal lacks inode evidence".into())
+        })?;
+        let candidate = self
+            .get_candidate(&ev.candidate_id)?
+            .ok_or_else(|| BrokerError::NotFound("journal candidate".into()))?;
+        let ws = self
+            .get_workspace(&journal.workspace_id)?
+            .ok_or_else(|| BrokerError::NotFound("journal workspace".into()))?;
+        self.check_imported_root(&ws, &fd::Dir::root(Path::new(&ws.source_dir))?)?;
+        transaction::bind(journal, dir, &candidate, &ws)
+    }
+
+    fn check_imported_root(
+        &self,
+        workspace: &WorkspaceSnapshot,
+        root: &fd::Dir,
+    ) -> Result<(), BrokerError> {
+        let conn = SecureSqliteConnection::open(&self.db_path)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        let json: Option<String> = conn.query_row(
+            "SELECT json_extract(snapshot_json, '$.broker_root_id') FROM workspace_snapshots WHERE workspace_id = ?1",
+            [&workspace.workspace_id], |row| row.get(0)).map_err(|e| BrokerError::Storage(e.to_string()))?;
+        if let Some(json) = json {
+            let expected: fd::Id =
+                serde_json::from_str(&json).map_err(|e| BrokerError::Storage(e.to_string()))?;
+            if fd::id(&root.0)? != expected {
+                return Err(BrokerError::ExportInconsistent(
+                    "imported root identity changed".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_export_plan(
+        &self,
+        candidate: &CandidateSnapshot,
+        workspace: &WorkspaceSnapshot,
+    ) -> Result<(), BrokerError> {
+        if let Some(reason) = self.workspace_export_inconsistency(&workspace.workspace_id)? {
+            return Err(BrokerError::ExportInconsistent(reason));
+        }
+        let root = fd::Dir::workspace(Path::new(&workspace.source_dir))?;
+        self.check_imported_root(workspace, &root)?;
+        transaction::Evidence::plan(&root, candidate, workspace)?;
+        Ok(())
     }
 
     /// Re-verifies candidate integrity and host target baseline digest before applying approved
@@ -1888,14 +1869,24 @@ impl WorkspaceBroker {
             }
         }
 
+        let canonical_target = fd::absolute(target_dir)?;
+        if canonical_target != Path::new(&workspace.source_dir) {
+            return Err(BrokerError::InvalidDirectory(
+                "export target differs from imported root".into(),
+            ));
+        }
+        let target = fd::Dir::workspace(&canonical_target)?;
+        self.check_imported_root(&workspace, &target)?;
+        let evidence = transaction::Evidence::plan(&target, &candidate, &workspace)?;
         // 1. Re-verify frozen snapshot integrity on disk before trusting its bytes.
         let frozen_dir = PathBuf::from(&candidate.frozen_dir);
-        let verify_limits = WorkspaceImportLimits {
-            max_files: candidate.file_count.max(4096),
-            max_total_bytes: candidate.total_bytes.max(64 * 1024 * 1024),
-            max_file_bytes: candidate.total_bytes.max(16 * 1024 * 1024),
+        let limits = WorkspaceImportLimits {
+            max_files: MAX_WORKSPACE_IMPORT_FILES,
+            max_total_bytes: MAX_WORKSPACE_IMPORT_TOTAL_BYTES,
+            max_file_bytes: MAX_WORKSPACE_IMPORT_FILE_BYTES,
         };
-        let (frozen_scanned, _, _) = scan_directory_tree(&frozen_dir, &verify_limits)?;
+        let frozen = fd::Dir::root(&frozen_dir)?;
+        let (frozen_scanned, _, _) = scan(&frozen, &limits, true)?;
         let frozen_entries: Vec<SnapshotFileEntry> =
             frozen_scanned.into_iter().map(|s| s.entry).collect();
         let recomputed_candidate_digest = compute_tree_digest(&frozen_entries);
@@ -1907,24 +1898,7 @@ impl WorkspaceBroker {
         }
 
         // 2. Re-hash current host target directory and enforce exact baseline_digest match.
-        let canonical_target = fs::canonicalize(target_dir).map_err(|_| {
-            BrokerError::InvalidDirectory(format!(
-                "target directory does not exist: {}",
-                target_dir.display()
-            ))
-        })?;
-        let target_limits = WorkspaceImportLimits {
-            max_files: workspace.file_count.max(4096).saturating_add(1024),
-            max_total_bytes: workspace
-                .total_bytes
-                .max(64 * 1024 * 1024)
-                .saturating_mul(2),
-            max_file_bytes: workspace
-                .total_bytes
-                .max(16 * 1024 * 1024)
-                .saturating_mul(2),
-        };
-        let (target_scanned, _, _) = scan_directory_tree(&canonical_target, &target_limits)?;
+        let (target_scanned, _, _) = scan(&target, &limits, false)?;
         let target_entries: Vec<SnapshotFileEntry> =
             target_scanned.into_iter().map(|s| s.entry).collect();
         let actual_target_digest = compute_tree_digest(&target_entries);
@@ -1961,96 +1935,9 @@ impl WorkspaceBroker {
         let export_id = format!("exp-{}", uuid::Uuid::now_v7());
         let export_dir = self.broker_dir.join("exports").join(&export_id);
         let backup_root = export_dir.join("backup");
-        let mut operations: Vec<ExportJournalOperation> = Vec::new();
-        let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-
-        // Plan every operation before mutating the host target. The initial journal is
-        // fsynced before prepare writes begin, so even a crash halfway through prepare leaves
-        // enough information to remove staged temporary files.
-        let plan_res = (|| -> std::result::Result<(), BrokerError> {
-            for entry in &candidate.diff.entries {
-                let rel = validate_relative_path(&entry.relative_path)?;
-                let final_path = canonical_target.join(&rel);
-                if let Some(parent) = final_path.parent() {
-                    if !parent.starts_with(&canonical_target) {
-                        return Err(BrokerError::PathTraversalRejected(
-                            entry.relative_path.clone(),
-                        ));
-                    }
-                    touched_dirs.insert(parent.to_path_buf());
-                }
-
-                match entry.kind {
-                    FileChangeKind::Added | FileChangeKind::Modified => {
-                        let parent = final_path.parent().ok_or_else(|| {
-                            BrokerError::PathTraversalRejected(entry.relative_path.clone())
-                        })?;
-                        let expected_sha256 = entry.candidate_sha256.clone().ok_or_else(|| {
-                            BrokerError::DigestMismatch(format!(
-                                "candidate diff entry {} lacks candidate_sha256",
-                                entry.relative_path
-                            ))
-                        })?;
-                        let existing_meta = match fs::symlink_metadata(&final_path) {
-                            Ok(meta) => Some(meta),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                            Err(e) => return Err(BrokerError::Io(e)),
-                        };
-                        let backup_path = if let Some(meta) = &existing_meta {
-                            if !meta.file_type().is_file() {
-                                return Err(BrokerError::InvalidDirectory(format!(
-                                    "export target is not a regular file: {}",
-                                    entry.relative_path
-                                )));
-                            }
-                            Some(backup_root.join(&rel))
-                        } else {
-                            None
-                        };
-                        let temp_path = parent.join(format!(
-                            ".atomium-export-{}.tmp",
-                            uuid::Uuid::now_v7().simple()
-                        ));
-                        operations.push(ExportJournalOperation {
-                            prepared: false,
-                            op: "write".into(),
-                            final_path: final_path.to_string_lossy().into_owned(),
-                            temp_path: Some(temp_path.to_string_lossy().into_owned()),
-                            backup_path: backup_path
-                                .map(|path| path.to_string_lossy().into_owned()),
-                            expected_sha256: Some(expected_sha256),
-                        });
-                    }
-                    FileChangeKind::Deleted => {
-                        let meta = fs::symlink_metadata(&final_path).map_err(|e| {
-                            BrokerError::InvalidDirectory(format!(
-                                "cannot stat deletion target {}: {e}",
-                                entry.relative_path
-                            ))
-                        })?;
-                        if !meta.file_type().is_file() {
-                            return Err(BrokerError::InvalidDirectory(format!(
-                                "deletion target is not a regular file: {}",
-                                entry.relative_path
-                            )));
-                        }
-                        let backup_path = backup_root.join(&rel);
-                        operations.push(ExportJournalOperation {
-                            prepared: false,
-                            op: "delete".into(),
-                            final_path: final_path.to_string_lossy().into_owned(),
-                            temp_path: None,
-                            backup_path: Some(backup_path.to_string_lossy().into_owned()),
-                            expected_sha256: None,
-                        });
-                    }
-                }
-            }
-            Ok(())
-        })();
-        plan_res?;
-
+        let operations = transaction::operations(&candidate, &canonical_target, &backup_root);
         let mut journal = ExportJournal {
+            evidence: Some(evidence),
             phase: "preparing".into(),
             export_id,
             approval_id: Some(approval_id.to_string()),
@@ -2062,12 +1949,15 @@ impl WorkspaceBroker {
             post_verify_ok: None,
             error: None,
         };
+        transaction::bind(&journal, &export_dir, &candidate, &workspace)?;
         self.track_pending_export(&journal);
         if let Err(err) = write_export_journal(&export_dir, &journal) {
             // No host mutations precede the first journal. A failure before publication
             // can be retried immediately, while a published journal must be recovered.
-            match fs::symlink_metadata(export_dir.join("journal.json")) {
-                Err(probe_err) if probe_err.kind() == std::io::ErrorKind::NotFound => {
+            match fd::Dir::root(&export_dir).and_then(|d| d.regular("journal.json")) {
+                Err(BrokerError::Io(probe_err))
+                    if probe_err.kind() == std::io::ErrorKind::NotFound =>
+                {
                     self.forget_pending_export(&journal);
                     return Err(BrokerError::Io(err));
                 }
@@ -2087,7 +1977,7 @@ impl WorkspaceBroker {
         }
 
         let prepare_res = (|| -> std::result::Result<(), BrokerError> {
-            fs::create_dir_all(&backup_root)?;
+            let backup = fd::Dir::ensure(&backup_root)?;
             for (index, entry) in candidate.diff.entries.iter().enumerate() {
                 #[cfg(test)]
                 if EXPORT_PREPARE_FAIL_AT_OP.with(|hook| hook.get()) == Some(index) {
@@ -2095,85 +1985,7 @@ impl WorkspaceBroker {
                         "injected prepare failure",
                     )));
                 }
-                let op = journal.operations[index].clone();
-                let rel = validate_relative_path(&entry.relative_path)?;
-                let final_path = canonical_target.join(&rel);
-                match entry.kind {
-                    FileChangeKind::Added | FileChangeKind::Modified => {
-                        let parent = final_path.parent().ok_or_else(|| {
-                            BrokerError::PathTraversalRejected(entry.relative_path.clone())
-                        })?;
-                        fs::create_dir_all(parent)?;
-
-                        if let Some(backup) = &op.backup_path {
-                            copy_file_preserving_mode(&final_path, Path::new(backup))?;
-                        }
-
-                        let src_path = frozen_dir.join(&rel);
-                        let bytes = fs::read(&src_path)?;
-                        let expected_sha256 = op.expected_sha256.as_deref().ok_or_else(|| {
-                            BrokerError::DigestMismatch(format!(
-                                "journal write operation lacks expected sha256: {}",
-                                entry.relative_path
-                            ))
-                        })?;
-                        let actual_sha256 = hex::encode(Sha256::digest(&bytes));
-                        if actual_sha256 != expected_sha256 {
-                            return Err(BrokerError::DigestMismatch(format!(
-                                "frozen file digest mismatch for {}: expected {}, actual {}",
-                                entry.relative_path, expected_sha256, actual_sha256
-                            )));
-                        }
-
-                        let temp_path =
-                            PathBuf::from(op.temp_path.as_deref().ok_or_else(|| {
-                                BrokerError::Storage(format!(
-                                    "journal write operation lacks temp_path: {}",
-                                    op.final_path
-                                ))
-                            })?);
-                        let mut f = OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .mode(0o600)
-                            .open(&temp_path)?;
-                        #[cfg(test)]
-                        record_temp_file_creation(&f, false);
-                        f.write_all(&bytes)?;
-                        let existing_mode = match fs::symlink_metadata(&final_path) {
-                            Ok(meta) if meta.file_type().is_file() => {
-                                Some(meta.permissions().mode())
-                            }
-                            Ok(_) => {
-                                return Err(BrokerError::InvalidDirectory(format!(
-                                    "export target is not a regular file: {}",
-                                    entry.relative_path
-                                )))
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                            Err(e) => return Err(BrokerError::Io(e)),
-                        };
-                        let mode = export_file_mode(
-                            existing_mode,
-                            entry.candidate_executable.unwrap_or(false),
-                        );
-                        f.set_permissions(fs::Permissions::from_mode(mode))?;
-                        f.sync_all()?;
-                        drop(f);
-                        fsync_parent(&temp_path)?;
-                    }
-                    FileChangeKind::Deleted => {
-                        let backup = op.backup_path.as_deref().ok_or_else(|| {
-                            BrokerError::Storage(format!(
-                                "journal delete operation lacks backup_path: {}",
-                                op.final_path
-                            ))
-                        })?;
-                        copy_file_preserving_mode(&final_path, Path::new(backup))?;
-                    }
-                }
-                journal.operations[index].prepared = true;
-                write_export_journal(&export_dir, &journal)?;
+                transaction::prepare(&mut journal, index, entry, &frozen, &backup, &export_dir)?;
             }
             Ok(())
         })();
@@ -2189,6 +2001,9 @@ impl WorkspaceBroker {
             journal.error = Some(err.to_string());
             self.rollback_export(&export_dir, &mut journal)?;
             return Err(BrokerError::Io(err));
+        }
+        if let Err(err) = transaction::ready(&mut journal, &export_dir) {
+            return Err(self.quarantine_export(&export_dir, &mut journal, err.to_string()));
         }
         journal.phase = "committing".into();
         if let Err(err) = write_export_journal(&export_dir, &journal) {
@@ -2214,28 +2029,7 @@ impl WorkspaceBroker {
                 break;
             }
 
-            let op = journal.operations[index].clone();
-            let final_path = PathBuf::from(&op.final_path);
-            let execution = match op.op.as_str() {
-                "write" => {
-                    let temp_path = op.temp_path.as_deref().ok_or_else(|| {
-                        BrokerError::Storage(format!(
-                            "journal write operation lacks temp_path: {}",
-                            op.final_path
-                        ))
-                    })?;
-                    fs::rename(temp_path, &final_path).map_err(BrokerError::Io)
-                }
-                "delete" => match fs::remove_file(&final_path) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(BrokerError::Io(e)),
-                },
-                other => Err(BrokerError::Storage(format!(
-                    "unknown export journal operation: {other}"
-                ))),
-            };
-
+            let execution = transaction::commit(&mut journal, index);
             if let Err(err) = execution {
                 commit_error = Some(err);
                 break;
@@ -2243,10 +2037,6 @@ impl WorkspaceBroker {
 
             journal.done_ops.push(index);
             if let Err(err) = write_export_journal(&export_dir, &journal) {
-                commit_error = Some(BrokerError::Io(err));
-                break;
-            }
-            if let Err(err) = fsync_parent(&final_path) {
                 commit_error = Some(BrokerError::Io(err));
                 break;
             }
@@ -2267,7 +2057,7 @@ impl WorkspaceBroker {
         }
 
         // 5. Post-commit verification: re-scan affected files and compare their SHA-256 values.
-        let post_verify_ok = verify_export_journal(&journal);
+        let post_verify_ok = transaction::verify(&mut journal).is_ok();
         #[cfg(test)]
         let post_verify_ok = post_verify_ok && !EXPORT_POST_VERIFY_FAIL.with(|hook| hook.get());
         journal.post_verify_ok = Some(post_verify_ok);
@@ -2281,6 +2071,9 @@ impl WorkspaceBroker {
             return Err(verify_err);
         }
 
+        if let Err(err) = transaction::cleanup(&mut journal) {
+            return Err(self.quarantine_export(&export_dir, &mut journal, err.to_string()));
+        }
         let receipt = journal
             .receipt
             .clone()
@@ -2294,10 +2087,7 @@ impl WorkspaceBroker {
         journal.phase = "committed".into();
         self.finish_export_journal(&export_dir, &journal)?;
         // Backups remain available until both durable completion records exist.
-        let _ = fs::remove_dir_all(&backup_root);
-        for dir in &touched_dirs {
-            let _ = fsync_dir(dir);
-        }
+        fd::Dir::root(&export_dir)?.remove_tree("backup")?;
         Ok(receipt)
     }
 
@@ -2320,8 +2110,8 @@ impl WorkspaceBroker {
         } else {
             CandidateStatus::Frozen
         };
-        let snapshot =
-            serde_json::to_string(&candidate).map_err(|e| BrokerError::Storage(e.to_string()))?;
+        let snapshot = crate::private_paths::to_string(&candidate)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
         let mut conn = SecureSqliteConnection::open(&self.db_path)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
         conn.pragma_update(None, "busy_timeout", 5000)
@@ -2333,8 +2123,8 @@ impl WorkspaceBroker {
             params![if exported { "exported" } else { "frozen" }, snapshot, receipt.candidate_id])
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
         if exported {
-            let json =
-                serde_json::to_string(receipt).map_err(|e| BrokerError::Storage(e.to_string()))?;
+            let json = crate::private_paths::to_string(receipt)
+                .map_err(|e| BrokerError::Storage(e.to_string()))?;
             tx.execute(
                 "INSERT INTO export_receipts (approval_id, candidate_id, workspace_id, receipt_json, exported_at_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(approval_id) DO UPDATE SET receipt_json = excluded.receipt_json",
                 params![receipt.approval_id, receipt.candidate_id, receipt.workspace_id, json, receipt.exported_at_ms])
@@ -2370,8 +2160,8 @@ impl WorkspaceBroker {
             let json: String = row
                 .get(0)
                 .map_err(|e| BrokerError::Storage(e.to_string()))?;
-            let receipt: ExportResult =
-                serde_json::from_str(&json).map_err(|e| BrokerError::Storage(e.to_string()))?;
+            let receipt: ExportResult = crate::private_paths::from_str(&json)
+                .map_err(|e| BrokerError::Storage(e.to_string()))?;
             Ok(Some(receipt))
         } else {
             Ok(None)
@@ -2486,6 +2276,11 @@ mod export_recovery_tests {
         (broker, ws, candidate, host)
     }
 
+    mod hardening {
+        use super::*;
+        include!("broker/hardening_tests.rs");
+    }
+
     #[test]
     fn export_preserves_existing_permissions_and_can_remove_executable_bit() {
         let root = TestDir::new("permissions");
@@ -2574,117 +2369,82 @@ mod export_recovery_tests {
         }
     }
 
-    #[test]
-    fn startup_recovery_rolls_back_prepared_journal() {
-        let root = TestDir::new("startup-recovery");
-        let (broker, ws, _candidate, host) =
-            freeze_single_file_workspace(&root.path, "a.txt", b"original", b"updated");
-        let export_dir = broker.broker_dir.join("exports").join("appr-crash");
-        let backup = export_dir.join("backup").join("a.txt");
-        fs::create_dir_all(backup.parent().unwrap()).unwrap();
-        fs::write(&backup, b"original").unwrap();
-        fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::write(host.join("a.txt"), b"partially committed").unwrap();
-        let stale_temp = host.join(".atomium-export-stale.tmp");
-        fs::write(&stale_temp, b"uncommitted temp bytes").unwrap();
-
-        let journal = ExportJournal {
-            phase: "prepared".into(),
-            export_id: "appr-crash".into(),
-            approval_id: None,
+    fn prepared_export(
+        broker: &WorkspaceBroker,
+        ws: &WorkspaceSnapshot,
+        candidate: &CandidateSnapshot,
+    ) -> (PathBuf, ExportJournal) {
+        let target = Path::new(&ws.source_dir);
+        let dir = broker.broker_dir.join("exports/exp-interrupted");
+        let backup_root = dir.join("backup");
+        fs::create_dir_all(&backup_root).unwrap();
+        let backup = fd::Dir::root(&backup_root).unwrap();
+        let frozen = fd::Dir::root(Path::new(&candidate.frozen_dir)).unwrap();
+        let mut journal = ExportJournal {
+            evidence: Some(
+                transaction::Evidence::plan(&fd::Dir::root(target).unwrap(), candidate, ws)
+                    .unwrap(),
+            ),
+            phase: "preparing".into(),
+            export_id: "exp-interrupted".into(),
+            approval_id: Some("appr-fixture".into()),
             receipt: None,
             workspace_id: ws.workspace_id.clone(),
-            target_dir: host.to_string_lossy().into_owned(),
-            operations: vec![ExportJournalOperation {
-                prepared: true,
-                op: "write".into(),
-                final_path: host.join("a.txt").to_string_lossy().into_owned(),
-                temp_path: Some(stale_temp.to_string_lossy().into_owned()),
-                backup_path: Some(backup.to_string_lossy().into_owned()),
-                expected_sha256: None,
-            }],
-            done_ops: vec![0],
+            target_dir: ws.source_dir.clone(),
+            operations: transaction::operations(candidate, target, &backup_root),
+            done_ops: vec![],
             post_verify_ok: None,
             error: None,
         };
-        write_export_journal(&export_dir, &journal).unwrap();
+        for (i, e) in candidate.diff.entries.iter().enumerate() {
+            transaction::prepare(&mut journal, i, e, &frozen, &backup, &dir).unwrap();
+        }
+        journal.phase = "prepared".into();
+        write_export_journal(&dir, &journal).unwrap();
+        (dir, journal)
+    }
 
-        let inconsistent = broker.recover_interrupted_exports();
-        assert!(inconsistent.is_empty());
-        assert_eq!(fs::read(host.join("a.txt")).unwrap(), b"original");
-        assert!(!stale_temp.exists());
+    #[test]
+    fn startup_recovery_rolls_back_prepared_journal() {
+        let root = TestDir::new("prepared");
+        let (broker, ws, candidate, host) =
+            freeze_single_file_workspace(&root.path, "a", b"original", b"updated");
+        let (dir, j) = prepared_export(&broker, &ws, &candidate);
+        assert!(broker.recover_interrupted_exports().is_empty());
+        assert_eq!(fs::read(host.join("a")).unwrap(), b"original");
+        assert!(!Path::new(j.operations[0].temp_path.as_ref().unwrap()).exists());
         assert_eq!(
-            fs::metadata(host.join("a.txt"))
+            read_export_journal(&dir.join("journal.json"))
                 .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777,
-            0o600
+                .phase,
+            "rolled_back"
         );
-        let recovered = read_export_journal(&export_dir.join("journal.json")).unwrap();
-        assert_eq!(recovered.phase, "rolled_back");
     }
 
     #[test]
     fn startup_recovery_infers_commit_operations_missing_from_done_ops() {
-        let root = TestDir::new("infer-done-ops");
+        let root = TestDir::new("missing-done");
         let host = root.path.join("host");
-        fs::create_dir_all(&host).unwrap();
-        fs::write(host.join("a.txt"), b"original-a").unwrap();
-        fs::write(host.join("b.txt"), b"original-b").unwrap();
+        fs::create_dir(&host).unwrap();
+        for name in ["a", "b"] {
+            fs::write(host.join(name), b"old").unwrap();
+        }
         let broker = open_broker(&root.path);
         let ws = broker.import_and_record(&host, None, None).unwrap();
-
-        let export_dir = broker.broker_dir.join("exports").join("appr-infer-crash");
-        let backup_a = export_dir.join("backup").join("a.txt");
-        let backup_b = export_dir.join("backup").join("b.txt");
-        fs::create_dir_all(backup_a.parent().unwrap()).unwrap();
-        fs::write(&backup_a, b"original-a").unwrap();
-        fs::write(&backup_b, b"original-b").unwrap();
-
-        // Simulate a crash after the write rename and delete unlink completed, but before the
-        // done_ops journal append was fsynced. Recovery must infer both mutations from disk.
-        fs::write(host.join("a.txt"), b"updated-a").unwrap();
-        fs::remove_file(host.join("b.txt")).unwrap();
-        let expected_a = hex::encode(Sha256::digest(b"updated-a"));
-        let missing_temp = host.join(".atomium-export-inferred.tmp");
-        let journal = ExportJournal {
-            phase: "committing".into(),
-            export_id: "appr-infer-crash".into(),
-            approval_id: None,
-            receipt: None,
-            workspace_id: ws.workspace_id.clone(),
-            target_dir: host.to_string_lossy().into_owned(),
-            operations: vec![
-                ExportJournalOperation {
-                    prepared: true,
-                    op: "write".into(),
-                    final_path: host.join("a.txt").to_string_lossy().into_owned(),
-                    temp_path: Some(missing_temp.to_string_lossy().into_owned()),
-                    backup_path: Some(backup_a.to_string_lossy().into_owned()),
-                    expected_sha256: Some(expected_a),
-                },
-                ExportJournalOperation {
-                    prepared: true,
-                    op: "delete".into(),
-                    final_path: host.join("b.txt").to_string_lossy().into_owned(),
-                    temp_path: None,
-                    backup_path: Some(backup_b.to_string_lossy().into_owned()),
-                    expected_sha256: None,
-                },
-            ],
-            done_ops: Vec::new(),
-            post_verify_ok: None,
-            error: None,
-        };
-        write_export_journal(&export_dir, &journal).unwrap();
-
-        let inconsistent = broker.recover_interrupted_exports();
-        assert!(inconsistent.is_empty());
-        assert_eq!(fs::read(host.join("a.txt")).unwrap(), b"original-a");
-        assert_eq!(fs::read(host.join("b.txt")).unwrap(), b"original-b");
-        let recovered = read_export_journal(&export_dir.join("journal.json")).unwrap();
-        assert_eq!(recovered.phase, "rolled_back");
+        fs::write(Path::new(&ws.working_dir).join("a"), b"new").unwrap();
+        fs::remove_file(Path::new(&ws.working_dir).join("b")).unwrap();
+        let candidate = broker
+            .freeze_candidate(&ws.workspace_id, None, None, None)
+            .unwrap()
+            .0;
+        let (dir, mut journal) = prepared_export(&broker, &ws, &candidate);
+        journal.phase = "committing".into();
+        transaction::commit(&mut journal, 0).unwrap();
+        journal.done_ops.push(0);
+        write_export_journal(&dir, &journal).unwrap();
+        transaction::commit(&mut journal, 1).unwrap();
+        assert!(broker.recover_interrupted_exports().is_empty());
+        assert_eq!(host_tree_digest(&host), ws.baseline_digest);
     }
 
     #[test]
@@ -2696,6 +2456,7 @@ mod export_recovery_tests {
         fs::create_dir_all(&export_dir).unwrap();
         let missing_backup = export_dir.join("backup").join("missing.txt");
         let journal = ExportJournal {
+            evidence: None,
             phase: "committing".into(),
             export_id: "appr-bad-rollback".into(),
             approval_id: None,
@@ -2761,9 +2522,9 @@ mod export_recovery_tests {
     }
 
     #[test]
-    fn review_preparing_recovery_skips_unprepared_operations_and_missing_parents() {
+    fn legacy_ambiguous_preparing_journal_keeps_staged_files_in_quarantine() {
         let root = TestDir::new("prepare-partial");
-        let (broker, ws, candidate, host) =
+        let (broker, ws, _candidate, host) =
             freeze_single_file_workspace(&root.path, "a.txt", b"original", b"updated");
         let export_dir = broker.broker_dir.join("exports").join("exp-partial");
         let temp = host.join(".atomium-export-prepared.tmp");
@@ -2789,20 +2550,13 @@ mod export_recovery_tests {
             serde_json::to_vec(&journal).unwrap(),
         )
         .unwrap();
-        assert!(broker.recover_interrupted_exports().is_empty());
+        assert_eq!(broker.recover_interrupted_exports().len(), 1);
         assert!(broker
             .workspace_export_inconsistency(&ws.workspace_id)
             .unwrap()
-            .is_none());
-        assert_eq!(host_tree_digest(&host), candidate.baseline_digest);
-        assert!(!temp.exists());
-        assert!(broker.recover_interrupted_exports().is_empty());
-    }
-
-    #[test]
-    fn review_fsync_missing_parent_is_harmless() {
-        let root = TestDir::new("missing-parent");
-        fsync_parent(&root.path.join("missing/file")).unwrap();
+            .is_some());
+        assert_eq!(fs::read(host.join("a.txt")).unwrap(), b"original");
+        assert_eq!(fs::read(temp).unwrap(), b"staged");
     }
 
     #[test]
@@ -2866,7 +2620,11 @@ mod export_recovery_tests {
                         .borrow_mut()
                         .take()
                         .expect("creation observer enabled");
-                    assert_eq!(counts, [2, usize::from(rollback)]);
+                    assert_eq!(
+                        counts,
+                        [2, 0],
+                        "rollback exchanges the original inode back into place"
+                    );
                 });
                 assert_eq!(
                     fs::metadata(host.join("a.txt"))
@@ -3276,59 +3034,33 @@ mod export_recovery_tests {
     fn review_rolling_back_recovery_resumes_idempotently() {
         let root = TestDir::new("rolling-back");
         let (broker, ws, candidate, host) =
-            freeze_single_file_workspace(&root.path, "a.txt", b"original", b"updated");
-        let export_dir = broker.broker_dir.join("exports/exp-rolling");
-        let backup = export_dir.join("backup/a.txt");
-        fs::create_dir_all(backup.parent().unwrap()).unwrap();
-        fs::write(&backup, b"original").unwrap();
-        fs::write(host.join("a.txt"), b"updated").unwrap();
-        let journal = serde_json::json!({
-            "phase":"rolling_back", "export_id":"exp-rolling", "workspace_id":ws.workspace_id,
-            "target_dir":host, "operations":[{"op":"write", "final_path":host.join("a.txt"),
-                "temp_path":null,"backup_path":backup,"expected_sha256":null,"prepared":true}],
-            "done_ops":[0], "post_verify_ok":false, "error":null
-        });
-        fs::write(
-            export_dir.join("journal.json"),
-            serde_json::to_vec(&journal).unwrap(),
-        )
-        .unwrap();
+            freeze_single_file_workspace(&root.path, "a", b"old", b"new");
+        let (dir, mut journal) = prepared_export(&broker, &ws, &candidate);
+        transaction::commit(&mut journal, 0).unwrap();
+        journal.done_ops.push(0);
+        journal.phase = "rolling_back".into();
+        write_export_journal(&dir, &journal).unwrap();
         assert!(broker.recover_interrupted_exports().is_empty());
-        assert_eq!(host_tree_digest(&host), candidate.baseline_digest);
         assert!(broker.recover_interrupted_exports().is_empty());
+        assert_eq!(host_tree_digest(&host), ws.baseline_digest);
     }
 
     #[test]
     fn review_verifying_recovery_finishes_receipt_and_candidate() {
         let root = TestDir::new("verifying");
-        let (broker, _ws, mut candidate, host) =
+        let (broker, ws, candidate, host) =
             freeze_single_file_workspace(&root.path, "a.txt", b"original", b"updated");
-        let receipt = broker
-            .verify_and_export_candidate(
-                "appr-verify",
-                &candidate.candidate_id,
-                &candidate.candidate_digest,
-                None,
-                None,
-                &host,
-            )
-            .unwrap();
-        let export_dir = fs::read_dir(broker.broker_dir.join("exports"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let path = export_dir.join("journal.json");
-        let mut journal: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        journal["phase"] = "verifying".into();
-        journal["receipt"] = serde_json::to_value(&receipt).unwrap();
-        fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
-        candidate.status = CandidateStatus::Frozen;
-        broker.upsert_candidate(&candidate).unwrap();
-        let conn = SecureSqliteConnection::open(&broker.db_path).unwrap();
-        conn.execute("DELETE FROM export_receipts", []).unwrap();
+        let (dir, mut journal) = prepared_export(&broker, &ws, &candidate);
+        transaction::commit(&mut journal, 0).unwrap();
+        journal.done_ops.push(0);
+        journal.phase = "verifying".into();
+        journal.receipt = Some(export_receipt(
+            &candidate,
+            "appr-fixture",
+            Path::new(&ws.source_dir),
+        ));
+        write_export_journal(&dir, &journal).unwrap();
+        assert_eq!(fs::read(host.join("a.txt")).unwrap(), b"updated");
         assert!(broker.recover_interrupted_exports().is_empty());
         assert_eq!(
             broker
@@ -3340,7 +3072,7 @@ mod export_recovery_tests {
         );
         assert_eq!(
             broker
-                .get_export_receipt("appr-verify")
+                .get_export_receipt("appr-fixture")
                 .unwrap()
                 .unwrap()
                 .post_verify_ok,
@@ -3440,75 +3172,37 @@ mod export_recovery_tests {
         );
     }
     #[test]
-    fn review_verifying_drift_rolls_back_completed_metadata() {
+    fn verifying_drift_preserves_foreign_content_and_backup() {
         let root = TestDir::new("verify-drift");
-        let (broker, _ws, candidate, host) =
-            freeze_single_file_workspace(&root.path, "a.txt", b"original", b"updated");
-        let export_dir = broker.broker_dir.join("exports/exp-drift");
-        let backup = export_dir.join("backup/a.txt");
-        fs::create_dir_all(backup.parent().unwrap()).unwrap();
-        fs::write(&backup, b"original").unwrap();
-        fs::write(host.join("a.txt"), b"corrupted").unwrap();
-        let receipt = export_receipt(&candidate, "appr-drift", &host);
-        broker.save_export_completion(&receipt, true).unwrap();
-        let journal = ExportJournal {
-            phase: "verifying".into(),
-            export_id: "exp-drift".into(),
-            approval_id: Some("appr-drift".into()),
-            receipt: Some(receipt),
-            workspace_id: candidate.workspace_id.clone(),
-            target_dir: host.to_string_lossy().into_owned(),
-            operations: vec![ExportJournalOperation {
-                op: "write".into(),
-                prepared: true,
-                final_path: host.join("a.txt").to_string_lossy().into_owned(),
-                temp_path: None,
-                backup_path: Some(backup.to_string_lossy().into_owned()),
-                expected_sha256: Some(hex::encode(Sha256::digest(b"updated"))),
-            }],
-            done_ops: vec![0],
-            post_verify_ok: None,
-            error: None,
-        };
-        write_export_journal(&export_dir, &journal).unwrap();
-        assert!(broker.recover_interrupted_exports().is_empty());
-        assert_eq!(host_tree_digest(&host), candidate.baseline_digest);
-        assert_eq!(
-            broker
-                .get_candidate(&candidate.candidate_id)
-                .unwrap()
-                .unwrap()
-                .status,
-            CandidateStatus::Frozen
-        );
-        assert!(broker.get_export_receipt("appr-drift").unwrap().is_none());
-        assert!(broker.recover_interrupted_exports().is_empty());
+        let (broker, ws, candidate, host) =
+            freeze_single_file_workspace(&root.path, "a", b"old", b"new");
+        let (dir, mut journal) = prepared_export(&broker, &ws, &candidate);
+        transaction::commit(&mut journal, 0).unwrap();
+        journal.done_ops.push(0);
+        journal.phase = "verifying".into();
+        journal.receipt = Some(export_receipt(
+            &candidate,
+            "appr-fixture",
+            Path::new(&ws.source_dir),
+        ));
+        write_export_journal(&dir, &journal).unwrap();
+        fs::write(host.join("a"), b"other").unwrap();
+        assert_eq!(broker.recover_interrupted_exports().len(), 1);
+        assert_eq!(fs::read(host.join("a")).unwrap(), b"other");
+        assert_eq!(fs::read(dir.join("backup/a")).unwrap(), b"old");
+        assert!(broker.get_export_receipt("appr-fixture").unwrap().is_none());
     }
 
     #[test]
     fn review_verification_rejects_symlink_with_candidate_contents() {
         let root = TestDir::new("verify-symlink");
-        fs::write(root.path.join("outside"), b"updated").unwrap();
-        std::os::unix::fs::symlink(root.path.join("outside"), root.path.join("target")).unwrap();
-        let journal = ExportJournal {
-            phase: "verifying".into(),
-            export_id: "exp-link".into(),
-            approval_id: None,
-            receipt: None,
-            workspace_id: "ws-test".into(),
-            target_dir: root.path.to_string_lossy().into_owned(),
-            operations: vec![ExportJournalOperation {
-                prepared: true,
-                op: "write".into(),
-                final_path: root.path.join("target").to_string_lossy().into_owned(),
-                temp_path: None,
-                backup_path: None,
-                expected_sha256: Some(hex::encode(Sha256::digest(b"updated"))),
-            }],
-            done_ops: vec![0],
-            post_verify_ok: None,
-            error: None,
-        };
-        assert!(!verify_export_journal(&journal));
+        let (broker, ws, candidate, host) =
+            freeze_single_file_workspace(&root.path, "file", b"old", b"new");
+        let (_, mut journal) = prepared_export(&broker, &ws, &candidate);
+        transaction::commit(&mut journal, 0).unwrap();
+        assert!(transaction::verify(&mut journal).is_ok());
+        fs::rename(host.join("file"), root.path.join("fixture")).unwrap();
+        std::os::unix::fs::symlink(root.path.join("fixture"), host.join("file")).unwrap();
+        assert!(transaction::verify(&mut journal).is_err());
     }
 }

@@ -1,3 +1,6 @@
+mod portal;
+pub use portal::*;
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use ts_rs::TS;
@@ -18,6 +21,11 @@ pub struct IdentityProfile {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export)]
 pub enum CredentialSpec {
+    Injected {
+        vault_blob_id: String,
+        upstream_origin: String,
+        inject: InjectionMode,
+    },
     ApiKey {
         vault_secret_id: String,
         model_alias: String,
@@ -34,6 +42,15 @@ pub enum CredentialSpec {
         snapshot_version: i64,
         content_digest: String,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub enum InjectionMode {
+    Bearer,
+    Header { name: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -113,6 +130,9 @@ pub struct ApprovalRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TaskEvent {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub session_id: Option<String>,
     pub seq: i64,
     pub run_id: String,
     pub timestamp_ms: i64,
@@ -142,11 +162,34 @@ pub enum TaskEventPayload {
         approval_id: String,
         approved: bool,
     },
+    PortalRequested {
+        request_id: String,
+        session_id: String,
+        portal: PortalKind,
+        target: UrlTarget,
+        route: PortalRoute,
+        grant_id: Option<String>,
+    },
+    PortalDecided {
+        request_id: String,
+        decision: PortalDecision,
+        decided_by: PortalDecidedBy,
+        opened: bool,
+    },
+    GrantChanged {
+        grant_id: String,
+        session_id: String,
+        change: GrantChange,
+        uses_left: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct RunRecord {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub session_id: Option<String>,
     pub run_id: String,
     pub profile_id: String,
     pub agent_kind: String,
@@ -405,6 +448,12 @@ pub struct CandidateFreezeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct CandidateSnapshot {
+    #[serde(default)]
+    pub crash_consistent_only: bool,
+    #[serde(default)]
+    pub retained_disk_id: Option<String>,
+    #[serde(default)]
+    pub source_disk_sha256: Option<String>,
     pub candidate_id: String,
     pub workspace_id: String,
     pub run_id: Option<String>,
@@ -418,6 +467,30 @@ pub struct CandidateSnapshot {
     pub files: Vec<SnapshotFileEntry>,
     pub diff: CandidateDiffSummary,
     pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct RetainedDiskRequest {
+    pub retained_disk_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RetainedDisk {
+    pub retained_disk_id: String,
+    pub run_id: String,
+    pub workspace_id: Option<String>,
+    pub baseline_digest: Option<String>,
+    #[ts(type = "number")]
+    pub logical_bytes: u64,
+    #[ts(type = "number | null")]
+    pub retained_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub expires_at_ms: Option<i64>,
+    pub cleanup_unverified: bool,
+    pub extracting: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -505,6 +578,8 @@ mod tests {
         CandidateDiffSummary::export_all().unwrap();
         CandidateStatus::export_all().unwrap();
         CandidateFreezeRequest::export_all().unwrap();
+        RetainedDisk::export_all().unwrap();
+        RetainedDiskRequest::export_all().unwrap();
         CandidateSnapshot::export_all().unwrap();
         ApprovalCreateRequest::export_all().unwrap();
         ApprovalResolveRequest::export_all().unwrap();

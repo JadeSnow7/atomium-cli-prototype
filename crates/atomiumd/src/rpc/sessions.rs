@@ -1,5 +1,5 @@
 use anyhow::Result;
-use atomium_protocol::{RunCancelRequest, RunRecord, RunStartRequest};
+use atomium_protocol::{RunCancelRequest, RunRecord, RunStartRequest, TaskStatus};
 use std::sync::Arc;
 
 use crate::session_engine;
@@ -19,8 +19,14 @@ pub(crate) fn handle_runs_list(state: &DaemonState) -> Result<Vec<RunRecord>> {
         .lock()
         .expect("panic cleanup memory poisoned");
     for record in &mut records {
-        if let Some((overlay, _)) = pending.get(&record.run_id) {
-            *record = overlay.clone();
+        if state
+            .l3
+            .get(&record.run_id)
+            .is_some_and(|vm| vm.quarantined())
+        {
+            *record = pending_finalization(record);
+        } else if let Some((overlay, _)) = pending.get(&record.run_id) {
+            *record = pending_finalization(overlay);
         }
     }
     Ok(records)
@@ -36,13 +42,29 @@ pub(crate) fn handle_runs_get(
         .expect("panic cleanup memory poisoned")
         .get(run_id)
     {
-        return Ok(record.clone());
+        return Ok(pending_finalization(record));
     }
     state
         .runs
         .get(run_id)
+        .map(|record| {
+            record.map(|r| {
+                if state.l3.get(run_id).is_some_and(|vm| vm.quarantined()) {
+                    pending_finalization(&r)
+                } else {
+                    r
+                }
+            })
+        })
         .map_err(|e| (-32000, e.to_string()))?
         .ok_or_else(|| (-32004, format!("run_id not found: {run_id}")))
+}
+
+fn pending_finalization(record: &RunRecord) -> RunRecord {
+    let mut record = record.clone();
+    record.status = TaskStatus::CleanupUnverified;
+    record.cleanup_verified = false;
+    record
 }
 
 pub(crate) async fn handle_runs_cancel(

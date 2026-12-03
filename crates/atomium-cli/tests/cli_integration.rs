@@ -21,7 +21,22 @@ struct TempDirGuard {
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        let short = &prefix[..prefix.len().min(6)];
+        let name = format!("{short}-{:x}-{id}", std::process::id());
+        let env_tmp = std::env::temp_dir();
+        let canon = std::fs::canonicalize(&env_tmp).unwrap_or_else(|_| env_tmp.clone());
+        let base = if canon
+            .join(&name)
+            .join("runs/p/000000000000.s")
+            .as_os_str()
+            .len()
+            <= 103
+        {
+            env_tmp
+        } else {
+            PathBuf::from("/tmp")
+        };
+        let dir = base.join(name);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self { path: dir }
     }
@@ -243,7 +258,10 @@ fn doctor_emits_capabilities_and_evidence_on_macos() {
     let ev_raw = std::fs::read(out_dir.join("evidence.json")).expect("read evidence.json");
     let evidences: Vec<ProbeEvidence> =
         serde_json::from_slice(&ev_raw).expect("parse Vec<ProbeEvidence>");
-    assert_eq!(evidences.len(), 7);
+    assert_eq!(
+        evidences.len(),
+        atomium_runtime::probes::MANDATORY_PROBE_IDS.len()
+    );
     assert!(evidences
         .iter()
         .all(|e| e.mandatory == Some(true) && e.evidence_at_ms.is_some()));

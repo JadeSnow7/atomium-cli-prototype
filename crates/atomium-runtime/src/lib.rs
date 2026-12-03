@@ -1,3 +1,5 @@
+pub mod l3;
+pub use l3::{BackendConfig, L3VmConfig};
 pub mod backend;
 pub mod dev_unsandboxed;
 pub mod linux_stub;
@@ -6,14 +8,15 @@ pub mod probes;
 pub mod process;
 
 pub use backend::{
-    PreparedCommand, PreparedRunEnvironment, RuntimeBackend, RuntimeSpawnSpec, SpawnedProcess,
+    PreparedCommand, PreparedRunEnvironment, RuntimeBackend, RuntimeSpawnSpec, SandboxInstance,
+    SpawnedProcess,
 };
 pub use dev_unsandboxed::UnsandboxedDevBackend;
 pub use linux_stub::LinuxContainerStubBackend;
 pub use macos_seatbelt::{
     build_seatbelt_command, build_seatbelt_command_with_extra_read_paths, render_sbpl,
     render_sbpl_with_extra_read_paths, run_in_seatbelt, KeychainPolicy, MacOsSeatbeltBackend,
-    SeatbeltConfig,
+    PortalPolicy, SeatbeltConfig,
 };
 pub use process::{
     kill_orphaned_process_group_sync, process_group_alive, terminate_child_process_group,
@@ -44,6 +47,7 @@ mod tests {
             run_tmp_dir: PathBuf::from("/tmp/tmp"),
             run_cache_dir: PathBuf::from("/tmp/cache"),
             allowed_proxy_port: Some(43210),
+            portal: None,
             keychain_policy: KeychainPolicy::Deny,
             timezone: Some("UTC".into()),
             lang: Some("en_US.UTF-8".into()),

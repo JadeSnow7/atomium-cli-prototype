@@ -58,7 +58,7 @@ flowchart TB
     end
 
     subgraph Sandboxes["隔离执行域 (RuntimeBackend 多档位)"]
-        PortalChan["每会话专属门户通道: runs/<id>/portal.sock (L1) / virtio-vsock (L3, L2)"]
+        PortalChan["每会话专属门户通道: runs/p/12hex.s (L1) / virtio-vsock (L3, L2)"]
         L1["L1 CLI Box (Phase 1 主力): macOS Seatbelt + LaunchAgent + PTY"]
         L3["L3 Linux 容器 Box (Phase 2 扩展): 轻量 Linux VM + OCI 容器 + VirtioFS"]
         L2["L2 macOS VM Box (高阶兜底 ≤2台): Virtualization.framework"]
@@ -204,10 +204,10 @@ enum OutboundMode {
 由于 Phase 1 的 L1 免 `sudo` 与宿主运行在同一系统 UID 下，`atomiumd.sock` 的文件权限 `0600` 与 `getpeereid()` 均无法单独区分“宿主机可信面板”与“L1 沙箱内的 Agent 进程”。因此，双 Socket 架构必须同时通过 Seatbelt 路径隔离与服务端句柄绑定来强制执行，并将以下 **5 条列为门户上线前的自动化必测条件**：
 
 1. **沙箱直连控制面被拒**：守护进程发布控制 socket 后，在 L1 Seatbelt 内尝试连接其配置路径和规范化路径，并按需补测 `/var` 或 `/tmp` 别名。每条路径先通过宿主侧连接确认可达，沙箱侧须返回 `EPERM` 或 `EACCES`，结果以 `target = "control_socket"` 留证。启动请求等待该轮探针，探针期间只读控制面仍可用。离线 `atomium doctor --emit-evidence <dir>` 只连接自建的金丝雀 listener，证据标为 `target = "canary"`。
-2. **最小门户可见性**：L1 进程只能看到并连接守护进程放入其私有运行目录的专属门户入口 `runs_dir/<session_id>/portal.sock`（L3/L2 对应各自独立的 `virtio-vsock` 连接实例）。
+2. **最小门户可见性**：L1 进程只能看到并连接守护进程分配的专属门户入口 `<runs_dir>/p/<12hex>.s`（L3/L2 对应各自独立的 `virtio-vsock` 连接实例）。Seatbelt 放行本会话 socket 的精确路径和父目录元数据。daemon 核验父目录属主与 `0700` 权限，直接绑定不存在的目标并设为 `0600`，关闭后按设备号与 inode 核对再删除。
 3. **服务端静态绑定会话身份**：守护进程在对应会话的专属 `portal.sock` listener 上收到连接时，直接将该连接绑定至服务端已知的 `session_id` 与授权集合，**绝不采信请求载荷中自报的 `box_id` 或 `session_id`**。
 4. **门户分发器物理裁剪控制面方法**：门户监听端挂载独立的只读/请求型方法表（仅响应 `portals.invoke` 等门户调用），在代码路由层物理不含 `grants.create`、`approvals.resolve`、`portals.decide`、`upstreams.*` 等任何提权或裁决方法。
-5. **存量连接即时撤销**：当用户撤销某项 `Grant` 或终止会话时，已建立的门户长连接上后续到达的任何调用都必须立即被拒绝。
+5. **存量连接即时撤销**：撤销 `Allow` 后，命中该撤销记录的调用返回 `grant_revoked`，连接仍可处理其他目标。终止会话或熔断会关闭门户连接和监听器。
 
 ### 5.2 插件设计的五条安全铁律
 

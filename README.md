@@ -4,7 +4,7 @@
 
 - 产品方向与决策记录：[docs/product-spec.md](docs/product-spec.md)
 - 系统架构与验收设计：[docs/architecture-design.md](docs/architecture-design.md)
-- 控制协议（v1.2 已实现，v2 规划草案随阶段演进）：[docs/protocol-v2.md](docs/protocol-v2.md)
+- 控制协议（v1.3 已实现，v2 规划草案随阶段演进）：[docs/protocol-v2.md](docs/protocol-v2.md)
 - 当前挑战与方向讨论：[docs/project-challenges-and-directions.md](docs/project-challenges-and-directions.md)
 - 开发状态与验收基线：[DEVELOPMENT-STATUS.md](DEVELOPMENT-STATUS.md)
 - 订阅管理快速上手：[docs/subscription-quickstart.md](docs/subscription-quickstart.md)
@@ -37,7 +37,7 @@ pnpm run daemon:dev
 | `crates/atomium-core` | SQLite WAL 多资源租约、事件游标日志、AES-256-GCM Vault、Profile/Run/Approval 存储、Workspace Broker |
 | `crates/atomium-runtime` | `RuntimeBackend` 抽象、macOS Seatbelt SBPL 渲染与探针、Linux stub（后续扩展生命周期接口与 L3 Linux 容器后端） |
 | `crates/atomium-gateway` | 每次运行独立的 fail-closed 出网代理（Phase 1 演进为独立于宿主代理的链式网关与固定源站凭据反代） |
-| `crates/atomiumd` | JSON-RPC 2.0 守护进程（`subscriptions.*` / `runs.*` / `events.*` / `workspaces.*` / `candidates.*` / `approvals.*`） |
+| `crates/atomiumd` | JSON-RPC 2.0 守护进程（`daemon.*` / `privacy.*` / `subscriptions.*` / `runs.*` / `events.*` / `workspaces.*` / `candidates.*` / `approvals.*`） |
 | `crates/atomium-cli` | 瘦 CLI（`doctor` / `probe` / `daemon` / `profile` / `subscription` / `run` / `workspace` / `candidate` / `approval`） |
 | `native-helpers/` | 极薄 Swift 原生桥接工具：`macos-browser-host` 与 S1 归档原型 `macos-box-host`（后续按需承载容器启动、单窗口插件与 Touch ID） |
 | `packages/protocol-types` | 自动生成的 TS 绑定（不要手改 `src/generated/`） |
@@ -47,9 +47,9 @@ pnpm run daemon:dev
 | `apps/mobile` | Expo 远程签名审批控制端骨架 |
 | `legacy/` | 已归档的 Node CLI 原型、验收脚本和 replay 走查材料，不再演进 |
 
-## 安全边界（当前 v1.2 实现 vs Phase 1 演进）
+## 安全边界（当前 v1.3 实现 vs Phase 1 演进）
 
 - **运行隔离由守护进程决定**：macOS 上强制使用同 UID Seatbelt（`(deny default)`），其他平台在隔离后端落地前默认拒绝运行（`-32003`）；仅设置 `ATOMIUM_DEV_UNSANDBOXED=1` 启动的开发守护进程例外，且每次运行发出警告事件。
 - **文件边界**：运行只能挂载 Broker 导入的工作区副本（`workspace_id`），RPC 不接受除 `workspaces.import.source_dir` 以外的任意宿主路径。
 - **凭据与脱敏**：凭据封存在 `EncryptedVault` 中；事件、持久化记录和日志对已知凭据片段与常见 Token 形态执行脱敏。
-- **当前已知差距（详见 `docs/product-spec.md` §6 与 `docs/architecture-design.md`）**：当前同 UID 下宿主系统用户名本机可见；未作为独立用户态 `LaunchAgent` 运行时会继承启动终端的 `responsible_pid` TCC 授权；IOKit 硬件序列号拦截、防 DNS Rebinding 受控直连、专用多跳代理链、交互式 PTY 与每会话专属 `portal.sock` 在 Phase 1 落地。
+- **当前已补齐与已知差距（详见 `docs/product-spec.md` §6 与 `docs/architecture-design.md`）**：PR 1.1a（#8）已落地 IOKit 硬件标识拦截、7 项启动前强探针与策略装载预检、`daemon.panic` 5 秒熔断锁存、DB+socket 双实例锁及用户态 `LaunchAgent` plist 生成器（实机 `LaunchAgent` TCC 对照待 Owner A3 验收）；当前同 UID 下宿主系统用户名本机可见，防 DNS Rebinding 受控直连、专用多跳代理链、Base URL 反代、每会话专属 `portal.sock`（PR 1.1b）与交互式 PTY（PR 1.1c）在 Phase 1 后续 PR 落地。

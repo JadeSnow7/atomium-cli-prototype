@@ -1,5 +1,6 @@
 [package]
 name = "atomium-cli"
+default-run = "atomium-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,3 +22,7 @@ atomiumd = { path = "../atomiumd" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7.0"
+
+[[bin]]
+name = "atomium-portal"
+path = "src/portal_main.rs"

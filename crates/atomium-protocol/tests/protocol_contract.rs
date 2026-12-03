@@ -235,6 +235,7 @@ fn approval_request_and_task_event_all_payload_variants() {
 
     for (idx, (payload, expected_type)) in cases.into_iter().enumerate() {
         let event = TaskEvent {
+            session_id: None,
             seq: (idx + 1) as i64,
             run_id: "run-42".into(),
             timestamp_ms: 1_700_000_000_000 + idx as i64,
@@ -364,6 +365,7 @@ fn capabilities_report_and_probe_evidence_roundtrip() {
 #[test]
 fn run_and_subscription_rpc_types_roundtrip() {
     let rec = RunRecord {
+        session_id: None,
         run_id: "run-123".into(),
         profile_id: "acct_a".into(),
         agent_kind: "antigravity".into(),
@@ -486,6 +488,9 @@ fn broker_and_approval_m3_types_roundtrip() {
     assert_json_roundtrip(&freeze);
 
     let cand = CandidateSnapshot {
+        crash_consistent_only: false,
+        retained_disk_id: None,
+        source_disk_sha256: None,
         candidate_id: "cand-1".into(),
         workspace_id: "ws-1".into(),
         run_id: Some("run-1".into()),
@@ -517,6 +522,20 @@ fn broker_and_approval_m3_types_roundtrip() {
         created_at_ms: 1001,
     };
     let v_cand = assert_json_roundtrip(&cand);
+    let mut legacy = v_cand.clone();
+    for key in [
+        "crash_consistent_only",
+        "retained_disk_id",
+        "source_disk_sha256",
+    ] {
+        legacy.as_object_mut().unwrap().remove(key);
+    }
+    let restored: CandidateSnapshot = serde_json::from_value(legacy).unwrap();
+    assert!(
+        !restored.crash_consistent_only
+            && restored.retained_disk_id.is_none()
+            && restored.source_disk_sha256.is_none()
+    );
     assert_eq!(v_cand["status"], "frozen");
     assert_eq!(v_cand["diff"]["entries"][0]["kind"], "modified");
 
@@ -588,4 +607,16 @@ fn control_plane_requests_reject_unknown_fields_and_old_evidence_defaults() {
     })).unwrap();
     assert_eq!(evidence.mandatory, None);
     assert_eq!(evidence.evidence_at_ms, None);
+}
+
+#[test]
+fn injected_profile_roundtrips_without_secret_material() {
+    for inject in [
+        serde_json::json!({"kind":"bearer"}),
+        serde_json::json!({"kind":"header","name":"x-api-key"}),
+    ] {
+        let wire = serde_json::json!({"kind":"injected","vault_blob_id":"fixture-ref","upstream_origin":"https://api.example.test","inject":inject});
+        let spec: CredentialSpec = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(spec).unwrap(), wire);
+    }
 }

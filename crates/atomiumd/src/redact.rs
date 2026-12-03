@@ -9,25 +9,25 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 use crate::state::DaemonState;
 
-const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
 const TRUNCATED_CHILD_LINE: &str = "[atomium] log line truncated after 8192 bytes";
 pub(crate) const MAX_LOG_STREAM_BYTES: usize = 1024 * 1024;
 
-fn collect_secret_fragments(value: &serde_json::Value, out: &mut Vec<String>) {
+fn collect_secret_fragments(value: &serde_json::Value, out: &mut Vec<String>, minimum: usize) {
     match value {
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_secret_fragments(item, out);
+                collect_secret_fragments(item, out, minimum);
             }
         }
         serde_json::Value::Object(map) => {
             for (key, item) in map {
                 if atomium_core::credential_key_is_sensitive(key) {
-                    if let Some(secret) = item.as_str().filter(|secret| secret.len() >= 16) {
+                    if let Some(secret) = item.as_str().filter(|secret| secret.len() >= minimum) {
                         out.push(secret.to_owned());
                     }
                 }
-                collect_secret_fragments(item, out);
+                collect_secret_fragments(item, out, minimum);
             }
         }
         _ => {}
@@ -56,7 +56,7 @@ fn base64_candidate_pattern() -> &'static regex::Regex {
     })
 }
 
-fn shannon_entropy_bits_per_byte(text: &str) -> f64 {
+pub(crate) fn shannon_entropy_bits_per_byte(text: &str) -> f64 {
     let mut counts = [0usize; 256];
     for byte in text.as_bytes() {
         counts[*byte as usize] += 1;
@@ -72,12 +72,83 @@ fn shannon_entropy_bits_per_byte(text: &str) -> f64 {
         .sum()
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SecretRedactor {
     fragments: Vec<String>,
+    known_credentials: std::collections::HashSet<Vec<u8>>,
+}
+
+/// Only salted digests and lengths cross a daemon restart. The eight-byte prefix
+/// index avoids hashing a token-sized window at every byte for large OAuth blobs.
+#[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CredentialFingerprint {
+    prefix: [u8; 32],
+    length: usize,
+    full: [u8; 32],
+}
+pub(crate) struct RetainedGuard {
+    seed: sha2::Sha256,
+    prefixes: std::collections::BTreeMap<[u8; 32], Vec<CredentialFingerprint>>,
+}
+impl RetainedGuard {
+    pub fn new(run: &str, stored: Vec<CredentialFingerprint>, live: &SecretRedactor) -> Self {
+        use sha2::Digest;
+        let known = live.fingerprints(run);
+        let mut prefixes = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for fingerprint in stored {
+            if !known.contains(&fingerprint) {
+                prefixes
+                    .entry(fingerprint.prefix)
+                    .or_default()
+                    .push(fingerprint);
+            }
+        }
+        Self {
+            seed: sha2::Sha256::new().chain_update(run.as_bytes()),
+            prefixes,
+        }
+    }
+    pub fn rejects(&self, bytes: &[u8], cancelled: impl Fn() -> bool) -> bool {
+        use sha2::Digest;
+        if self.prefixes.is_empty() {
+            return false;
+        }
+        for (offset, prefix) in bytes.windows(8).enumerate() {
+            if offset % 1024 == 0 && cancelled() {
+                return true;
+            }
+            let index: [u8; 32] = self.seed.clone().chain_update(prefix).finalize().into();
+            if self.prefixes.get(&index).is_some_and(|matches| {
+                matches.iter().any(|f| {
+                    bytes[offset..].get(..f.length).is_some_and(|value| {
+                        self.seed.clone().chain_update(value).finalize()[..] == f.full
+                    })
+                })
+            }) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl SecretRedactor {
+    pub fn fingerprints(&self, run: &str) -> std::collections::BTreeSet<CredentialFingerprint> {
+        use sha2::Digest;
+        let salt = sha2::Sha256::new().chain_update(run.as_bytes());
+        self.known_credentials
+            .iter()
+            .map(|v| CredentialFingerprint {
+                prefix: salt.clone().chain_update(&v[..8]).finalize().into(),
+                length: v.len(),
+                full: salt.clone().chain_update(v).finalize().into(),
+            })
+            .collect()
+    }
+    pub fn same_credentials(&self, other: &Self) -> bool {
+        self.known_credentials == other.known_credentials
+    }
+
     pub(crate) fn from_secret_bytes(bytes: &[u8]) -> Self {
         let mut redactor = Self::default();
         redactor.add_secret_bytes(bytes);
@@ -85,13 +156,14 @@ impl SecretRedactor {
     }
 
     pub(crate) fn add_secret_bytes(&mut self, bytes: &[u8]) {
+        self.add_known_credential(bytes);
         let mut new_fragments = Vec::new();
         if let Ok(text) = std::str::from_utf8(bytes) {
             if text.len() >= 16 {
                 new_fragments.push(text.to_string());
             }
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(text) {
-                collect_secret_fragments(&json, &mut new_fragments);
+                collect_secret_fragments(&json, &mut new_fragments, 16);
             }
         }
         // Redact common base64 carrying forms as credential material too, not only literal plaintext.
@@ -105,6 +177,43 @@ impl SecretRedactor {
             right.len().cmp(&left.len()).then_with(|| left.cmp(right))
         });
         self.fragments.dedup();
+    }
+
+    pub(crate) fn add_known_credential(&mut self, bytes: &[u8]) {
+        if bytes.len() < 8 {
+            return;
+        }
+        let mut values = vec![bytes.to_vec()];
+        if let Ok(value) = serde_json::from_slice(bytes) {
+            let mut fragments = Vec::new();
+            collect_secret_fragments(&value, &mut fragments, 8);
+            values.extend(fragments.into_iter().map(String::into_bytes));
+        }
+        for value in values {
+            for engine in [
+                &base64::engine::general_purpose::STANDARD,
+                &base64::engine::general_purpose::STANDARD_NO_PAD,
+                &base64::engine::general_purpose::URL_SAFE,
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            ] {
+                self.known_credentials
+                    .insert(engine.encode(&value).into_bytes());
+            }
+            self.known_credentials.insert(value);
+        }
+    }
+
+    pub(crate) fn extend_known_credentials(&mut self, other: &Self) {
+        self.known_credentials
+            .extend(other.known_credentials.iter().cloned());
+    }
+
+    pub(crate) fn contains_known_credential(&self, value: &[u8]) -> bool {
+        self.known_credentials.iter().any(|credential| {
+            value
+                .windows(credential.len())
+                .any(|window| window == credential)
+        })
     }
 
     pub(crate) fn redact(&self, line: &str) -> String {
@@ -238,7 +347,9 @@ impl RunLogRedactor {
             meta.ctime_nsec(),
         );
         if self.projection_stamp != Some(stamp) {
-            if let Some(bytes) = read_projected_oauth_file_confined(run_home, relative_path)? {
+            let bytes = read_projected_oauth_file_confined(run_home, relative_path)?
+                .ok_or_else(|| anyhow::anyhow!("credential projection unavailable"))?;
+            {
                 let value = serde_json::from_slice(&bytes)?;
                 if atomium_core::validate_credential_secret_lengths(&value).is_err() {
                     // A later valid projection cannot prove the child forgot the rejected value.

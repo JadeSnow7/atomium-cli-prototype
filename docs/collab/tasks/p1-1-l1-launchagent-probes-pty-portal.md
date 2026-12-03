@@ -1,6 +1,6 @@
 # 任务 P1.1：L1 用户态 LaunchAgent、边界强探针、交互式 PTY 与每会话 `portal.sock`
 
-> 状态：**R2 可执行定稿 r5（Owner 已拍板 O-1～O-4、O-6 与 O-8；E1–E4 原生夹具实验已完成；PR 1.1a 开工条件已全部满足）**
+> 状态：**PR 1.1a（#8）已于 `93b6b09` 合入 `main @ 3431436`；PR 1.1b 阻断修复已通过本地门禁，等待本版本 R2 复核。E5-a 与 RA-6 证据登记按下文 Owner A2 授权后移**
 > 修订记录：r1 草案（`2e67aa1`）→ r2（Claude 技术负责人修订）：细化三个 PR 的边界与协议骨架，补齐 `url.open` 首期白名单方案、R2 拒绝验收、E1–E5 的通过/失败判据与工程约束，并把 A1 取舍与 Owner 决策分开列出 → r3（2026-11-27，Owner 拍板 O-1～O-4 并合入 Gemini 独立核查 4 项加固）：改用原子 `O_CLOEXEC` PTY 创建防跨会话 fd 泄露；缩短 portal socket 为 `<runs_dir>/p/<12位hex>.s` 兼容 32 字符用户名；收紧 `redirect_uri`/`scope` 固定与 `query_preview` 非公开键名脱敏；明确 `p/` 仅 `file-read-metadata` 与 `open` shim 拒绝非 URL 参数 → r4（2026-11-27，Claude 按 A1 裁决 Codex 在 `db82f2d` 提出的全部开工前偏差，并记录 Owner A2 批准的 O-8）：RA-1 预检前移与 live/离线探针分离（E-16、E-17）；熔断串行化、5 秒端到端口径、幂等比较规则与 DB+socket 双锁（E-18～E-20）；E5 去 Seatbelt/TCC 混杂（E-21）；门户授权线性化与 RB-5 / 协议 §8 统一（E-22、E-23）；URL 原始预检、高熵脱敏、无覆盖发布与 `BROWSER`/`default-run`（E-24～E-26）；`url.open` argv 凭据守卫（O-8、RB-6b）；严格扁平 DTO、PTY 与 `setsid` 解耦、RC-1/RC-4/F-p 口径（E-27～E-29）；文档同步清单（附录 G）→ r5（2026-11-27，Claude 按 A1 吸纳 Gemini r4 复核与 Codex r4 复核及 E1–E4 实测（`40bd539`、`1ab8620`）的待确认项，并记录 Owner A2 批准的 O-6）：O-6 落为既定剩余限制（RC-1、§5、附录 G）；RA-5/C.2 精确白名单优先、1.1a 熔断快拒与预检竞态、锁文件不 unlink、日志排空计入 5 秒、live 探针配置路径与规范路径分测（E-30、E-31）；B.2 撤销墓碑只针对 `Allow`、`opener_gate` 与 panic 锁存的唯一线性化点、O-8 覆盖 8–15 字节并在守卫前 `refresh`、shim 在双锁后重建（E-32～E-34）；LaunchAgent 路径预算按 E4 修正为 73/97 字节；SBPL 信号规则改为 `(target same-sandbox)`，并固定跨 PR 锁序 `spawn_gate → opener_gate → spawn_fd_lock`（E-35、E-36）。
 
 **风险档位**：R2　　**授权等级**：A1（增量协议与局部设计，见附录 E）＋ A2（O-1～O-3、O-6、O-8 已获 Owner 批准；O-5 经 E2 未触发；O-7 仅在 E5 触发时决定）＋ **含 A3 前置/实测项**（O-4：LaunchAgent 加载与 TCC 对照实测，Owner 已确认亲自执行）
@@ -196,9 +196,9 @@
 ### 3. 基线
 
 - **起草基线**：`5aa78a3665b2935ad738db460e3b10accc0c86ae`（P1.0，`RuntimeBackend` 生命周期下沉与 `atomiumd` 模块拆分）。本任务卡 r1 位于 `2e67aa1`，r3 位于 `abb8ca8`，Codex 可行性确认与偏差申请位于 `db82f2d`，都在 `feat/p1-1-l1-session-portal` 分支上。
-- **集成基线现状**（2026-11-27 已刷新）：
-  - PR #5（文档与协作基线 `1a76c45`，合入提交 `cb8a4482e47c1dcfad20c74cf8b8935fc3055977`）与 PR #7（接替因删旧底座自动关闭的 PR #6，含 `5aa78a3665b2935ad738db460e3b10accc0c86ae`，8/8 CI Gate 与 GitHub Codex review 通过，合入提交 `b8b8606ba929bbe266a6e3823756be0ceb86a6dc`）均已合入 `main`。当前 `main` = `origin/main` = `b8b8606ba929bbe266a6e3823756be0ceb86a6dc`。
-  - **开工基线规则**：本分支已 rebase 至 `main` 合入提交 **`b8b8606ba929bbe266a6e3823756be0ceb86a6dc`**。E1–E4 最小实验与 PR 1.1a 的实现提交均基于此基线。
+- **集成基线现状**（2026-11-28 已刷新）：
+  - PR #5（合入提交 `cb8a4482e47c1dcfad20c74cf8b8935fc3055977`）、PR #7（合入提交 `b8b8606ba929bbe266a6e3823756be0ceb86a6dc`）与 **PR #8 / PR 1.1a**（源头提交 `93b6b09514df9ad4f72c83f939305a93b9bf07ca`，8/8 GitHub Actions CI Gate 与 `chatgpt-codex-connector` 0 findings 通过，Claude + Gemini 双签字，合入提交 `34314360abda4f9c32e65ea27e8487076a291a59`）均已合入 `main`。
+  - **开工基线规则**：E1–E4 与 PR 1.1a 基于 `b8b8606` 完成；**PR 1.1b 基于 `main` 合入提交 `34314360abda4f9c32e65ea27e8487076a291a59` 在独立 worktree（分支 `feat/p1-1b-portal-url-open`）开展**。
 - **依据的规格与 ADR**：
   - [docs/product-spec.md](../../product-spec.md) §2（红线）、§3、§6（隐私口径）、§7（`url.open`：“登录白名单域名允许，其余询问”）、§11、§12
   - [docs/architecture-design.md](../../architecture-design.md) §3.2、§3.4、§5.1（五项必测）、§5.2（五条铁律）、§7（P1.1）
@@ -233,17 +233,45 @@
 - E-31 使用真实 daemon 复验 `/var/folders`、`/tmp` 下的配置路径及规范路径四种组合，规范配置补测反向别名。十条控制 socket 记录及四条自建金丝雀记录的宿主连接全部成功，Box 全部返回 `EPERM=1`。live 报告记录控制 socket 与金丝雀。四种组合共通过十二个双锁冲突检查，原实例可达，异库冲突未创建第二个 DB。两类路径各验证一次实例退出后的并发启动，均仅一个竞争实例存活，两把锁的 inode 不变。摘要见 `out/p1-1a-validation/r2/{live,double-lock}.json`。
 - daemon 自动生成七项均通过的启动缓存。指定 IOKit 复测仅刷新该项证据，全量缓存时间及其他项保持原值，未知 ID 返回 `-32602`。矩阵 11 项，终端 TCC、用户名及 ComputerName 为 `host_visible`，时区与语言为 `default_only`。LaunchAgent TCC 的 `unverified` 由单元测试覆盖。摘要见 `out/p1-1a-validation/r2/probe-cache.json`。
 - 两个并发请求熔断八个忽略 `SIGTERM` 的运行。正常数据库端到端分别为 2049.50 ms（处理 8 个）与 2049.64 ms（处理 0 个），锁存写入成功，重启保留，可用 `panic_clear` 解除。持 SQLite 写锁时分别为 2890.28 ms 与 3298.13 ms，均如实返回 `latch_persisted=false`。处理八个运行的请求全部标记为 `CleanupUnverified`，运行读回一致。解锁后，每个运行恰好一条终止审计且租约全部释放。独立的 SQLite 锁延迟回归也验证了 RPC 在 5 秒内返回。摘要见 `out/p1-1a-validation/r2/{panic-busy-false,panic-busy-true}.json`。
+  - **PR 1.1a 终审补修实测参数回填（`93b6b09`）**：为消除 CI 慢盘下 8 并发熔断 SQLite 抢锁与 `-wal`/`-shm` 权限硬化 `NotFound` TOCTOU，引入叶锁 `panic_finalize_gate` 串行化入库提交（队列等待预算 `1500 ms`、单次事务 `busy_timeout = 400 ms` ≤ 500 ms、遇外部写锁冷却 `200 ms` 让同波运行快速降级、`retry_cleanup` 首轮退避 `150 ms`）。说明：E-19 的「多个运行之间并发处理」覆盖进程组终止、管道排空与目录清理阶段；最后入库提交通过该叶锁串行化以防 8 路并发写入耗尽 `400 ms` 预算。`93b6b09` 本地全工作区 `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && TMPDIR=/tmp cargo test --workspace` 全数 **263** 项 Rust 测试通过（含新增 `concurrent_wal_open_close_does_not_fail_harden_toctou` 与 `eight_runs_with_busy_database_stay_within_five_seconds_and_recover`）。
 - stdout/stderr 持续写入且后代继承写句柄时，熔断端到端为 2024.33 ms，产生一条日志截断及一条终止审计。清理全部通过，日志和审计的合成凭据金丝雀零命中。摘要见 `out/p1-1a-validation/r2/panic-pipes.json`。
-- E5-a LaunchAgent 与 TCC 对照（A3，Owner 执行，在 1.1a 之后）→ `<pending>`；E5-b `url.open` 拉起浏览器（A3，在 1.1b 之后）→ `<pending>`
-- CI Gate 运行链接：`<pending>`
+- E5-a LaunchAgent 与 TCC 对照按 2026-11-30 A2 授权留待独立补证卡。E5-b 真实浏览器唤起单列 [A3]，待 Owner 实测。
+- PR 1.1a（#8，`93b6b09`）CI Gate 运行链接（8/8 全部通过）：https://github.com/JadeSnow7/atomium-cli-prototype/actions/runs/46013618792/job/140556569848 ；PR 1.1b CI Gate 运行链接：`<pending>`
+
+
+#### PR 1.1b 首轮本地实现验证（历史记录）
+
+- macOS 26.7.3（`25G342`，arm64）原生环境。完整门禁退出 0，耗时 **56.80 s**。Rust 301 项、TS/JS 54 项、Python 21 项、Shell 检查 9 项、跨层 E2E 1 项均通过。协议同步额外导出 76 项绑定，零漂移。
+- 离线 doctor 退出 0，**10/10** 必选探针通过，耗时 **4.56 s**。本会话金丝雀可连，外会话与符号链接金丝雀连接均返回 `EPERM=1`。两份 doctor JSON 扫描实际硬件标识、本机路径与凭据形态，零命中。
+- 原生跨层 E2E 用时 **3627.82 ms**，其中双会话门户隔离、shim 和控制面往返用时 **1206.21 ms**。本会话 NDJSON 可用，外会话与真实控制 socket 的规范路径、`/var` 别名及 Box 临时目录中的符号链接都被 Seatbelt 拒绝。门户父目录可获取元数据且不可枚举。PATH 与 BROWSER 请求都进入 Ask，经控制面拒绝，并在订阅流收到裁决。
+- 门户定向测试 **8/8** 通过，测试执行 **0.40 s**。四组 `opener_gate` 屏障场景按「取闸门前、事务提交后、最后读取后、spawn 后」计时，锁存分别用时 **68 / 23 / 17 / 17 μs**，场景端到端为 **2.568 / 6.890 / 5.864 / 4.133 ms**。独立夹具的熔断、两条连接 EOF 与 socket unlink 合计 **2.558 ms**。
+- RB-6b/RB-9 夹具注入 8、15、16、28 字节合成凭据，覆盖运行中的 Vault 投影更新。SQLite、WAL、tracing、RunRecord、`events.push` 与待批视图逐字节扫描均为零命中。批准路径使用 mock opener。上游认证材料由夹具注入，当前网关上游接口接收 TCP 地址。
+- 脱敏摘要在 `out/p1-1b-validation/summary.json` 和 `out/p1-1b-validation/doctor-scan.json`。RA-6 证据登记及 E5-b 的 LaunchAgent 浏览器唤起留待 Owner 流程。
+
+#### PR 1.1b 阻断修复（2026-11-30）
+
+`source_commit = 28ce14c31d2398f25abfc7da435348ad31d86f72`。本地分支 `fix/p1-1b-astra-ultra-closure` 基于 `main@0cc79c9` 合入 `feat/p1-1b-portal-url-open@d42f761`。`DEVELOPMENT-STATUS.md` 与该 main 基线逐字节一致。
+
+| 回归项 | 修复前的失败证据 | 修复后的断言 |
+| --- | --- | --- |
+| Grant 消费截止点与余量 | 路由选中合成 Allow 后暂停。跨过截止点再恢复，未观察到 Ask | 到期、另一消费者已用完两种场景均进入 Ask，mock opener 调用 0 次，事务未改写余量和期限 |
+| 控制面 `grants.create` | 旧实现触及夹具的 SQLite 写入拦截，返回 `-32000` | 40 个 Unix RPC 请求覆盖四种金丝雀长度、原始及一次百分号编码、五类 scope 字段。全部返回 `-32014 credential_in_grant`，每个请求一条原因码审计，Grant 数为 0。SQLite、WAL、事件流、tracing、RPC 响应均零命中 |
+| `runs.start` 终态与写入失败 | 熔断后启动仍返回 Running。分别注入进程身份和状态写入故障，两次都返回成功 | 启动 RPC 实现返回与 `runs.get` 一致的已持久化终态。写入故障返回 `-32000`，进程身份已消失，清理已核验 |
+| `allow_fragment` 兼容字段 | 显式 true 时触发自动允许 | 旧记录中的 true 对空 fragment 与非空 fragment 都转 Ask，无 fragment 的正向对照仍匹配 Allow |
+
+首批 6 项测试先在合并基线上全部取得红灯。另在移除启动等待前验证了正常早退无法完成；随后在已持久化终态上持有独立 SQLite 写锁，捕获到多余启动写入导致的 `-32000`。最终提交的 7 项定向测试全部通过。进程用例使用本地开发后端，凭据用例使用运行时合成材料，宿主上游集合由夹具注入。
+
+macOS 26.7.3（25G342，arm64）干净提交执行 `TMPDIR=/tmp pnpm run ci:local`，退出 0。Rust 工作区 340 项、TS/JS 54 项、Python 21 项、Shell 9 项和原生跨层 E2E 1 项通过。协议同步通过，包含 76 项绑定导出。执行 `TMPDIR=/tmp cargo run -p atomium-cli -- doctor --emit-evidence /tmp/p1-1b-doc-ev`，退出 0，10/10 探针通过，核对两份 JSON 后清理临时目录。本 worktree 的脱敏日志在 `out/p1-1b-closure/`，红灯对应 `red.log`、`early-red.log` 和 `terminal-read-red.log`，完整复跑对应 `code-28ce14c.log`。
+
+Owner 于 2026-11-30 正式批准 A2 范围调整。E5-a（LaunchAgent 实机 TCC 对照）与 RA-6 的 `(os_build, atomiumd cdhash)` 证据登记允许后移至独立补证卡。当前 `privacy.matrix` 的 TCC 项在 `launch_agent` 为 `unverified`，在 `terminal` 和 `unknown` 为 `host_visible`，三个模式均有本地断言。E5-b 真实浏览器唤起单列 [A3]，尚待 Owner 执行。
 
 ---
 
 ### 5. 未验证部分与剩余限制
 
-- **当前状态**（2026-11-27，PR 1.1a R2 首轮整改已完成本地验证）：
-  - **已完成**：E1–E4 原生夹具实验已完成（§4）；PR 1.1a 已完成 Claude + Gemini R2 首轮代码评审与 E-37/E-38 A1 裁决。三项阻断和十项本轮建议已整改并通过 macOS 本地验证（§4），待复审。
-  - **尚未验证 / 留待后续**：GitHub Actions CI Gate（`ubuntu-latest` + `macos-latest`）；Linux 原生 `-32003` 与 dev 模式实跑；Owner A3 执行的 E5-a / E5-b；RA-6 的 `(os_build, atomiumd cdhash)` 证据登记与失效单测（待 E5-a 完成后由 Claude 起草登记设计并在 1.1b 合并前落地）；1.1b 与 1.1c 尚未实现；工程演进项 I-6（将 E-16 策略预检下沉为 `RuntimeBackend` trait 方法，Phase 2 前）与 I-7（探针去 `python3` 依赖改用自带 probe helper，P1.2/分发前）。
+- **当前状态**（2026-11-30，按章程 §5.5 分开记录）：
+  - **已合并（PR 1.1a）**：E1–E4 原生夹具实验、PR 1.1a 全量 CI Gate（`ubuntu-latest` + `macos-latest`，含 Linux 原生 `-32003` 与 dev 模式测试，8/8 通过 @ `93b6b09`）及 Claude + Gemini 双 R2 终审签字均已完成，合入 `main @ 34314360abda4f9c32e65ea27e8487076a291a59`。
+  - **尚未验证 / 留待后续**：E5-a 与 RA-6 证据登记留待独立补证卡，配套失效行为随登记机制验证。E5-b 真实浏览器唤起待 Owner 执行 [A3]。PR 1.1b 本版本待 R2 独立复核与集成，PR 1.1c 待实现；工程演进项 I-6（将 E-16 策略预检下沉为 `RuntimeBackend` trait 方法，Phase 2 前）与 I-7（探针去 `python3` 依赖改用自带 probe helper，P1.2/分发前）。
 - **O-6 既定剩余限制**（Owner 已于 2026-11-27 批准）：macOS L1 无法可靠捕获双重 fork 后调用 `setsid`、并已重挂到 PID 1 的孤儿孙进程（E3 ⑥）。对前台/后台进程组及 daemon 可追踪的后代，仍按 `(pid, 开始时间)` 独立核验 `processes_verified`；该项未通过或目录清理未通过，运行标为 `CleanupUnverified`。影响面（**推断，未实测**）：逃逸进程继承同一份 SBPL 约束；网关撤销后，它唯一放行的出网目标 `localhost:<proxy_port>` 不再有本运行的认证代理；但它可能继续读写授权的工作区副本，直至自行退出。彻底解决依赖 Phase 2 的 L3 VM。随 PR 1.1c 同步到文档（附录 G）。
 - **O-8 之后的剩余风险**：守卫只能识别 daemon **已知**的凭据片段，也就是 Vault 投影材料和 `SecretRedactor` 中精确登记的值。Box 内自行生成或从别处获得的秘密无法识别。此外，规范 URL（已排除已知凭据）在 `/usr/bin/open` 存活期间（≤ 10 秒）仍然出现在它的 argv 中，同 UID 进程可以看到。
 - **按设计保留的边界**（如实标注，不纳入 P1.1）：
@@ -325,7 +353,7 @@ enum PortalKind { #[serde(rename = "url.open")] UrlOpen }      // 后续插件�
 enum GrantMode  { Allow, Ask, Deny }
 #[serde(tag = "portal")]
 enum GrantScope { #[serde(rename = "url.open")] UrlOpen { host: String, path_prefix: String, query: UrlQueryPolicy } }
-struct UrlQueryPolicy { allowed_keys: Vec<String>, pinned: Vec<QueryPin>, allow_fragment: bool /* 默认 false */ }
+struct UrlQueryPolicy { allowed_keys: Vec<String>, pinned: Vec<QueryPin>, allow_fragment: bool /* 默认 false；保留线格式，带 fragment 一律不自动放行 */ }
 struct QueryPin { key: String, value: String }  // 只允许固定公开参数（如 client_id、response_type）
                                                 // 键名命中 code/state/token/code_challenge/nonce/*secret*/*password*
                                                 // 时返回 -32602
@@ -366,8 +394,8 @@ GrantChanged    { grant_id, session_id, change: created | revoked | exhausted | 
 
 **错误码**：沿用 protocol-v2 §7：
 - `-32602`：参数非法。
-- `-32014`：策略拒绝。`data.kind` 取 `policy_denied`、`rate_limited` 或 `credential_in_url`（O-8）。
-- `-32015`：授权过期、次数用尽或被显式撤销。显式撤销时 `data.kind = "grant_revoked"`，见 E-23。
+- `-32014`：策略拒绝。`data.kind` 取 `policy_denied`、`rate_limited`、`credential_in_url` 或 `credential_in_grant`（O-8）。控制面创建 Grant 前检查 scope 所有字符串字段的原始与一次百分号解码形态，命中只记 `portal_credential_in_grant` 和原因码。
+- `-32015`：显式撤销的 Allow 命中时 `data.kind = "grant_revoked"`，见 E-23。消费事务内复核发现自然到期或次数用尽时转 Ask。
 - `-32004`：请求已不存在。
 - `-32003`：门户无法安全建立。`data.kind` 取 `portal_path_too_long` 或 `portal_dir_insecure`。
 - `-32002`：熔断锁存（`panic_latched`）。
@@ -464,7 +492,7 @@ struct SessionStartRequest {               // 线格式完全扁平；Serde 不�
 - **主机**：大小写归一后精确相等。禁止通配符，也不做子域继承。
 - **路径**：对规范化路径按**段边界**做前缀匹配（`/oauth/` 不能匹配 `/oauthx`）。路径中含 `%2f`、`%5c`、`%2e` 时，一律不自动放行。
 - **query**：出现的键必须全部在 `allowed_keys` 中，`pinned` 中的键必须存在且值完全相等。重复键视为不匹配。
-- **fragment**：默认不允许。
+- **fragment**：带 fragment 的 URL 转 Ask，包括存量与新建 Grant 显式设置 `allow_fragment = true` 的情况。
 - 只要有一条不满足，结果都是**降级为 Ask**，不会变成拒绝。只有 B.1 的硬性守卫失败才是拒绝。
 - **多条 Grant 的优先级**（E-22）：同一个请求可能命中本会话的多条 Grant，按以下顺序处理：
   1. 有效的 `Deny`：拒绝，返回 `-32014`（`policy_denied`）。
@@ -553,7 +581,7 @@ struct SessionStartRequest {               // 线格式完全扁平；Serde 不�
 #### C.1 macOS `SUN_LEN`（`sun_path` 共 104 字节，含末尾 NUL，可用 103 字节）
 
 - **已计算的事实**：在本机，按原文的布局 `runs_dir/<run_id>/portal.sock` 得到的规范化路径是 `/private/var/folders/…/T/runs/run-<36 位 UUID>/portal.sock`，共 **114 字节**；不规范化的 `/var/…` 形式也有 106 字节。**两者都超出上限**，所以原文的布局不可行。
-- **A1 决定的布局**：`<runs_dir>/p/<12 位随机十六进制>.s`。E4 实测（r5 修正，原估算 72/96 少算 1 字节）：本机默认 `/var` 形式 **70 字节**，规范化 `/private/var` 形式 **78 字节**；LaunchAgent 路径下，8 字符用户名为 **73 字节**，macOS 32 字符长用户名（`/Users/<32>/Library/Application Support/Atomium/runs/p/<12hex>.s`）为 **97 字节**，均 **≤ 103 字节**；同目录临时名 `.sXXXXXX` 的路径各短 6 字节（64 / 72 / 67 / 91 字节）。
+- **A1 决定的布局**：`<runs_dir>/p/<12 位随机十六进制>.s`。E4 实测（r5 修正，原估算 72/96 少算 1 字节）：本机默认 `/var` 形式 **70 字节**，规范化 `/private/var` 形式 **78 字节**；LaunchAgent 路径下，8 字符用户名为 **73 字节**，macOS 32 字符长用户名（`<该用户主目录>/Library/Application Support/Atomium/runs/p/<12hex>.s`）为 **97 字节**，均 **≤ 103 字节**；同目录临时名 `.sXXXXXX` 的路径各短 6 字节（64 / 72 / 67 / 91 字节）。
   - `p/` 目录权限为 `0700`，属主是 daemon 的 UID。
   - Box 只有对**自己那一个 socket 的精确路径**发起 unix-socket 出站连接的权限，对 `p/` 目录本身没有 `file-read-data`（`readdir`）权限，看不到其他会话的 socket（如遍历需要，仅验证是否只需 `file-read-metadata`，见 E1）。
   - SBPL 中使用规范化路径，即 `/private/var/...`。
@@ -619,7 +647,8 @@ struct SessionStartRequest {               // 线格式完全扁平；Serde 不�
 - **`daemon.panic` 不嵌套持锁**：在 `spawn_gate` 内设置内存锁存并取出待启动和活动运行的快照，然后**释放** `spawn_gate`，再获取 `opener_gate` 使门户授权失效（线性化规则见 B.1 第 6 步、E-33）。
 - **`spawn_fd_lock` 只是兜底**：E3 ⓪ 已实测 Darwin 接受原子 `O_CLOEXEC`，并且 `ptsname_r` 可用，所以 Darwin 上的首选路径不需要 `spawn_fd_lock`。只有在某个平台回退到非原子 PTY 分配时才启用它；启用后，所有子进程 spawn（Box、探针、E-16 预检夹具、opener）都在它的读锁内进行，并且遵守上面的锁序：在 `spawn_gate` 或 `opener_gate` 内 spawn 时，最后才获取它。
 - **不持锁等待**：上述三把锁内都不得执行 `await` 长时间等待，包括 `before_spawn_hook`、120 秒 Ask、opener 的 10 秒执行、2 秒 TERM 宽限和日志排空。
-- 1.1a 只引入 `spawn_gate`，但实现时应当按上面的顺序预留位置，并添加注释说明，避免 1.1b 和 1.1c 加锁时形成环。
+- **独立叶锁 `panic_finalize_gate`（1.1a，`93b6b09` 补登）**：只负责串行化 `finish_record` 的 SQLite 终态提交，位于上述锁序链之外且严格作为**叶锁**使用（持锁前须释放 `spawn_gate`，锁内不得再获取上述任何闸门或内存锁，仅包裹单次 `busy_timeout <= 500 ms` 的有上限写库事务）。
+- 1.1a 引入了 `spawn_gate` 与叶锁 `panic_finalize_gate`，实现中须保持该边界，避免 1.1b 和 1.1c 加锁时形成环。
 
 ---
 
@@ -689,6 +718,7 @@ struct SessionStartRequest {               // 线格式完全扁平；Serde 不�
 | E-36 | **跨 1.1a–1.1c 固定锁序** `spawn_gate → opener_gate → spawn_fd_lock`；`daemon.panic` 释放 `spawn_gate` 之后才取 `opener_gate`；锁内不做长等待。E3 ⓪ 已实测 Darwin 原子 `O_CLOEXEC` 生效且 `ptsname_r` 可用，所以 Darwin 采用原子首选路径，`spawn_fd_lock` 只作为跨平台或降级兜底 | 三把锁分属三个 PR，事先固定顺序可以避免后续 PR 形成锁环（Gemini r4 ①）；E3 ⓪ 的结果让 C.3 原来的「待实测」分支有了结论 | 每个 PR 各自决定锁序；Darwin 也默认启用 `spawn_fd_lock` |
 | E-37 | **RA-1 正式 spawn 失败沿用 `TaskStatus::Blocked` + `spawn_failed:`**（2026-11-27，Claude A1 裁决，Gemini 独立复核通过）：不新增 `TaskStatus::Failed` 变体，正式 `spawn` 失败回滚时撤销网关、删除 `runs_dir/<run_id>`、释放租约，终态记 `Blocked`（`reason` 以 `spawn_failed:` 开头）并恰好发一条 `StatusChanged{Blocked}`，`runs.start` 返回 `-32000` | 附录 A.1 与 F-p 未列入 `TaskStatus` 增量；新增变体会破坏现有 CLI 严格反序列化、`--follow` 终态判定与导出审批阻断判断，且不在 O-1 仅针对 `payload.type` 的前向容忍范围内 | 新增 `TaskStatus::Failed`（破坏性变更，需 A2） |
 | E-38 | **`PrivacyStatus` 统一 `snake_case` 与 `privacy.matrix` 诚实分类**（2026-11-27，Claude A1 裁决，Gemini 独立复核通过）：`PrivacyStatus` 合并前统一采用 `#[serde(rename_all = "snake_case")]`（`enforced` / `default_only` / `host_visible` / `unverified`），与 `TaskStatus`/`ProfileState`/`LaunchMode` 一致；`host_username` 与 `computer_name_scutil` 按 product-spec §6 如实标 `host_visible`，`timezone_lang` 标 `default_only`；`LaunchAgent` 下 `tcc` 保持 `unverified` 至 E5-a 后补登记机制 | 合并前改线格式为零成本，合并后则为破坏性变更；「无证据标 `unverified`」约束保护性声明（`enforced`），设计上已知暴露的项直报 `host_visible`/`default_only` 不构成过报 | 保留 PascalCase；将已知宿主可见项标为 `unverified` |
+| E-39 | **PR 1.1b 首轮 A1 边界裁决**（2026-11-28，Claude A1 裁决，Gemini 独立复核一致）：① `GrantMode::Deny` 仅按精确 host + 路径段前缀匹配（忽略多余 query、fragment、`raw_path_encoded`）；已撤销 `Allow` tombstone 同样忽略 `raw_path_encoded` 并返回 `-32015 grant_revoked`；生效 `Allow` 保持严格校验（`!raw_path_encoded`、`allowed_keys`、`pinned`、`!fragment`）。② 弃用 `HostKeychainSlot` 会话启动为 `digest_only`，调用 `url.open` 按 E-34 失败封闭返回 `-32014 policy_denied`，在 `docs/protocol-v2.md` §4.3 与 `docs/product-spec.md` §12 明确记录。③ `portals.grants_self` 在 `opener_gate` 内完成会话激活与限速检查后即释放锁，再读取 SQLite `portal_grants`。④ `daemon.capabilities.methods` 仅列控制面方法（`CONTROL_METHODS`），不包含仅门户态的 `portals.grants_self` / `portals.invoke`（控制面调用返回 `-32601`）；门户就绪能力保留在 `portals: ["url.open"]` | ① 防止 Box 通过额外 query、`fragment` 或编码路径把 `Deny` / `-32015` 降级为 `Ask` 绕过拦截。② 保密边界优先于已弃用凭据槽兼容性。③ 遵守 C.5 `opener_gate` 内不做同步 SQLite 读取。④ 避免控制面客户端把不可调用的门户方法误判为支持方法 | `Deny` / revoked `Allow` 沿用严格 `ValidUrl::matches`；在 `opener_gate` 内读 SQLite；把 `BOX_METHODS` 暴露在 `daemon.capabilities.methods` |
 
 ---
 
@@ -804,14 +834,20 @@ struct SessionStartRequest {               // 线格式完全扁平；Serde 不�
 | Gemini（R2 关键假设核查，r5 复核） | r5 修订稿（基于 `1ab8620`） | 逐行核对 Claude r5 diff（E-30～E-36、O-6、RC-1/RC-2、B.1/B.2/B.7、C.1–C.5、§5、附录 F/G），并对照 `crates/atomiumd/src/redact.rs:225–250` 与 E1–E4 原始证据 `out/p1-1-exp/e{2,3}/results.json`；未改动代码或跑门禁 | **通过（无阻断项；批准进入 PR 1.1a 编码）** | ① **E-30/E-31（1.1a）**：7 键精确白名单优先于 `*KEY*` 模式、锁存先快拒再进 `spawn_gate` 且优先于 `-32003`、锁文件不 unlink、日志排空 ≤ 250 ms（总预算最坏 4.75s ≤ 5s，待实测）、live 探针分测配置与规范路径均严密无漏洞。② **E-32/E-33（1.1b）**：撤销墓碑仅限 `Allow` 无反例；以 `opener_gate` 内事务提交后、spawn 前最后一次 `SeqCst` 读取锁存作为 panic/opener 唯一线性化点，四种交错均确定无死锁；因 panic 随后立即撤销会话全部 Grant，不回滚已扣减配额无复用风险。③ **E-34（1.1b）**：`refresh` 失败或 `digest_only` 时 fail-closed 可防被攻陷 Box 借删除/破坏投影文件绕过 O-8；**唯一实现提醒**：无 `IsolatedFile` 投影的会话（`relative_path = None`，如 API Key）须按 `redact.rs:227` 返回 `Ok(())`，不得误判为 `refresh` 失败。④ **E-35/E-36（1.1c）**：`(target same-sandbox)` 有 E3 ① 同会话成功与跨会话 `EPERM=1` 实证，且仅在 1.1c 随 RC-2 边界测试一并落地并刷新 `sbpl_template_digest`；跨 PR 锁序无环。⑤ **O-6**：已准确按 Owner 2026-11-27 批准口径落入 RC-1、§5、附录 F 与附录 G。 |
 | Gemini（R2 独立代码评审，PR 1.1a 首轮） | `b56e6ed`、`7246f1c` | 实读 `probes.rs`、`isolation.rs`、`panic_control.rs`、`instance_lock.rs`、`launchagent.rs`、`session_engine.rs`、`state.rs`、`egress.rs`、`store.rs`、`sqlite_security.rs`、`protocol/src/lib.rs`、`rpc/mod.rs`、CLI/TS/Desktop/E2E diff；未跑门禁 | **暂不合并（待修阻断与高优项）** | 提出 5 项具体发现（G-1～G-5）：① **G-1（阻断）** `direct_egress_denied` 强要求宿主直连 `1.1.1.1:80` 会误伤离线与企业代理环境；② **G-2** `launchagent` 不应 `chmod 0700` 宿主共享目录 `~/Library/LaunchAgents`；③ **G-3** `privacy.matrix` 三项设计暴露状态与 RA-6 E5 登记边界；④ **G-4** live 探针未把 `c.sock` 金丝雀纳入测连且 `notes` 误标离线；⑤ **G-5（② 阻断）** `pending_runs` 早于记录登记、熔断路径存在无预算上限的同步 `runs.get`、plist 未校验规范化 socket 路径 ≤ 103B。同时独立复核 Claude 裁决的 E-37、E-38 及 I-1～I-5 均合理无冲突。 |
 | Claude（R2 设计一致性评审与 A1 裁决，PR 1.1a 首轮） | `b56e6ed`、`7246f1c` | 实读 `e33f94f..7246f1c` 全部重点源码与文档增量、`out/p1-1a-validation/` 与 `out/p1-1-doctor/` 证据，并对本机序列号/UUID 及常见凭据形态逐字扫描（0 命中）；未编译运行代码或执行 `launchctl` | **暂不合并（3 项阻断 + 10 项本轮建议；RA-1 偏差按 A1 裁决沿用 `Blocked`）** | **A1 裁决**：E-37（RA-1 正式 spawn 失败沿用 `Blocked`/`spawn_failed:`，不增 `Failed`）、E-38（`PrivacyStatus` 统一 `snake_case` + `host_username`/`computer_name_scutil`=`host_visible`、`timezone_lang`=`default_only`，E5 登记留待 E5-a 后）。**阻断**：B1（G-1 重做 `direct_egress_denied` 三分类纯函数+矩阵单测）、B2（G-5② 熔断改绝对截止时间并消除/限时 DB 读+补注入延迟测试）、B3（补 RA-1 正式 spawn 失败回滚单测）。**建议（本轮一并修）**：G-2、G-3、G-4、G-5①、G-5③、I-1（统一策略渲染，用户程序解析错返 `-32602`）、I-2（剪贴板宿主查询改进程内 FFI 且接受 `0`/`1102` 兼容无头 CI/SSH）、I-3（`daemon.panic`/`privacy.probe` 将 `Null` params 视同 `{}`）、I-4（限制 `RUST_LOG` 为 `error\|warn\|info` 并打印继承键）、I-5（`PrivacyStatus` `snake_case`）；I-6/I-7 记入 §5 后续演进。 |
-| Gemini（R2 终审复核，PR 1.1a 次轮） | `e16d1ee` 及 B1 Python 3.9 超时修复 | 逐行核对 `72af50a..e16d1ee` 全部 15 文件改动，确认 B2/B3 与 10 项建议闭环；对 Claude 次轮检出的 B1 `/usr/bin/python3`（3.9.6）`socket.timeout` 遗漏已按精确建议改为 `except (TimeoutError, socket.timeout)` 并补系统 Python 3.9 超时单测 | **通过（待 CI Gate 全绿与 Claude 复核 B1 一行修复后合并）** | 无剩余阻断项；仅记 1 条 1.1b 过渡提醒：`session_engine.rs:192-196` 在 1.1b 新增不同 `-32003` `kind` 前改为直接透传 `RpcErr`。 |
-| Claude（R2 终审复核，PR 1.1a 次轮） | `e16d1ee` | 逐行读 `72af50a..e16d1ee` 全部 15 文件、`revision.json` 13 份产物 SHA 校验及真实序列号/UUID/用户名路径 0 命中扫描；实测本机 `/usr/bin/python3` 3.9.6 `socket.timeout` | **B2/B3 与 10 项建议全部通过；B1 修复 `except (TimeoutError, socket.timeout)` 并补测后批准推送开 PR 1.1a 跑 CI Gate** | B1 阻断已按要求改为 `except (TimeoutError, socket.timeout)` 并补 `/usr/bin/python3` 单测，待 CI Gate 与最终 1 行增量确认后合并；另 3 条非阻断观察（95B 单测覆盖、超时活动运行短期读态、`panic_gate` 超时 `-32000` 文档补充）留待后续。 |
+| Gemini（R2 终审复核，PR 1.1a 次轮） | `e16d1ee` 及 B1 Python 3.9 超时修复 | 逐行核对 `72af50a..e16d1ee` 全部 15 文件改动，确认 B2/B3 与 10 项建议闭环；对 Claude 次轮检出的 B1 `/usr/bin/python3`（3.9.6）`socket.timeout` 遗漏已按精确建议改为 `except (TimeoutError, socket.timeout)` 并补系统 Python 3.9 超时单测 | **次轮通过（已由下方 `93b6b09` 终审签字并合入）** | 无剩余阻断项；仅记 1 条 1.1b 过渡提醒：`session_engine.rs:192-196` 在 1.1b 新增不同 `-32003` `kind` 前改为直接透传 `RpcErr`。 |
+| Claude（R2 终审复核，PR 1.1a 次轮） | `e16d1ee` | 逐行读 `72af50a..e16d1ee` 全部 15 文件、`revision.json` 13 份产物 SHA 校验及真实序列号/UUID/用户名路径 0 命中扫描；实测本机 `/usr/bin/python3` 3.9.6 `socket.timeout` | **次轮通过（已由下方 `93b6b09` 增量复核并合入）** | B1 阻断已按要求改为 `except (TimeoutError, socket.timeout)` 并补 `/usr/bin/python3` 单测，已于下一行完成最终增量确认与合并；另 3 条非阻断观察（95B 单测覆盖、超时活动运行短期读态、`panic_gate` 超时 `-32000` 文档补充）留待后续。 |
+| Claude（R2 终审复核，PR 1.1a 增量 `e16d1ee..93b6b09`） | `93b6b09514df9ad4f72c83f939305a93b9bf07ca` | 只读核对 `git diff e16d1ee..93b6b09`（共 7 个文件）及 `panic_control.rs` / `session_engine.rs` / `store.rs` / C.5 / E-19 上下文；未运行代码或修改文件 | **已合并（批准按 `93b6b09` 合入 `main @ 3431436`，签字评论 `https://github.com/JadeSnow7/atomium-cli-prototype/pull/8#issuecomment-7220286304`；A3 E5-a 目标环境验证按 §5.5 另计未验证）** | 0 阻断；确认 C.5 锁序、E-19 5 秒/≤500ms 口径、`retry_cleanup` 启停同步、权限硬化与红线均满足。附 3 条 1.1b 非阻断观察：① 重试记录保留原始 `cleanup_verified`/`status` 并断言 `runs.get` 终态；② C.5 补记叶锁、§4 回填 `1500/400/200/150 ms` 及串行提交说明（已在本提交补登）；③ `harden_sqlite_files` 可选改为 `O_NOFOLLOW` + `fchmod`。 |
+| Gemini（R2 终审签字，PR 1.1a `93b6b09`） | `93b6b09514df9ad4f72c83f939305a93b9bf07ca` | 实施 `a9db994`（B1 Python 3.9）与 `93b6b09`（SQLite WAL 权限硬化 TOCTOU & `panic_finalize_gate` 叶锁串行冷却，按章程 §1 由 Claude 独立复核）；运行 `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && TMPDIR=/tmp cargo test --workspace` 全工作区 263 项 Rust 测试通过；核验 PR #8 CI Gate 8/8 全绿（`https://github.com/JadeSnow7/atomium-cli-prototype/actions/runs/46013618792/job/140556569848`）及 `chatgpt-codex-connector` 0 findings | **已合并（批准按 `93b6b09` 合入 `main @ 3431436`，签字评论 `https://github.com/JadeSnow7/atomium-cli-prototype/pull/8#issuecomment-7220286304`；A3 E5-a 目标环境验证按 §5.5 另计未验证）** | 无剩余阻断项；在 1.1b 跟踪上述 3 条 Claude 观察与 `session_engine.rs:192-196` 错误透传。 |
+| Gemini（R2 独立代码评审，PR 1.1b 首轮） | `055af2dc6c01b15b8d1042884152804083a6205a` | 逐文件代码与设计核对 Codex 实现（`[PR 1.1b 实现与全量门禁 (feat/p1-1b-portal-url-open)](t3-thread://v2/3b0b96e1-28c2-4724-a7cf-2f04bebcf207/thread:delegated-task:command%3Amcp%3A6bfcca41-bc81-49f5-8d3e-7dd77a883080%3Adelegate-task%3Ap1-1b-codex-implement-1)`），核验控制平面/门户分离、URL 规则、`spawn_gate`/`opener_gate` 锁序、E-34/RB-1..RB-12 验证覆范围 | **暂不合并（发现 4 项阻断与 4 项建议）** | 阻断项：`G-B1` `ValidUrl::matches` 对 `Deny` 与 revoked `Allow` 过严导致额外 query/fragment/编码路径可降级为 `Ask`；`G-B2` `session_engine.rs:673-792` `spawn_guard` 包住三次同步 SQLite 写入及 `portal::publish` 违背 C.5；`G-B3` `Shim::install` 遇到指向旧路径 `atomium-portal` 的既有符号链接直接阻断守护进程启动；`G-B4` 缺 RB-5 竞态、RB-8 `pending.len() >= 2`/20 次上限、RB-11/12 `runs.start` E2E、E-34 `refresh` 失败/`digest_only` 测试。建议项 `G-S1..G-S4`：`prune_expired` 置前、已知凭据按原始字节检查、启动清理 `p/*.s`、补全 `prepare_command` 的 `cfg.portal` 注释/赋对齐。 |
+| Claude（R2 设计一致性评审与 A1 裁决，PR 1.1b 首轮） | `055af2dc6c01b15b8d1042884152804083a6205a` | 只读核对 `git diff 376408b..055af2d`（`[PR 1.1b R2 设计一致性评审 (055af2d)](t3-thread://v2/3b0b96e1-28c2-4724-a7cf-2f04bebcf207/thread:delegated-task:command%3Amcp%3A6bfcca41-bc81-49f5-8d3e-7dd77a883080%3Adelegate-task%3Ap1-1b-claude-code-review-1)`），未编译或运行代码 | **暂不合并（发现 3 项阻断、4 项 A1 裁决、9 项非阻断观察）** | 阻断项：`B-1` `spawn_gate` 持锁跨 SQLite 写入；`B-2` RB-5/RB-8/E-34 必需测试缺失；`B-3` `UrlTarget.url_digest` 缺少 `sha256:` 前缀。发出 4 项 A1 裁决落盘 `E-39`。非阻断 `N-1..N-9`：重复公开 query 键预览欺骗、旧 shim 阻塞启动、`begin_open` 错误路径缺 `PortalDecided`、`panic()` 内 `portal::close` 加截止时间、稀释段 `/prefix.<24B-hex>` 熵绕过、崩溃残留 `p/*.s` 清理、`OpenerCommand::stdin_null` + mock 精确 URL + `portal_dir_insecure` 独立 note + `cfg.portal`、随机 base64url/alphanumeric RB-9 金丝雀 + `BROWSER=-32602` + `runs.start` RB-11/12、修正 `summary.json` 补丁 SHA 漂移与 `DEVELOPMENT-STATUS.md` 事实口径；RA-6 `(os_build, atomiumd cdhash)` 仍按约定等待并行 E5-a 结果后再实施。 |
+| Gemini（R2 独立代码评审与增量修补，PR 1.1b 二轮） | `e4f78a19b2f8283d51c515705d0e389fe0ea16ee` / `4491821bae483bb00864ede1abb22c479fafad08` | 独立逐行复核 Codex 修复提交 `e4f78a1`（`[PR 1.1b R2 首轮审查阻断项与建议项合批修复](t3-thread://v2/3b0b96e1-28c2-4724-a7cf-2f04bebcf207/thread:delegated-task:command%3Amcp%3A6bfcca41-bc81-49f5-8d3e-7dd77a883080%3Adelegate-task%3Ap1-1b-codex-review-fixes-1)`），针对检出的 4 处实现细节（监控协程启动时机与 `startup_done`、`publish` 模板读写移出 `opener_gate`、`grants_self` 独立 `admit_read` 配额、悬空 `atomium-portal` symlink 替换）提交 `4491821` 并重跑全量 `ci:local`（319 Rust / 54 TS / 21 Python / 9 Shell / 1 E2E / 76 bindings 零漂移）+ `doctor`（10/10 探针） | **门户代码 0 阻断（待补 RA-6 与 E5-a 增量并完成终审后签字合并）** | 确认 PR 1.1b 门户改造与 PR #8 三项收尾闭环；`4491821` 增量已交由 Claude 按章程 §1 独立只读复核通过。 |
+| Claude（R2 二轮增量评审，PR 1.1b 门户本体） | `4491821bae483bb00864ede1abb22c479fafad08` | 严格只读核对 `git diff 055af2d..4491821` 全部 15 个文件及上下文与产物（`[PR 1.1b R2 二轮增量评审 (4491821)](t3-thread://v2/3b0b96e1-28c2-4724-a7cf-2f04bebcf207/thread:delegated-task:command%3Amcp%3A6bfcca41-bc81-49f5-8d3e-7dd77a883080%3Adelegate-task%3Ap1-1b-claude-code-review-2)`），未编译或运行代码 | **门户代码 0 阻断（证据路径当轮已脱敏清零；待补 RA-6 与 E5-a 增量并复核后签字合并）** | 首轮 `B-1`/`B-2`/`B-3`、A1 裁决 `E-39` ①～④ 及 `N-1..N-9`/`G-B3`/`G-S1..G-S4` 全部闭环，独立核对 Gemini `4491821` 增量无新阻断；指出 `out/p1-1b-validation/ci-local.log` 含 15 处工作目录绝对路径且 `doctor-scan.json` 过期（已当轮脱敏清理并全量复扫 0 命中）；另记 8 条非阻断观察 `R2-N1..R2-N8`（含可选随 RA-6 增量顺手收口 `R2-N5`/`R2-N6`/`R2-N7`）。 |
 
 > 本任务卡由 Claude 撰写，依照章程 §1，它不能由 Claude 自己验收。r2 的设计假设由 Gemini 独立核查；r4 新增的裁决（E-16～E-29、O-8 落盘）同样需要 Gemini 核查关键假设，并由 Codex 复核能否实现。r5 新增的裁决（E-30～E-36、O-6 落盘）沿用同一规则。
 
 ### 交付状态
 
-- [ ] 实现完成（PR 1.1a / 1.1b / 1.1c）
-- [ ] 目标环境验证通过（macOS 原生终端实测 + A3 LaunchAgent 实测）
-- [ ] 已合并（R2 需 Claude + Gemini 签字及 CI Gate 全绿）
+- [ ] 实现完成（PR 1.1a 已合并；PR 1.1b 本地实现与自测完成，PR 1.1c 待启动）
+- [ ] 目标环境验证通过（macOS 原生终端基线已跑；E5-a 与 RA-6 登记后移至独立补证卡，E5-b 单列 [A3] 待实测）
+- [ ] 已合并（PR 1.1a `#8` 已合入 `main @ 34314360abda4f9c32e65ea27e8487076a291a59`，8/8 CI Gate + Claude/Gemini 双签；PR 1.1b / 1.1c 待合入）
 - [ ] 已发布（需 Owner 授权）

@@ -423,3 +423,16 @@ test('Desktop approval requests omit host target paths', async () => {
   await requestCandidateApprovalAction(client, { candidate_id: 'cand-1', candidate_digest: 'sha256:c', run_id: null });
   assert.equal(Object.hasOwn(sent.find(frame => frame.method === 'approvals.request').params, 'target_dir'), false);
 });
+
+test('Crash-consistent recovery is visible on the candidate and its approval', () => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { ReviewApprovalPanel } = require(resolve(appRoot, '.test-dist/apps/desktop/src/components/ReviewApprovalPanel.js'));
+  const candidate = { candidate_id: 'cand-r', candidate_digest: 'digest', status: 'frozen', total_bytes: 0, crash_consistent_only: true, diff: { entries: [], unified_diff: '' } };
+  const approval = { approval_id: 'approval-r', candidate_id: 'cand-r', candidate_digest: 'digest' };
+  const html = renderToStaticMarkup(React.createElement(ReviewApprovalPanel, {
+    approvals: [approval], candidates: [candidate], lastExportReceipt: null, busy: false,
+    onRequestApproval() {}, onResolveApproval() {},
+  }));
+  assert.equal((html.match(/Files may contain incomplete writes/g) ?? []).length, 2);
+});

@@ -6,6 +6,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::Duration;
 
+pub mod l3;
+
 pub const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
 pub const DEFAULT_PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -523,6 +525,7 @@ enum HeadRead {
 }
 
 struct BufferedStream<R> {
+    allow_trailers: bool,
     stream: R,
     buf: Vec<u8>,
 }
@@ -535,6 +538,7 @@ where
         Self {
             stream,
             buf: Vec::with_capacity(8192),
+            allow_trailers: true,
         }
     }
 
@@ -787,6 +791,7 @@ where
                     trailers.extend_from_slice(&line);
                     return Ok(Some(trailers));
                 }
+                anyhow::ensure!(self.allow_trailers, "request trailers not permitted");
                 count += 1;
                 if count > MAX_HEADER_COUNT {
                     anyhow::bail!("trailer section exceeds field limit");
@@ -837,6 +842,7 @@ fn validate_trailer_line(
         "authentication-info",
         "proxy-authentication-info",
         "cookie",
+        "x-api-key",
         "set-cookie",
     ]
     .into_iter()
@@ -1427,15 +1433,15 @@ async fn handle_connect(
 }
 
 async fn relay_response(
-    upstream: &mut UpstreamConnection,
-    client_writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    reader: &mut BufferedStream<impl tokio::io::AsyncRead + Unpin>,
+    client_writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    block_redirect: bool,
     request_method: &str,
     shutdown_rx: &mut watch::Receiver<bool>,
     header_read_timeout: Duration,
 ) -> Result<bool> {
     loop {
-        let response_head = match upstream
-            .reader
+        let response_head = match reader
             .read_head(MAX_PROXY_HEADER_BYTES, header_read_timeout, shutdown_rx)
             .await?
         {
@@ -1446,6 +1452,9 @@ async fn relay_response(
             }
         };
         let response = parse_response_head(&response_head)?;
+        if block_redirect && (300..400).contains(&response.status) {
+            anyhow::bail!("fixed origin redirect denied");
+        }
         let framing = validate_response_framing(&response)?;
         let response_close = head_requests_close(&response.headers, response.version);
         let mut close_after_response = response_close;
@@ -1459,10 +1468,8 @@ async fn relay_response(
             let result: Result<bool> = async {
                 match framing {
                     BodyFraming::None => {
-                        let completed = upstream
-                            .reader
-                            .forward_until_eof(client_writer, shutdown_rx)
-                            .await?;
+                        let completed =
+                            reader.forward_until_eof(client_writer, shutdown_rx).await?;
                         if !completed {
                             return Ok(false);
                         }
@@ -1471,7 +1478,7 @@ async fn relay_response(
                     framing => {
                         if !forward_body(
                             framing,
-                            &mut upstream.reader,
+                            reader,
                             client_writer,
                             shutdown_rx,
                             header_read_timeout,
@@ -1705,8 +1712,9 @@ async fn handle_client(
         }
 
         let upstream_reusable = match relay_response(
-            conn,
+            &mut conn.reader,
             &mut client_write,
+            false,
             &request.method,
             &mut shutdown_rx,
             header_read_timeout,

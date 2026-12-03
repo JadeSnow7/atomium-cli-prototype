@@ -30,6 +30,9 @@ pub(crate) const CONTROL_METHODS: &[&str] = &[
     "events.subscribe",
     "workspaces.import",
     "workspaces.list",
+    "workspaces.retained_list",
+    "workspaces.rescue",
+    "workspaces.retained_discard",
     "workspaces.get",
     "candidates.freeze",
     "candidates.list",
@@ -40,6 +43,11 @@ pub(crate) const CONTROL_METHODS: &[&str] = &[
     "daemon.capabilities",
     "privacy.matrix",
     "privacy.probe",
+    "grants.list",
+    "grants.create",
+    "grants.revoke",
+    "portals.pending",
+    "portals.decide",
 ];
 
 pub(crate) type RpcErr = (i32, String, Option<serde_json::Value>);
@@ -88,14 +96,17 @@ pub async fn dispatch(
     req: &JsonRpcRequest,
     state: &Arc<DaemonState>,
 ) -> (JsonRpcResponse, Vec<String>) {
+    let entered = std::time::Instant::now();
     let id = req.id.clone();
 
     match req.method.as_str() {
+        "grants.list" | "grants.create" | "grants.revoke" | "portals.pending"
+        | "portals.decide" => (portals::dispatch_control(req, state).await, vec![]),
         "daemon.panic" => {
             let result = match serde_json::from_value::<atomium_protocol::DaemonPanicRequest>(
                 object_params(&req.params),
             ) {
-                Ok(request) => crate::panic_control::panic(state, request.reason)
+                Ok(request) => crate::panic_control::panic_at(state, request.reason, entered)
                     .await
                     .and_then(|r| {
                         serde_json::to_value(r).map_err(|e| (-32000, e.to_string(), None))
@@ -304,18 +315,31 @@ pub async fn dispatch(
                 Err(e) => (rpc_err(id, -32000, e.to_string()), vec![]),
             }
         }
+        "workspaces.retained_list" | "workspaces.rescue" | "workspaces.retained_discard" => {
+            let result =
+                crate::l3::retained_rpc(state, &req.method, object_params(&req.params)).await;
+            (
+                match result {
+                    Ok(value) => rpc_ok(id, value),
+                    Err((code, message, data)) => rpc_err_with_data(id, code, message, data),
+                },
+                vec![],
+            )
+        }
         "workspaces.import" => {
             match serde_json::from_value::<WorkspaceImportRequest>(req.params.clone()) {
-                Ok(import_req) => match workspaces::handle_workspaces_import(state, import_req) {
-                    Ok(snap) => (
-                        rpc_ok(
-                            id,
-                            serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null),
+                Ok(import_req) => {
+                    match workspaces::handle_workspaces_import(state, import_req).await {
+                        Ok(snap) => (
+                            rpc_ok(
+                                id,
+                                serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null),
+                            ),
+                            vec![],
                         ),
-                        vec![],
-                    ),
-                    Err((code, msg, data)) => (rpc_err_with_data(id, code, msg, data), vec![]),
-                },
+                        Err((code, msg, data)) => (rpc_err_with_data(id, code, msg, data), vec![]),
+                    }
+                }
                 Err(e) => (
                     rpc_err(id, -32602, format!("invalid workspaces.import params: {e}")),
                     vec![],

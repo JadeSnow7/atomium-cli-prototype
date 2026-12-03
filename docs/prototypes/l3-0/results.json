@@ -1,0 +1,649 @@
+{
+  "fixture": "L3-0",
+  "completed_at": "2026-11-30T21:22:22+08:00",
+  "commit": "4499b9a4da54422c799d12032f1450e8ac319ce0",
+  "host": {
+    "os": "macOS 26.7.3",
+    "build": "25G342",
+    "arch": "arm64",
+    "ram_bytes": 17179869184,
+    "swift": "Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)",
+    "rust": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+    "vm_network_devices": 0,
+    "vcpus_per_vm": 1,
+    "configured_mib": {
+      "minimal": 256,
+      "writer_and_rescue": 512,
+      "versions": 1536
+    },
+    "signing": "ad-hoc, com.apple.security.virtualization"
+  },
+  "guest_images": {
+    "min.gz": {
+      "modules": [
+        "/modules/virtio_mmio.ko",
+        "/modules/vsock.ko",
+        "/modules/vmw_vsock_virtio_transport_common.ko",
+        "/modules/vmw_vsock_virtio_transport.ko"
+      ],
+      "bytes": 1522089
+    },
+    "initrd.gz": {
+      "modules": [
+        "/modules/virtio_mmio.ko",
+        "/modules/vsock.ko",
+        "/modules/vmw_vsock_virtio_transport_common.ko",
+        "/modules/vmw_vsock_virtio_transport.ko",
+        "/modules/virtio_blk.ko",
+        "/modules/crc32c_generic.ko",
+        "/modules/jbd2.ko",
+        "/modules/mbcache.ko",
+        "/modules/crc16.ko",
+        "/modules/ext4.ko"
+      ],
+      "bytes": 13705572
+    },
+    "kernel": {
+      "package": "linux-image-6.12.117+deb13-arm64",
+      "uncompressed_arm64_magic": "41524d64",
+      "bytes": 37732288,
+      "sha256": "0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65"
+    },
+    "fixture_binaries_identity_absent": {
+      "controller": true,
+      "guestd": true,
+      "swift_helper": true
+    },
+    "guestd": "ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, not stripped",
+    "mke2fs": "ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-aarch64.so.1, BuildID[sha1]=6e4b17b3a62911cbb892a70507e51349430a2628, for GNU/Linux 3.7.0, stripped",
+    "helper_signature_verified": true
+  },
+  "commands": {
+    "cwd": "out/l3-0-exp",
+    "build": [
+      "python3 src/fetch.py",
+      "sh src/build.sh",
+      "openssl req -x509 -newkey rsa:2048 -nodes -keyout tmp/key.pem -out tmp/cert.pem -subj /CN=allow.example.invalid -addext subjectAltName=DNS:allow.example.invalid -days 1",
+      "python3 src/image.py"
+    ],
+    "E-L3-1": [
+      "python3 src/measure.py e1",
+      "ps -axo pid=,ppid=,rss=,comm=",
+      "Rust control: PING, STOP",
+      "kill(2) SIGKILL once per running helper; 8 concurrent submissions"
+    ],
+    "E-L3-2": [
+      "python3 src/measure.py e2",
+      "lsof -nP -a -p 28296 -Fft",
+      "lsof -nP -a -p 28358 -Fft",
+      "Rust control: bulk; EOF; drop"
+    ],
+    "E-L3-3": [
+      "python3 src/measure.py chain",
+      "mke2fs -q -t ext4 /dev/vda",
+      "busybox mount -t ext4 -o rw,nodev,nosuid /dev/vda /workspace",
+      "Rust control: IMPORT 3538, MOUNT; guest sync(2); helper SIGKILL",
+      "busybox mount -t ext4 -o ro,noload,nodev,nosuid /dev/vda /workspace",
+      "Rust control: MOUNT, READONLY, EXPORT, STOP"
+    ],
+    "E-L3-4": [
+      "python3 src/inventory.py",
+      "python3 src/measure.py chain",
+      "curl --silent --show-error --fail --max-time 12 --no-buffer --cacert /etc/mock-ca.pem https://allow.example.invalid/probe",
+      "curl --silent --show-error --fail --max-time 12 --no-buffer --header 'Authorization: Bearer guest-placeholder' http://127.0.0.1:9181/v1/events",
+      "python3 src/measure.py versions",
+      "codex --version",
+      "claude --version",
+      "agy --version (host only)"
+    ],
+    "E-L3-5": [
+      "python3 src/measure.py chain",
+      "Rust control: PROBES, IDENTITY",
+      "/init probe (setgid/setuid 1000; PR_SET_NO_NEW_PRIVS; PR_SET_SECCOMP)"
+    ]
+  },
+  "experiments": {
+    "E-L3-1": {
+      "cold_start_ms": 787.048,
+      "baseline_xpc_count": 0,
+      "helper_pid": 28211,
+      "xpc_pid": 28223,
+      "helper_rss_kib": 9952,
+      "xpc_rss_kib": 151952,
+      "host_to_guest_ping": true,
+      "guest_to_host_ready_echo": true,
+      "normal_poweroff": {
+        "helper_exit_ms": 57.456,
+        "xpc_exit_ms": 45.374,
+        "all_exit_ms": 57.456,
+        "helper_returns": [
+          0
+        ],
+        "observed_xpc_count": 1
+      },
+      "kill_vm_ready_ms": 305.04,
+      "sigkill_pids": {
+        "helper": 28267,
+        "xpc": 28268
+      },
+      "sigkill": {
+        "helper_exit_ms": 38.001,
+        "xpc_exit_ms": 25.947,
+        "all_exit_ms": 38.001,
+        "helper_returns": [
+          -9
+        ],
+        "observed_xpc_count": 1
+      },
+      "parallel_8": {
+        "ready_count": 8,
+        "ready_ms": [
+          699.088,
+          713.289,
+          638.642,
+          729.579,
+          716.76,
+          692.299,
+          663.781,
+          712.255
+        ],
+        "errors": [],
+        "helper_pids": [
+          28272,
+          28274,
+          28273,
+          28275,
+          28277,
+          28276,
+          28278,
+          28279
+        ],
+        "xpc_pids": [
+          28280,
+          28281,
+          28282,
+          28283,
+          28284,
+          28285,
+          28286,
+          28287
+        ],
+        "all_ready_ms": 766.975,
+        "kill_to_all_exit": {
+          "helper_exit_ms": 48.841,
+          "xpc_exit_ms": 36.767,
+          "all_exit_ms": 48.841,
+          "helper_returns": [
+            -9,
+            -9,
+            -9,
+            -9,
+            -9,
+            -9,
+            -9,
+            -9
+          ],
+          "observed_xpc_count": 8
+        },
+        "launch_to_all_exit_ms": 815.849,
+        "baseline_xpcs_preserved": true,
+        "fuse_le_5000_ms": true,
+        "including_boot_le_5000_ms": true
+      },
+      "pass": true,
+      "first_observed_fresh_vm_ready_ms": 1627.993
+    },
+    "E-L3-2": {
+      "transport": "AF_UNIX/SOCK_STREAM; u32 BE length; SCM_RIGHTS; receiver F_SETFD then F_GETFD",
+      "retained": {
+        "bytes": 67108864,
+        "transfer_ms": 55.808,
+        "mib_per_s": 1146.793,
+        "fd_cloexec": true,
+        "peer_read_after_release": 0,
+        "release_ack": true,
+        "lsof": {
+          "helper_fd": 3,
+          "helper_pid": 28296,
+          "rust_pid": 28358,
+          "rust_fd": 4,
+          "helper_seen_live": true,
+          "rust_seen_live": true,
+          "helper_fd_absent_after_release": true,
+          "helper_numeric_fd_counts": [
+            4,
+            5,
+            4,
+            4
+          ],
+          "helper_added_after_release": [],
+          "helper_added_after_both": [],
+          "rust_lsof_after_exit_rc": 1
+        }
+      },
+      "immediate_drop": {
+        "weak_reference_nil": true,
+        "fd_cloexec": true,
+        "write_errno": 0,
+        "read_bytes": 5,
+        "read_errno": 0,
+        "pong": true
+      },
+      "pass": true
+    },
+    "E-L3-3": {
+      "bytes_before_boot": 67108864,
+      "allocated_before": 0,
+      "writer_ready_ms": 4654.091,
+      "writer_mount": [
+        "/dev/vda /workspace ext4 rw,nosuid,nodev,relatime 0 0",
+        "0"
+      ],
+      "import_bytes": 3538,
+      "import_sha256": "4a5aec8d9409a49f0f063f96995d3ab4c0214a8f7cac115b17bd9a110c5ca24e",
+      "sync_ack": true,
+      "import_and_sync_ms": 24.091,
+      "writer_pid": 28378,
+      "writer_xpc": 28379,
+      "writer_sigkill": {
+        "helper_exit_ms": 43.919,
+        "xpc_exit_ms": 31.866,
+        "all_exit_ms": 43.919,
+        "helper_returns": [
+          -9
+        ],
+        "observed_xpc_count": 1
+      },
+      "retained_bytes": 67108864,
+      "retained_allocated_bytes": 446464,
+      "disk_before_ro_sha256": "19fee2b4a22287504c383d4b606e86156fed3e02d3ec22f880f3f6e4f709bc67",
+      "extractor_ready_ms": 449.607,
+      "extractor_pid": 28660,
+      "extractor_xpc": 28661,
+      "readonly_mount": [
+        "/dev/vda /workspace ext4 ro,nosuid,nodev,relatime,norecovery 0 0",
+        "1"
+      ],
+      "write_errno": 30,
+      "export_and_decode_ms": 3.556,
+      "export_bytes": 3629,
+      "recovered_files": [
+        "rescued.txt"
+      ],
+      "rejections": {
+        ".GIT/hooks/pre-commit": "reserved_path",
+        "escape": "symlink_rejected"
+      },
+      "recovered_sha256": "4a5aec8d9409a49f0f063f96995d3ab4c0214a8f7cac115b17bd9a110c5ca24e",
+      "byte_for_byte_equal": true,
+      "extractor_poweroff": {
+        "helper_exit_ms": 65.37,
+        "xpc_exit_ms": 53.337,
+        "all_exit_ms": 65.37,
+        "helper_returns": [
+          0
+        ],
+        "observed_xpc_count": 1
+      },
+      "disk_after_ro_sha256": "19fee2b4a22287504c383d4b606e86156fed3e02d3ec22f880f3f6e4f709bc67",
+      "disk_unchanged": true,
+      "pass": true
+    },
+    "E-L3-4": {
+      "https_connect_tls_get_ms": 3032.402,
+      "sse_request_to_exit_ms": 383.147,
+      "https_proxy": "http://127.0.0.1:9180",
+      "no_proxy": "127.0.0.1,localhost",
+      "resolv_conf_bytes": 0,
+      "connect_tls_ok": true,
+      "events": {
+        "connect_request": "CONNECT allow.example.invalid:443 HTTP/1.1",
+        "tls_get": "GET /probe HTTP/1.1",
+        "guest_placeholder_verified": true,
+        "upstream_received_host_token": true
+      },
+      "sse_expected_frames": true,
+      "sse_arrival_ms_from_first": [
+        0.0,
+        190.177,
+        376.782
+      ],
+      "first_frame_before_final_send": true,
+      "identity_and_canary_scans": {
+        "tls": {
+          "username": false,
+          "personal_path": false,
+          "hardware_uuid": false,
+          "host_canary": false
+        },
+        "sse": {
+          "username": false,
+          "personal_path": false,
+          "hardware_uuid": false,
+          "host_canary": false
+        },
+        "guest_env_identity": {
+          "username": false,
+          "personal_path": false,
+          "hardware_uuid": false,
+          "host_canary": false
+        },
+        "guest_probe_output": {
+          "username": false,
+          "personal_path": false,
+          "hardware_uuid": false,
+          "host_canary": false
+        },
+        "vm_serial": {
+          "username": false,
+          "personal_path": false,
+          "hardware_uuid": false,
+          "host_canary": false
+        },
+        "gateway_logs": {
+          "username": false,
+          "personal_path": false,
+          "hardware_uuid": false,
+          "host_canary": false
+        }
+      },
+      "scanned_bytes": {
+        "tls": 19,
+        "sse": 48,
+        "guest_env_identity": 163,
+        "guest_probe_output": 220,
+        "vm_serial": 0,
+        "gateway_logs": 0
+      },
+      "gateway_errors": [],
+      "pass": true,
+      "official_distribution": {
+        "host_versions": {
+          "codex": "codex-cli 0.172.0",
+          "claude": "2.1.332 (Claude Code)",
+          "agy": "1.5.18"
+        },
+        "codex": {
+          "manifest": "https://registry.npmjs.org/@openai%2fcodex/0.172.0",
+          "optional_arm64_linux_packages": {
+            "@openai/codex-linux-arm64": "npm:@openai/codex@0.172.0-linux-arm64"
+          },
+          "release": "https://github.com/openai/codex/releases/tag/rust-v0.172.0",
+          "arm64_linux_cli_assets": [
+            "codex-aarch64-unknown-linux-musl.tar.gz",
+            "codex-aarch64-unknown-linux-musl.zst"
+          ],
+          "guest_binary": {
+            "package": "https://registry.npmjs.org/@openai%2fcodex/0.172.0-linux-arm64",
+            "member": "package/vendor/aarch64-unknown-linux-musl/bin/codex",
+            "bytes": 314123416,
+            "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-arm64.tgz",
+            "verified_integrity": true
+          },
+          "abi": {
+            "arm64_musl": true,
+            "standalone_arm64_gnu_listed_in_pinned_release": false
+          },
+          "measured_elf": "ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, stripped"
+        },
+        "claude": {
+          "manifest": "https://registry.npmjs.org/@anthropic-ai%2fclaude-code/2.1.332",
+          "optional_arm64_linux_packages": {
+            "@anthropic-ai/claude-code-linux-arm64": "2.1.332",
+            "@anthropic-ai/claude-code-linux-arm64-musl": "2.1.332"
+          },
+          "guest_binary": {
+            "package": "https://registry.npmjs.org/@anthropic-ai%2fclaude-code-linux-arm64/2.1.332",
+            "member": "package/claude",
+            "bytes": 385475840,
+            "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.332.tgz",
+            "verified_integrity": true
+          },
+          "abi": {
+            "arm64_glibc": true,
+            "arm64_musl": true
+          },
+          "measured_elf": "ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-aarch64.so.1, for GNU/Linux 3.7.0, BuildID[sha1]=297096e35af91e65119b5fc7624ebd7626d66e24, not stripped"
+        },
+        "agy": {
+          "installer": "https://antigravity.google/cli/install.sh",
+          "manifests": {
+            "linux_arm64": {
+              "manifest": "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json",
+              "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-arm/cli_linux_arm64.tar.gz",
+              "version": "1.5.20",
+              "artifact_http_status": 200,
+              "artifact_header": {
+                "elf_machine": 183,
+                "has_pt_interp": true,
+                "pt_interp_if_in_prefix": null,
+                "ld_linux_aarch64_reference": true,
+                "glibc_version_references": [
+                  "GLIBC_2.17",
+                  "GLIBC_2.18",
+                  "GLIBC_2.25",
+                  "GLIBC_2.26"
+                ],
+                "member": "antigravity",
+                "compressed_prefix_bytes": 262144
+              }
+            },
+            "linux_arm64_musl": {
+              "manifest": "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64_musl.json",
+              "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-arm-musl/cli_linux_arm64_musl.tar.gz",
+              "version": "1.5.20",
+              "artifact_http_status": 200,
+              "artifact_header": {
+                "elf_machine": 183,
+                "has_pt_interp": false,
+                "pt_interp_if_in_prefix": null,
+                "ld_linux_aarch64_reference": false,
+                "glibc_version_references": [],
+                "member": "antigravity",
+                "compressed_prefix_bytes": 262144
+              }
+            }
+          },
+          "abi": {
+            "arm64_glibc": true,
+            "arm64_musl": true,
+            "guest_execution": "not tested"
+          }
+        }
+      },
+      "guest_cli_versions": {
+        "codex": {
+          "command": "codex --version",
+          "output": "codex-cli 0.172.0\nEXIT 0",
+          "elapsed_ms": 480.948,
+          "pass": true
+        },
+        "claude": {
+          "command": "claude --version",
+          "output": "2.1.332 (Claude Code)\nEXIT 0",
+          "elapsed_ms": 4074.551,
+          "pass": true
+        },
+        "ready_ms": 615.256,
+        "poweroff": {
+          "helper_exit_ms": 80.551,
+          "xpc_exit_ms": 69.32,
+          "all_exit_ms": 80.551,
+          "helper_returns": [
+            0
+          ],
+          "observed_xpc_count": 1
+        }
+      },
+      "inventory_verified": true,
+      "initial_cli_attempt_before_fixture_fix": {
+        "codex": {
+          "command": "codex --version",
+          "output": "codex-cli 0.172.0\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir \"/tmp\" (codex_home: AbsolutePathBuf(\"/tmp/.codex\"))\nEXIT 0",
+          "elapsed_ms": 1244.873,
+          "pass": false
+        },
+        "claude": {
+          "command": "claude --version",
+          "output": "/tmp/claude: error while loading shared libraries: librt.so.1: cannot open shared object file: No such file or directory\nEXIT 127",
+          "elapsed_ms": 805.788,
+          "pass": false
+        },
+        "ready_ms": 1373.589,
+        "poweroff": {
+          "helper_exit_ms": 90.096,
+          "xpc_exit_ms": 77.999,
+          "all_exit_ms": 90.096,
+          "helper_returns": [
+            0
+          ],
+          "observed_xpc_count": 1
+        }
+      }
+    },
+    "E-L3-5": {
+      "probe_round_trip_ms": 5.91,
+      "identity_round_trip_ms": 4.785,
+      "probe": {
+        "root_uid": "0",
+        "root_vsock": "true",
+        "unlisted_errno": "104",
+        "Uid": "1000\t1000\t1000\t1000",
+        "Gid": "1000\t1000\t1000\t1000",
+        "Groups": "",
+        "CapEff": "0000000000000000",
+        "NoNewPrivs": "1",
+        "Seccomp": "2",
+        "workspace_rw": "true",
+        "external_errno": "101",
+        "vsock_errno": "1",
+        "probe_exit": "0"
+      },
+      "interfaces": [
+        "lo"
+      ],
+      "dmi_present": false,
+      "identity_fields": [
+        "/etc/hostname",
+        "/etc/machine-id",
+        "/etc/resolv.conf",
+        "/proc/1/environ",
+        "/proc/cmdline",
+        "/proc/sys/kernel/hostname",
+        "dmi_present",
+        "env/HOME",
+        "env/HTTPS_PROXY",
+        "env/NO_PROXY",
+        "env/PATH",
+        "env/TERM",
+        "net"
+      ],
+      "machine_id_present": false,
+      "identity_scan": {
+        "username": false,
+        "personal_path": false,
+        "hardware_uuid": false,
+        "host_canary": false
+      },
+      "output_scan": {
+        "username": false,
+        "personal_path": false,
+        "hardware_uuid": false,
+        "host_canary": false
+      },
+      "serial_scan": {
+        "username": false,
+        "personal_path": false,
+        "hardware_uuid": false,
+        "host_canary": false
+      },
+      "pass": true
+    }
+  },
+  "measurement_notes": [
+    "Fresh VM launch to completed Ready/echo/OK exchange; host filesystem cache not evicted.",
+    "Process exit times are monotonic observations using ps snapshots and Popen.poll. XPC attribution uses isolated before/after PID sets; no unrelated service is terminated.",
+    "RSS is the ps resident set in KiB at Ready. Throughput is a single 64 MiB host-to-guest stream through validated ACK, excluding FD setup and Release.",
+    "Rescue covers a synced file, original VM SIGKILL, fresh read-only VZ attachment and ext4 norecovery. This fixture does not run the product daemon.",
+    "The proxy tunnel uses guest curl with a verified local TLS certificate. The reverse proxy and upstream are separate HTTP endpoints in the fixture; the SSE stream is synthetic.",
+    "No CLI account login. The non-allowlisted port is tested by root guestd to reach the host transport. uid 1000 is independently blocked at socket creation.",
+    "The first full initramfs lacked the crc32c_generic crypto provider. EXT4-fs (vda): Cannot load crc32c driver. Including the matching kernel module resolved the boot failure.",
+    "CLI version command timings also include copying the verified executable from its read-only block device inside the guest."
+  ],
+  "tracked_clean_before": true,
+  "earlier_formal_observations": {
+    "single_ready_ms": 320.27,
+    "eight_ready": 8,
+    "eight_fuse_ms": 55.26,
+    "eight_launch_to_exit_ms": 802.794,
+    "bulk_64_mib_ms": 76.729,
+    "bulk_mib_per_s": 834.104,
+    "post_deallocation_pong": true
+  },
+  "cleanup": {
+    "pgrep": {
+      "helper": {
+        "returncode": 1,
+        "pids": []
+      },
+      "rust_controller": {
+        "returncode": 1,
+        "pids": []
+      },
+      "xpc": {
+        "returncode": 1,
+        "pids": []
+      },
+      "gateway_driver": {
+        "returncode": 1,
+        "pids": []
+      }
+    },
+    "ps_xpc_pids": [],
+    "mock_socket_absent_before_removal": true,
+    "commands": [
+      "ps -axo pid=,ppid=,rss=,comm=",
+      "pgrep -f '^(.*/)?macos-vm-host-spike( |$)'",
+      "pgrep -f '^(.*/)?control-spike( |$)'",
+      "pgrep -f '^(.*/)?com[.]apple[.]Virtualization[.]VirtualMachine( |$)'",
+      "git status --porcelain=v1 --untracked-files=all"
+    ],
+    "eight_vm_pids_still_in_ps": [],
+    "all_processes_gone": true,
+    "scratch_allocated_kib_before_delete": 1774268,
+    "retained_entries": [
+      "results.json",
+      "src"
+    ],
+    "only_requested_artifacts": true,
+    "retained_src_files": [
+      "Cargo.lock",
+      "Cargo.toml",
+      "build.sh",
+      "control.rs",
+      "entitlements.plist",
+      "fetch.py",
+      "finalize.py",
+      "gateway.py",
+      "guest.rs",
+      "host.swift",
+      "image.py",
+      "inventory.py",
+      "live.py",
+      "measure.py",
+      "run.sh",
+      "wire.c",
+      "wire.h"
+    ],
+    "tracked_clean_after": true,
+    "scratch_absent": true,
+    "final_inventory_rechecked_after_removing_transient_audit_output": true
+  },
+  "all_five_pass": true,
+  "results_json_privacy": {
+    "username_absent": true,
+    "personal_path_absent": true,
+    "hardware_uuid_absent": true,
+    "synthetic_secret_absent": true
+  }
+}

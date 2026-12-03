@@ -18,6 +18,7 @@ const ROOT_DIR = path.resolve(__dirname, "..");
 
 const exeExt = process.platform === "win32" ? ".exe" : "";
 const ATOMIUMD_BIN = path.join(ROOT_DIR, "target", "debug", `atomiumd${exeExt}`);
+const ATOMIUM_PORTAL_BIN = path.join(ROOT_DIR, "target", "debug", "atomium-portal" + exeExt);
 const ATOMIUM_CLI_BIN = path.join(ROOT_DIR, "target", "debug", `atomium-cli${exeExt}`);
 
 async function fileExists(p) {
@@ -32,11 +33,11 @@ async function fileExists(p) {
 async function ensureBinaries() {
   const hasDaemon = await fileExists(ATOMIUMD_BIN);
   const hasCli = await fileExists(ATOMIUM_CLI_BIN);
-  if (!hasDaemon || !hasCli) {
+  if (!hasDaemon || !hasCli || !(await fileExists(ATOMIUM_PORTAL_BIN))) {
     await execFileAsync(
       "cargo",
       ["build", "-p", "atomiumd", "-p", "atomium-cli"],
-      { cwd: ROOT_DIR, maxBuffer: 10 * 1024 * 1024 },
+      { cwd: ROOT_DIR, env: { ...process.env, TMPDIR: "/tmp", CARGO_TARGET_DIR: path.join(ROOT_DIR, "target") }, maxBuffer: 10 * 1024 * 1024 },
     );
   }
 }
@@ -183,7 +184,10 @@ class UnixSocketNdjsonTransport {
 test("cross-layer E2E: atomiumd + AtomiumClient + atomium-cli", async () => {
   await ensureBinaries();
 
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "atomium-e2e-"));
+  const nativeTemp = process.platform === "darwin"
+    ? (await execFileAsync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"])).stdout.trim()
+    : os.tmpdir();
+  const tmpDir = await fs.mkdtemp(path.join(nativeTemp, "atomium-e2e-"));
   const sockPath = path.join(tmpDir, "d.sock");
   const dbPath = path.join(tmpDir, "db.sqlite");
   const cjsOutDir = path.join(tmpDir, "client-cjs");
@@ -233,10 +237,14 @@ test("cross-layer E2E: atomiumd + AtomiumClient + atomium-cli", async () => {
 
     const capabilities = await client.daemonCapabilities();
     assert.equal(capabilities.protocol_version, "1.3");
-    assert.deepEqual(capabilities.portals, []);
+    assert.deepEqual(capabilities.portals, ["url.open"]);
     assert.ok(capabilities.deprecated.includes("subscriptions.activate"));
     for (const method of ["daemon.capabilities", "privacy.matrix", "privacy.probe"]) {
       assert.ok(capabilities.methods.includes(method));
+    }
+    for (const method of ["portals.grants_self", "portals.invoke"]) {
+      assert.ok(!capabilities.methods.includes(method));
+      await assert.rejects(client.call(method, {}), error => error.code === -32601);
     }
     const privacy = await client.privacyMatrix();
     assert.equal(privacy.items.length, 11);
@@ -245,7 +253,7 @@ test("cross-layer E2E: atomiumd + AtomiumClient + atomium-cli", async () => {
     const probes = await client.privacyProbe({ probe_ids: null });
     assert.equal(probes.all_mandatory_passed, process.platform === "darwin");
     if (process.platform === "darwin") {
-      assert.equal(probes.evidence.length, 7);
+      assert.equal(probes.evidence.length, 10);
       assert.ok(probes.evidence.every(item => item.mandatory && item.passed));
       assert.match(probes.evidence.find(item => item.probe_id === "control_socket_connect_denied").actual, /target=control_socket/);
       const partial = await client.privacyProbe({ probe_ids: ["iokit_identity_denied"] });
@@ -284,6 +292,14 @@ test("cross-layer E2E: atomiumd + AtomiumClient + atomium-cli", async () => {
     assert.equal(listRes.profiles.length, 1);
     assert.equal(listRes.profiles[0].id, "e2e-profile-1");
     assert.equal(listRes.profiles[0].display_name, "E2E Codex Profile");
+
+    const injection = {kind: "injected", vault_blob_id: "fixture-ref", upstream_origin: "https://api.example.com", inject: {kind: "header", name: "x-api-key"}};
+    await client.call("profiles.upsert", {...testProfile, id: "fixed-origin", credential: injection});
+    const refreshed = await client.call("profiles.list");
+    assert.deepEqual(refreshed.profiles.find(p => p.id === "fixed-origin").credential, injection);
+    for (const name of ["Host", "Content-Length", "Connection", "Transfer-Encoding", "x-api-key\r\n"]) {
+      await assert.rejects(client.call("profiles.upsert", {...testProfile, credential: {...injection, inject: {kind: "header", name}}}));
+    }
 
     // 4. atomium-cli daemon --socket <sock>
     const cliDaemonOut = await execFileAsync(
@@ -383,6 +399,11 @@ test("cross-layer E2E: atomiumd + AtomiumClient + atomium-cli", async () => {
     await fs.writeFile(path.join(hostRepo, "src", "app.txt"), "baseline-v1\n", "utf8");
     await fs.writeFile(path.join(hostRepo, ".env"), "SECRET=exclude-me\n", "utf8");
 
+    assert.deepEqual(await client.listRetainedDisks(), []);
+    const retainedCli = await execFileAsync(ATOMIUM_CLI_BIN, ["workspace", "--socket", sockPath, "retained-list"]);
+    assert.deepEqual(JSON.parse(retainedCli.stdout), { disks: [] });
+    await assert.rejects(client.rescueWorkspace("missing-disk"));
+    await assert.rejects(client.discardRetainedDisk("missing-disk"));
     const ws = await client.importWorkspace({
       source_dir: hostRepo,
       workspace_id: "e2e-ws-1",
@@ -477,6 +498,135 @@ test("cross-layer E2E: atomiumd + AtomiumClient + atomium-cli", async () => {
     assert.equal(await fs.readFile(path.join(hostRepo, "src", "app.txt"), "utf8"), "candidate-v2\n");
     assert.equal(await fs.readFile(path.join(hostRepo, "added.txt"), "utf8"), "new-file\n");
     assert.equal(await fs.readFile(path.join(hostRepo, ".env"), "utf8"), "SECRET=exclude-me\n");
+    await client.captureSubscription({
+      profile_id: "e2e-portal-second",
+      display_name: "Portal isolation fixture",
+      raw_secret_b64: syntheticOauth,
+    });
+    const idle = await client.startRun({
+      profile_id: "e2e-oauth-acct",
+      program: "/bin/sleep",
+      args: ["60"],
+    });
+    const portalDir = await fs.realpath(path.join(tmpDir, "runs", "p"));
+    const [foreignName] = await fs.readdir(portalDir);
+    assert.match(foreignName, /^[0-9a-f]{12}\.s$/);
+    const foreign = path.join(portalDir, foreignName);
+    const control = await fs.realpath(sockPath);
+    const dirStat = await fs.stat(portalDir);
+    const socketStat = await fs.lstat(foreign);
+    assert.equal(dirStat.uid, process.getuid());
+    assert.equal(dirStat.mode & 0o777, 0o700);
+    assert.equal(socketStat.uid, process.getuid());
+    assert.equal(socketStat.mode & 0o777, 0o600);
+    assert.ok(socketStat.isSocket());
+
+    const portalTiming = performance.now();
+    const portalScript = String.raw`
+import errno, json, os, shutil, socket, subprocess, sys
+own = os.environ["ATOMIUM_PORTAL_SOCKET"]
+foreign, control = sys.argv[1:]
+def connect(target):
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.settimeout(2)
+        try:
+            stream.connect(target)
+        except OSError as err:
+            return err.errno
+        return 0
+with socket.socket(socket.AF_UNIX) as stream:
+    stream.settimeout(2)
+    stream.connect(own)
+    messages = stream.makefile("rwb")
+    for method, expected in [("portals.grants_self", None), ("daemon.ping", -32601)]:
+        request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}
+        messages.write(json.dumps(request).encode() + b"\n")
+        messages.flush()
+        result = json.loads(messages.readline())
+        if expected is None:
+            assert result["result"]["session_id"]
+        else:
+            assert result["error"]["code"] == expected
+if sys.platform == "darwin":
+    os.chdir(os.environ["TMPDIR"])
+    for i, target in enumerate([foreign, control]):
+        alias = "alias" + str(i)
+        os.symlink(target, alias)
+        for form, spelling in enumerate([target, target.removeprefix("/private"), alias]):
+            observed = connect(spelling)
+            assert observed in [errno.EPERM, errno.EACCES], (i, form, observed)
+    os.stat(os.path.dirname(own))
+    try:
+        os.listdir(os.path.dirname(own))
+    except OSError as err:
+        assert err.errno in [errno.EACCES, errno.EPERM]
+    else:
+        raise AssertionError("portal directory enumeration allowed")
+shim = os.path.dirname(os.environ["BROWSER"])
+assert os.path.basename(shim) == "shim"
+for name in ["open", "xdg-open"]:
+    assert shutil.which(name) == os.path.join(shim, name)
+for argv in [[os.path.join(shim, "open"), "https://example.com/path"], [os.environ["BROWSER"], "--", "https://example.org/"]]:
+    outcome = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=12)
+    assert outcome.returncode == 1
+assert subprocess.run([os.path.join(shim, "xdg-open"), "-a", "invalid"], capture_output=True, timeout=3).returncode == 1
+print("portal fixtures passed")
+`;
+    const box = await client.startRun({
+      profile_id: "e2e-portal-second",
+      program: process.platform === "darwin" && await fileExists("/opt/homebrew/bin/python3")
+        ? "/opt/homebrew/bin/python3"
+        : process.platform === "darwin" && await fileExists("/Library/Developer/CommandLineTools/usr/bin/python3")
+          ? "/Library/Developer/CommandLineTools/usr/bin/python3"
+          : "/usr/bin/python3",
+      args: ["-c", portalScript, foreign, control],
+    });
+    assert.ok(box.session_id);
+    assert.notEqual(box.session_id, idle.session_id);
+    const seen = new Set();
+    const portalDeadline = Date.now() + 10_000;
+    while (seen.size < 2 && Date.now() < portalDeadline) {
+      const pending = await client.pendingPortals({ session_id: box.session_id });
+      for (const request of pending.requests) {
+        assert.ok(request.request_id.startsWith("preq-"));
+        assert.equal(request.session_id, box.session_id);
+        assert.match(request.url_digest, /^sha256:[0-9a-f]{64}$/);
+        assert.equal((await client.decidePortal({ request_id: request.request_id, decision: "deny" })).opened, false);
+        seen.add(request.request_id);
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const fixtureErrors = receivedEvents
+      .filter(event => event.run_id === box.run_id && event.payload.stream === "stderr")
+      .map(event => event.payload.line
+        .replaceAll(/"[^"]*"/g, '"<redacted>"')
+        .replaceAll(/'[^']*'/g, "'<redacted>'"));
+    assert.equal(seen.size, 2, "both shim invocations reached the portal. " + fixtureErrors.slice(-5).join(" "));
+
+    const boxDeadline = Date.now() + 5000;
+    while (Date.now() < boxDeadline && !receivedEvents.some(event =>
+      event.run_id === box.run_id && event.payload.type === "status_changed" && event.payload.status === "completed"
+    )) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const boxResult = await client.getRun(box.run_id);
+    assert.equal(boxResult.exit_code, 0);
+    assert.equal(boxResult.status, "completed");
+    assert.ok(receivedEvents.some(event => event.run_id === box.run_id && event.payload.line === "portal fixtures passed"));
+    assert.equal(receivedEvents.filter(event => event.session_id === box.session_id && event.payload.type === "portal_decided").length, 2);
+    const grant = await client.createGrant({
+      session_id: idle.session_id,
+      portal: "url.open",
+      scope: { portal: "url.open", host: "example.com", path_prefix: "/", query: { allowed_keys: [], pinned: [], allow_fragment: false } },
+      mode: "deny",
+    });
+    assert.equal((await client.listGrants({ session_id: idle.session_id }))[0].grant_id, grant.grant_id);
+    assert.equal((await client.revokeGrant(grant.grant_id)).revoked, true);
+    assert.equal((await client.revokeGrant(grant.grant_id)).revoked, false);
+    await client.cancelRun(idle.run_id);
+    assert.ok(!(await fileExists(foreign)));
+    console.log("Portal isolation, shim and control round trip", (performance.now() - portalTiming).toFixed(2), "ms");
+
     await assert.rejects(client.daemonPanic({ reason: "x".repeat(257) }), error => error.code === -32602);
     const panicRun = await client.call("runs.start", { profile_id: "e2e-oauth-acct", program: "/bin/sh", args: ["-c", "sleep 60"] });
     const panicResult = await client.daemonPanic({ reason: "E2E bounded stop" });

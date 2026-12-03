@@ -12,7 +12,7 @@ use crate::state::{now_ms, DaemonState};
 
 pub(crate) fn broker_err_to_rpc(err: BrokerError) -> RpcErr {
     let code = err.rpc_code();
-    let msg = err.to_string();
+    let msg = atomium_core::private_paths::display_text(&err.to_string());
     let data = match &err {
         BrokerError::BaselineConflict {
             expected_baseline_digest,
@@ -25,19 +25,39 @@ pub(crate) fn broker_err_to_rpc(err: BrokerError) -> RpcErr {
             "actual_target_digest": actual_target_digest,
             "drifted_paths": drifted_paths,
         })),
+        BrokerError::ReservedPath(_) => Some(serde_json::json!({"kind": "reserved_path"})),
+        BrokerError::CaseFoldCollision(_) => {
+            Some(serde_json::json!({"kind": "case_fold_collision"}))
+        }
+        BrokerError::CaseOnlyRename(_) => {
+            Some(serde_json::json!({"kind": "case_only_rename_unsupported"}))
+        }
         _ => None,
     };
     (code, msg, data)
 }
 
-pub(crate) fn handle_workspaces_import(
+pub(crate) async fn handle_workspaces_import(
     state: &DaemonState,
     req: WorkspaceImportRequest,
 ) -> std::result::Result<WorkspaceSnapshot, RpcErr> {
+    let _guard = state.broker_lock.lock().await;
+    if let Some(id) = &req.workspace_id {
+        let key = format!("workspace:{id}");
+        if state
+            .leases
+            .list_active_leases()
+            .map_err(|_| (-32000, "lease check failed".into(), None))?
+            .iter()
+            .any(|l| l.resource_key == key)
+        {
+            return Err((-32009, "workspace busy".into(), None));
+        }
+    }
     state
         .broker
         .import_and_record(Path::new(&req.source_dir), req.workspace_id, req.limits)
-        .map_err(|e| (e.rpc_code(), e.to_string(), None))
+        .map_err(broker_err_to_rpc)
 }
 
 pub(crate) fn handle_workspaces_list(
@@ -64,6 +84,19 @@ pub(crate) async fn handle_candidates_freeze(
     state: &DaemonState,
     req: CandidateFreezeRequest,
 ) -> std::result::Result<CandidateSnapshot, RpcErr> {
+    if (state.l3_config().is_some()
+        && state
+            .broker
+            .vm_workspace_run(&req.workspace_id)
+            .map_err(|_| (-32000, "workspace generation unavailable".into(), None))?
+            .is_some())
+        || req
+            .run_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("l3-"))
+    {
+        return crate::l3::freeze_l3(state, &req).await;
+    }
     let _broker_guard = state.broker_lock.lock().await;
     let workspace = state
         .broker
@@ -196,6 +229,50 @@ pub(crate) fn handle_candidates_get(
     }
 }
 
+fn check_exportable_run(
+    state: &DaemonState,
+    c: &CandidateSnapshot,
+    run_id: &str,
+) -> Result<(), RpcErr> {
+    let blocked = || (-32011, "run is not exportable".into(), None);
+    let run = state.runs.get(run_id).map_err(|_| blocked())?;
+    if run_id.starts_with("l3-")
+        && (run.is_none()
+            || !state
+                .broker
+                .vm_binding_matches(&c.workspace_id, run_id, &c.baseline_digest)
+                .map_err(|_| blocked())?)
+    {
+        return Err(blocked());
+    }
+    if c.crash_consistent_only {
+        let r = run.ok_or_else(blocked)?;
+        let hash = c.source_disk_sha256.as_deref().unwrap_or_default();
+        if c.run_id.as_deref() != Some(run_id)
+            || c.retained_disk_id.as_deref() != Some(run_id)
+            || hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || !r.cleanup_verified
+            || r.status != TaskStatus::Stopped
+        {
+            return Err(blocked());
+        }
+    } else if run.is_some_and(|r| {
+        matches!(
+            r.status,
+            TaskStatus::Revoking
+                | TaskStatus::Stopping
+                | TaskStatus::Interrupted
+                | TaskStatus::CleanupUnverified
+                | TaskStatus::Blocked
+        ) || r.status == TaskStatus::Stopped && (r.exit_code.is_none() || r.reason.is_some())
+            || run_id.starts_with("l3-") && !r.cleanup_verified
+    }) {
+        return Err(blocked());
+    }
+    Ok(())
+}
+
 pub(crate) async fn handle_approvals_request(
     state: &DaemonState,
     req: ApprovalCreateRequest,
@@ -247,47 +324,45 @@ pub(crate) async fn handle_approvals_request(
             )
         })?;
 
-    let run_id = req
+    if candidate
         .run_id
-        .or_else(|| candidate.run_id.clone())
-        .unwrap_or_else(|| format!("ws-{}", candidate.workspace_id));
-
-    // If bound to a recorded run that was cancelled/interrupted/unverified, block approval creation.
-    if let Ok(Some(run_rec)) = state.runs.get(&run_id) {
-        let disallowed = matches!(
-            run_rec.status,
-            TaskStatus::Revoking
-                | TaskStatus::Stopping
-                | TaskStatus::Interrupted
-                | TaskStatus::CleanupUnverified
-                | TaskStatus::Blocked
-        ) || (run_rec.status == TaskStatus::Stopped
-            && run_rec.exit_code.is_none());
-        if disallowed {
-            return Err((
-                -32011,
-                format!(
-                    "run {run_id} is in non-exportable state {:?}; approval blocked",
-                    run_rec.status
-                ),
-                None,
-            ));
-        }
+        .as_ref()
+        .zip(req.run_id.as_ref())
+        .is_some_and(|(bound, requested)| bound != requested)
+    {
+        return Err((-32011, "candidate run binding mismatch".into(), None));
     }
-
+    let run_id = candidate
+        .run_id
+        .clone()
+        .or(req.run_id)
+        .unwrap_or_else(|| format!("ws-{}", candidate.workspace_id));
+    check_exportable_run(state, &candidate, &run_id)?;
     let action_kind = req.action_kind.unwrap_or_else(|| "export_patch".into());
+    if action_kind == "export_patch" {
+        state
+            .broker
+            .validate_export_plan(&candidate, &workspace)
+            .map_err(broker_err_to_rpc)?;
+    }
     let target_dir = workspace.source_dir.clone();
     let summary = req.summary.unwrap_or_else(|| {
         format!(
-            "Export candidate {} (+{} ~{} -{}) to {}",
+            "Export candidate {} (+{} ~{} -{}) for workspace {}",
             candidate.candidate_id,
             candidate.diff.added_files,
             candidate.diff.modified_files,
             candidate.diff.deleted_files,
-            target_dir
+            workspace.workspace_id
         )
     });
 
+    let summary = atomium_core::private_paths::display_text(&summary);
+    let summary = if candidate.crash_consistent_only {
+        format!("Crash-consistent recovery. Review for incomplete writes. {summary}")
+    } else {
+        summary
+    };
     let approval = ApprovalRequest {
         approval_id: format!("appr-{}", uuid::Uuid::now_v7()),
         run_id: run_id.clone(),
@@ -358,8 +433,19 @@ pub(crate) async fn handle_approvals_resolve(
             .get_candidate(cid)
             .map_err(broker_err_to_rpc)?
             .ok_or_else(|| (-32004, format!("candidate_id not found: {cid}"), None))?;
+        check_exportable_run(state, &candidate, &pending.run_id)?;
+        if candidate.crash_consistent_only
+            && (req.baseline_digest.as_ref() != Some(&candidate.baseline_digest)
+                || req.patch_digest.as_ref() != Some(&candidate.patch_digest))
+        {
+            return Err((
+                -32001,
+                "rescued candidate requires all review digests".into(),
+                None,
+            ));
+        }
         let target_dir = match &pending.target_dir {
-            Some(dir) => PathBuf::from(dir),
+            Some(dir) => atomium_core::private_paths::expand_path(dir),
             None => {
                 let ws = state
                     .broker
@@ -441,9 +527,155 @@ mod workspace_freeze_review_tests {
     use crate::session_engine::handle_runs_start;
 
     #[tokio::test]
+    async fn approval_preserves_absolute_target_and_sanitizes_production_events() {
+        let Some(root) = std::env::var_os("ATOMIUM_TEST_PRIVATE_HOME").map(PathBuf::from) else {
+            let root =
+                std::env::temp_dir().join(format!("approval-private-{}", uuid::Uuid::now_v7()));
+            fs::create_dir_all(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["rpc::workspaces::workspace_freeze_review_tests::approval_preserves_absolute_target_and_sanitizes_production_events", "--exact", "--nocapture"])
+                .env("ATOMIUM_TEST_PRIVATE_HOME", &root).env("HOME", &root)
+                .env_remove("ATOMIUM_BROKER_DIR").output().unwrap();
+            let success = output.status.success();
+            let marker = root.file_name().unwrap().to_string_lossy();
+            let clean = [&output.stdout, &output.stderr].into_iter().all(|bytes| {
+                !bytes
+                    .windows(marker.len())
+                    .any(|part| part == marker.as_bytes())
+            });
+            fs::remove_dir_all(root).unwrap();
+            assert!(clean, "identity reached test output");
+            assert!(success, "production approval privacy child failed");
+            return;
+        };
+        let marker = root.file_name().unwrap().to_string_lossy();
+        let source = root.join("project");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("sample"), b"original").unwrap();
+        let state = DaemonState::open(&root.join("state.sqlite")).unwrap();
+        let ws = state.broker.import_and_record(&source, None, None).unwrap();
+        fs::write(Path::new(&ws.working_dir).join("sample"), b"updated").unwrap();
+        let candidate = state
+            .broker
+            .freeze_candidate(&ws.workspace_id, None, None, None)
+            .unwrap()
+            .0;
+        let mut live = state.subscribe_live_events();
+        let approval = handle_approvals_request(
+            &state,
+            ApprovalCreateRequest {
+                candidate_id: candidate.candidate_id,
+                candidate_digest: candidate.candidate_digest,
+                run_id: None,
+                action_kind: None,
+                summary: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            approval
+                .target_dir
+                .as_ref()
+                .is_some_and(|p| Path::new(p).is_absolute()),
+            "approval target lost absolute-path contract"
+        );
+        assert!(
+            approval
+                .target_dir
+                .as_ref()
+                .is_some_and(|p| Path::new(p) == source),
+            "approval target changed"
+        );
+        let listed = handle_approvals_list(&state).unwrap();
+        assert!(
+            listed
+                .first()
+                .is_some_and(|p| p.target_dir == approval.target_dir),
+            "approval list target differs"
+        );
+        let event = live.recv().await.unwrap();
+        let replay = state.leases.query_events_after(0).unwrap();
+        for value in [
+            serde_json::to_string(&event).unwrap(),
+            serde_json::to_string(&replay).unwrap(),
+        ] {
+            assert!(
+                !value.contains(marker.as_ref()),
+                "identity reached production event"
+            );
+        }
+        fn inspect(dir: &Path, marker: &[u8]) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    inspect(&path, marker);
+                } else {
+                    let bytes = fs::read(path).unwrap();
+                    assert!(
+                        !bytes.windows(marker.len()).any(|part| part == marker),
+                        "identity reached persistent state"
+                    );
+                }
+            }
+        }
+        inspect(&root, marker.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn approval_checks_actual_parent_spelling_before_persisting() {
+        let root = crate::state::test_socket_temp_dir("ws");
+        let host = root.join("host");
+        fs::create_dir_all(host.join("SOURCE")).unwrap();
+        let state = DaemonState::open(&root.join("state.sqlite")).unwrap();
+        let ws = state.broker.import_and_record(&host, None, None).unwrap();
+        let work = Path::new(&ws.working_dir);
+        fs::create_dir(work.join("source")).unwrap();
+        fs::write(work.join("source/new"), b"fixture").unwrap();
+        let candidate = state
+            .broker
+            .freeze_candidate(&ws.workspace_id, None, None, None)
+            .unwrap()
+            .0;
+        let request = ApprovalCreateRequest {
+            candidate_id: candidate.candidate_id,
+            candidate_digest: candidate.candidate_digest,
+            run_id: None,
+            action_kind: None,
+            summary: None,
+        };
+        let err = handle_approvals_request(&state, request).await.unwrap_err();
+        assert_eq!(
+            (err.0, err.2),
+            (
+                -32012,
+                Some(serde_json::json!({"kind":"case_fold_collision"}))
+            )
+        );
+        assert!(state.approvals.list().unwrap().is_empty());
+        assert!(!host.join("SOURCE/new").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn broker_path_kinds_are_machine_readable() {
+        for (err, kind) in [
+            (BrokerError::ReservedPath("p".into()), "reserved_path"),
+            (
+                BrokerError::CaseOnlyRename("p".into()),
+                "case_only_rename_unsupported",
+            ),
+        ] {
+            let (code, _, data) = broker_err_to_rpc(err);
+            assert_eq!(code, -32012);
+            assert_eq!(data.unwrap()["kind"], kind);
+        }
+    }
+
+    #[tokio::test]
     async fn freeze_rejects_workspace_lease_before_active_run_registration() {
-        let root =
-            std::env::temp_dir().join(format!("atomium-freeze-review-{}", uuid::Uuid::now_v7()));
+        let root = crate::state::test_socket_temp_dir("ws");
         fs::create_dir_all(root.join("host")).unwrap();
         fs::write(root.join("host/file"), b"baseline").unwrap();
         let state = Arc::new(DaemonState::open(&root.join("state.sqlite")).unwrap());
@@ -489,8 +721,7 @@ mod workspace_freeze_review_tests {
 
     #[tokio::test]
     async fn freeze_is_rejected_at_spawn_hook_and_failed_spawn_removes_pending_run() {
-        let root =
-            std::env::temp_dir().join(format!("atomium-spawn-review-{}", uuid::Uuid::now_v7()));
+        let root = crate::state::test_socket_temp_dir("ws");
         fs::create_dir_all(root.join("host")).unwrap();
         fs::write(root.join("host/file"), b"baseline").unwrap();
         let state = Arc::new(

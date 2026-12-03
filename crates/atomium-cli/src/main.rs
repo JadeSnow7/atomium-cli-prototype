@@ -37,13 +37,28 @@ enum Commands {
         emit_evidence: Option<PathBuf>,
     },
     /// Print quick runtime probe summary
-    Probe,
+    Probe {
+        #[arg(long)]
+        emit_evidence: Option<PathBuf>,
+    },
     /// Check daemon socket connectivity
     Daemon {
         #[command(subcommand)]
         action: Option<DaemonCommands>,
         #[arg(long, global = true)]
         socket: Option<PathBuf>,
+    },
+    Grant {
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        action: GrantCommands,
+    },
+    Portal {
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        action: PortalCommands,
     },
     Capabilities {
         #[arg(long)]
@@ -95,6 +110,71 @@ enum Commands {
         #[command(subcommand)]
         action: ApprovalCommands,
     },
+}
+
+#[derive(Subcommand)]
+enum GrantCommands {
+    List {
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    Create {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        path_prefix: String,
+        #[arg(long, value_enum)]
+        mode: GrantModeArg,
+        #[arg(long)]
+        expires_at_ms: Option<i64>,
+        #[arg(long)]
+        uses_left: Option<u32>,
+        #[arg(long)]
+        allowed_key: Vec<String>,
+        #[arg(long, value_parser = query_pin)]
+        pin: Vec<atomium_protocol::QueryPin>,
+        #[arg(long)]
+        allow_fragment: bool,
+    },
+    Revoke {
+        grant_id: String,
+    },
+}
+
+fn query_pin(value: &str) -> Result<atomium_protocol::QueryPin, &'static str> {
+    let (key, value) = value.split_once('=').ok_or("pin must use KEY=VALUE")?;
+    Ok(atomium_protocol::QueryPin {
+        key: key.into(),
+        value: value.into(),
+    })
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GrantModeArg {
+    Allow,
+    Ask,
+    Deny,
+}
+
+#[derive(Subcommand)]
+enum PortalCommands {
+    Pending {
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    Decide {
+        request_id: String,
+        #[arg(value_enum)]
+        decision: PortalDecisionArg,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PortalDecisionArg {
+    AllowOnce,
+    Deny,
 }
 
 #[derive(Subcommand)]
@@ -204,6 +284,13 @@ enum RunCommands {
 
 #[derive(Subcommand)]
 enum WorkspaceCommands {
+    RetainedList,
+    Rescue {
+        retained_disk_id: String,
+    },
+    RetainedDiscard {
+        retained_disk_id: String,
+    },
     /// Import a host directory into the Workspace Broker and compute baseline_digest
     Import {
         source_dir: PathBuf,
@@ -219,7 +306,9 @@ enum WorkspaceCommands {
     /// List imported workspace snapshots
     List,
     /// Show a single workspace snapshot by workspace_id
-    Get { workspace_id: String },
+    Get {
+        workspace_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -413,21 +502,94 @@ async fn execute_run_start(
     Ok(())
 }
 
+async fn offline_probes() -> Result<(
+    atomium_protocol::CapabilitiesReport,
+    Vec<atomium_protocol::ProbeEvidence>,
+)> {
+    let Some(path) = std::env::var_os("ATOMIUM_L3_MANIFEST") else {
+        return MacOsSeatbeltBackend.probe().await;
+    };
+    let config = atomium_runtime::L3VmConfig::from_manifest(path.into());
+    let started = std::time::Instant::now();
+    let checks = tokio::task::spawn_blocking(move || {
+        config
+            .identity()
+            .and_then(|_| config.check_digest_rejection())
+    })
+    .await?;
+    let passed = checks.is_ok();
+    let os_build = if cfg!(target_os = "macos") {
+        Some(atomium_runtime::probes::os_build().await?)
+    } else {
+        None
+    };
+    let caps = atomium_protocol::CapabilitiesReport {
+        schema_version: "atomium-capabilities-v1".into(),
+        os: std::env::consts::OS.into(),
+        os_version: os_build.clone().unwrap_or_else(|| "unknown".into()),
+        os_build,
+        sbpl_template_digest: None,
+        backend: "l3-linux-vm-offline-canary".into(),
+        file_isolation: "unverified".into(),
+        egress_enforcement: "unverified".into(),
+        keychain_isolation: "unverified".into(),
+        location_blocked: "unverified".into(),
+        timezone_policy: "default_configured".into(),
+        notes: vec!["Offline canary checks artifact pins and digest rejection. Live VM and daemon admission require P01..P12.".into()],
+    };
+    let evidence = atomium_protocol::ProbeEvidence {
+        probe_id: "offline_artifact_digest".into(),
+        passed,
+        expected:
+            "all provisioned artifacts match their pins and a changed guestd digest is rejected"
+                .into(),
+        actual: if passed {
+            "artifact pins verified and changed digest rejected"
+        } else {
+            "artifact controls failed"
+        }
+        .into(),
+        mandatory: Some(false),
+        evidence_at_ms: Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?,
+        ),
+        exit_code: None,
+        detail: format!(
+            "scope=offline_canary version=1 elapsed_ms={}",
+            started.elapsed().as_millis()
+        ),
+    };
+    Ok((caps, vec![evidence]))
+}
+
+fn emit_probe_evidence(
+    out_dir: PathBuf,
+    caps: &atomium_protocol::CapabilitiesReport,
+    evidence: &[atomium_protocol::ProbeEvidence],
+) -> Result<()> {
+    std::fs::create_dir_all(&out_dir)?;
+    std::fs::write(
+        out_dir.join("capabilities.json"),
+        serde_json::to_string_pretty(caps)? + "\n",
+    )?;
+    std::fs::write(
+        out_dir.join("evidence.json"),
+        serde_json::to_string_pretty(evidence)? + "\n",
+    )?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Doctor { emit_evidence } => {
-            let backend = MacOsSeatbeltBackend;
-            let (caps, evidences) = backend.probe().await?;
-
+            let (caps, evidences) = offline_probes().await?;
             if let Some(out_dir) = emit_evidence {
-                std::fs::create_dir_all(&out_dir)?;
-                let caps_path = out_dir.join("capabilities.json");
-                let ev_path = out_dir.join("evidence.json");
-                std::fs::write(&caps_path, serde_json::to_string_pretty(&caps)? + "\n")?;
-                std::fs::write(&ev_path, serde_json::to_string_pretty(&evidences)? + "\n")?;
-                println!("Wrote {} and {}", caps_path.display(), ev_path.display());
+                emit_probe_evidence(out_dir, &caps, &evidences)?;
             }
 
             let passed = evidences.iter().filter(|e| e.passed).count();
@@ -449,10 +611,24 @@ async fn main() -> Result<()> {
                 std::process::exit(2);
             }
         }
-        Commands::Probe => {
-            let backend = MacOsSeatbeltBackend;
-            let (caps, _) = backend.probe().await?;
-            println!("{}", serde_json::to_string_pretty(&caps)?);
+        Commands::Probe { emit_evidence } => {
+            let (caps, evidence) = offline_probes().await?;
+            if let Some(out_dir) = emit_evidence {
+                emit_probe_evidence(out_dir, &caps, &evidence)?;
+            }
+            if caps.backend == "l3-linux-vm-offline-canary" {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"scope":"offline_canary","report":caps,"evidence":evidence})
+                    )?
+                );
+                if evidence.iter().any(|e| !e.passed) {
+                    std::process::exit(2);
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&caps)?);
+            }
         }
         Commands::Daemon { socket, action } => {
             if let Some(DaemonCommands::Launchagent { action }) = action {
@@ -473,6 +649,75 @@ async fn main() -> Result<()> {
             let sock = resolve_socket_path(socket);
             let resp = rpc_call(&sock, method, params).await?;
             println!("{}", serde_json::to_string(&resp)?);
+        }
+        Commands::Grant { socket, action } => {
+            use atomium_protocol::{
+                GrantCreateRequest, GrantMode, GrantScope, PortalKind, UrlQueryPolicy,
+            };
+            let (method, params) = match action {
+                GrantCommands::List { session_id } => (
+                    "grants.list",
+                    serde_json::json!({ "session_id": session_id }),
+                ),
+                GrantCommands::Create {
+                    session_id,
+                    host,
+                    path_prefix,
+                    mode,
+                    expires_at_ms,
+                    uses_left,
+                    allowed_key,
+                    pin,
+                    allow_fragment,
+                } => (
+                    "grants.create",
+                    serde_json::to_value(GrantCreateRequest {
+                        session_id,
+                        portal: PortalKind::UrlOpen,
+                        scope: GrantScope::UrlOpen {
+                            host,
+                            path_prefix,
+                            query: UrlQueryPolicy {
+                                allowed_keys: allowed_key,
+                                pinned: pin,
+                                allow_fragment,
+                            },
+                        },
+                        mode: match mode {
+                            GrantModeArg::Allow => GrantMode::Allow,
+                            GrantModeArg::Ask => GrantMode::Ask,
+                            GrantModeArg::Deny => GrantMode::Deny,
+                        },
+                        expires_at_ms,
+                        uses_left,
+                    })?,
+                ),
+                GrantCommands::Revoke { grant_id } => {
+                    ("grants.revoke", serde_json::json!({ "grant_id": grant_id }))
+                }
+            };
+            let result = rpc_call_expect_ok(&resolve_socket_path(socket), method, params).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Commands::Portal { socket, action } => {
+            let (method, params) = match action {
+                PortalCommands::Pending { session_id } => (
+                    "portals.pending",
+                    serde_json::json!({ "session_id": session_id }),
+                ),
+                PortalCommands::Decide {
+                    request_id,
+                    decision,
+                } => (
+                    "portals.decide",
+                    serde_json::json!({ "request_id": request_id, "decision": match decision {
+                        PortalDecisionArg::AllowOnce => "allow_once",
+                        PortalDecisionArg::Deny => "deny",
+                    }}),
+                ),
+            };
+            let result = rpc_call_expect_ok(&resolve_socket_path(socket), method, params).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Commands::Capabilities { socket } => {
             let result = rpc_call_expect_ok(
@@ -667,6 +912,33 @@ async fn main() -> Result<()> {
                     let res =
                         rpc_call_expect_ok(&sock, "workspaces.import", serde_json::to_value(req)?)
                             .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                WorkspaceCommands::RetainedList => {
+                    let res = rpc_call_expect_ok(
+                        &sock,
+                        "workspaces.retained_list",
+                        serde_json::json!({}),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                WorkspaceCommands::Rescue { retained_disk_id } => {
+                    let res = rpc_call_expect_ok(
+                        &sock,
+                        "workspaces.rescue",
+                        serde_json::json!({ "retained_disk_id": retained_disk_id }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                WorkspaceCommands::RetainedDiscard { retained_disk_id } => {
+                    let res = rpc_call_expect_ok(
+                        &sock,
+                        "workspaces.retained_discard",
+                        serde_json::json!({ "retained_disk_id": retained_disk_id }),
+                    )
+                    .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
                 WorkspaceCommands::List => {
