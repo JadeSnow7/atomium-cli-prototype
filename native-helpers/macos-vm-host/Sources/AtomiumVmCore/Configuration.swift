@@ -98,6 +98,11 @@ public enum VmConfiguration {
             throw VmFailure.configuration
         }
     }
+    static func hasNonEmptyDeviceList(_ object: NSObject, key: String) -> Bool {
+        guard object.responds(to: NSSelectorFromString(key)) else { return false }
+        guard let devices = object.value(forKey: key) as? [Any] else { return true }
+        return !devices.isEmpty
+    }
     /// Review the constructed objects, including their bindings, before framework validation.
     public static func validate(_ bound: BoundConfiguration, spec: VmSpec) throws {
         let c = bound.configuration
@@ -115,8 +120,10 @@ public enum VmConfiguration {
               c.storageDevices.count == spec.disks.count, bound.disks.count == spec.disks.count else {
             throw VmFailure.configuration
         }
-        if #available(macOS 15, *), !c.usbControllers.isEmpty { throw VmFailure.configuration }
-        if #available(macOS 27, *), !c.customVirtioDevices.isEmpty { throw VmFailure.configuration }
+        if hasNonEmptyDeviceList(c, key: "usbControllers")
+            || hasNonEmptyDeviceList(c, key: "customVirtioDevices") {
+            throw VmFailure.configuration
+        }
         for (index, device) in c.storageDevices.enumerated() {
             guard device is VZVirtioBlockDeviceConfiguration,
                   let attachment = device.attachment as? VZDiskImageStorageDeviceAttachment,

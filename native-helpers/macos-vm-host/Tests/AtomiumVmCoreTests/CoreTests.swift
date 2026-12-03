@@ -333,4 +333,29 @@ final class CoreTests: XCTestCase {
         var count = 0
         XCTAssertEqual(vm_wire_receive(b, &received, received.count, &count), -1)
     }
+    func testDynamicDeviceListCheckFailsClosedOnNonEmptyOrUnexpectedType() throws {
+        @objcMembers final class ArrayDeviceFixture: NSObject {
+            var customVirtioDevices: [Any] = []
+        }
+        @objcMembers final class UnexpectedTypeDeviceFixture: NSObject {
+            var customVirtioDevices: Any = "unexpected"
+        }
+
+        XCTAssertFalse(VmConfiguration.hasNonEmptyDeviceList(NSObject(), key: "customVirtioDevices"))
+
+        let arrayFixture = ArrayDeviceFixture()
+        XCTAssertFalse(VmConfiguration.hasNonEmptyDeviceList(arrayFixture, key: "customVirtioDevices"))
+        arrayFixture.customVirtioDevices = [NSObject()]
+        XCTAssertTrue(VmConfiguration.hasNonEmptyDeviceList(arrayFixture, key: "customVirtioDevices"))
+
+        let invalidFixture = UnexpectedTypeDeviceFixture()
+        XCTAssertTrue(VmConfiguration.hasNonEmptyDeviceList(invalidFixture, key: "customVirtioDevices"))
+
+        let config = VZVirtualMachineConfiguration()
+        XCTAssertFalse(VmConfiguration.hasNonEmptyDeviceList(config, key: "usbControllers"))
+        XCTAssertFalse(VmConfiguration.hasNonEmptyDeviceList(config, key: "customVirtioDevices"))
+        XCTAssertFalse(VmConfiguration.hasNonEmptyDeviceList(config, key: "networkDevices"))
+        config.networkDevices = [VZVirtioNetworkDeviceConfiguration()]
+        XCTAssertTrue(VmConfiguration.hasNonEmptyDeviceList(config, key: "networkDevices"))
+    }
 }

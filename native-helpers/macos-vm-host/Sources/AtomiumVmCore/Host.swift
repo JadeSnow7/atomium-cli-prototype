@@ -124,7 +124,10 @@ public final class VmHost: NSObject, VZVirtualMachineDelegate, VZVirtioSocketLis
                   vm.socketDevices.count == 1, vm.socketDevices[0] is VZVirtioSocketDevice else {
                 reply("rejected"); return
             }
-            if #available(macOS 15, *), !vm.usbControllers.isEmpty { reply("rejected"); return }
+            if VmConfiguration.hasNonEmptyDeviceList(vm, key: "usbControllers")
+                || VmConfiguration.hasNonEmptyDeviceList(vm, key: "customVirtioDevices") {
+                reply("rejected"); return
+            }
             guard (spec.mode == .readOnlyExtract ? listeners.isEmpty : listeners.count == 2) else { reply("rejected"); return }
             do {
                 try VmConfiguration.challengeDevicePolicy(bound, spec: spec)
