@@ -310,10 +310,17 @@ impl L3LinuxVmBackend {
         m: HostToGuest,
         end: Instant,
     ) -> Result<GuestToHost> {
+        let run_exec = matches!(m, HostToGuest::RunExec { .. });
         let (mut stream, id) = self.open(vm, Purpose::Control, end)?;
         self.send_guest(vm, &stream, &m, None)?;
-        wait_read(&stream, end, || vm.revoked())?;
-        let reply = read_frame(&mut stream, self.generation)?;
+        let reply = loop {
+            wait_read(&stream, end, || vm.revoked())?;
+            let frame = read_frame(&mut stream, self.generation)?;
+            if run_exec && matches!(frame, GuestToHost::Output { .. }) {
+                continue;
+            }
+            break frame;
+        };
         self.release(vm, id, stream, end)?;
         Ok(reply)
     }
@@ -561,31 +568,40 @@ impl L3LinuxVmBackend {
         deadline: Instant,
         manifest: &str,
         started: impl FnOnce() -> Result<()>,
+        mut on_output: impl FnMut(bool, bool, String),
     ) -> Result<i32> {
         let (mut stream, id) = self.open(vm, Purpose::Control, deadline)?;
         self.send_guest(vm, &stream, &command, Some(manifest))?;
         started()?;
         let mut quiesced = false;
-        poll_read(&stream, deadline, || {
-            ensure!(!vm.revoked(), "generation revoked");
-            if !quiesced && vm.freeze_requested() {
-                let (mut storage, id) = self.open(vm, Purpose::Storage, deadline)?;
-                self.send_guest(vm, &storage, &HostToGuest::Quiesce, None)?;
-                ensure!(
-                    read_frame::<GuestToHost>(&mut storage, self.generation)? == GuestToHost::Ok,
-                    "quiesce failed"
-                );
-                self.release(vm, id, storage, deadline)?;
-                quiesced = true;
+        let status = loop {
+            poll_read(&stream, deadline, || {
+                ensure!(!vm.revoked(), "generation revoked");
+                if !quiesced && vm.freeze_requested() {
+                    let (mut storage, id) = self.open(vm, Purpose::Storage, deadline)?;
+                    self.send_guest(vm, &storage, &HostToGuest::Quiesce, None)?;
+                    ensure!(
+                        read_frame::<GuestToHost>(&mut storage, self.generation)?
+                            == GuestToHost::Ok,
+                        "quiesce failed"
+                    );
+                    self.release(vm, id, storage, deadline)?;
+                    quiesced = true;
+                }
+                Ok(())
+            })?;
+            match read_frame(&mut stream, self.generation)? {
+                GuestToHost::Output {
+                    stderr,
+                    truncated,
+                    line,
+                } => on_output(stderr, truncated, line),
+                GuestToHost::Exit { status } => break status,
+                _ => bail!("guest execution failed"),
             }
-            Ok(())
-        })?;
-        let reply = read_frame(&mut stream, self.generation)?;
+        };
         self.release(vm, id, stream, deadline)?;
-        match reply {
-            GuestToHost::Exit { status } => Ok(status),
-            _ => bail!("guest execution failed"),
-        }
+        Ok(status)
     }
     #[cfg(all(test, target_os = "macos"))]
     pub fn check_output(&mut self, canaries: &[Vec<u8>]) {

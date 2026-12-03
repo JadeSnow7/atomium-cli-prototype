@@ -23,6 +23,9 @@ pub const IDENTITY_CONTROLS: [&str; 7] = [
 ];
 pub const MAX_PROJECTION_BYTES: usize = 256 * 1024;
 pub const MAX_FRAME: usize = 64 * 1024;
+pub const MAX_EXEC_ARGV: usize = 257;
+pub const MAX_OUTPUT_LINE_BYTES: usize = 8 * 1024;
+pub const MAX_OUTPUT_STREAM_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -172,6 +175,11 @@ pub enum GuestToHost {
     StreamComplete {
         sha256: String,
     },
+    Output {
+        stderr: bool,
+        truncated: bool,
+        line: String,
+    },
     Exit {
         status: i32,
     },
@@ -248,4 +256,174 @@ pub fn write_frame<T: Serialize>(
     let body = encode(generation, message)?;
     writer.write_all(&(body.len() as u32).to_be_bytes())?;
     writer.write_all(&body)
+}
+
+struct ArgvRef<'a>(&'a str, &'a [String]);
+impl Serialize for ArgvRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(1 + self.1.len()))?;
+        seq.serialize_element(self.0)?;
+        for arg in self.1 {
+            seq.serialize_element(arg)?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BorrowedExec<'a> {
+    RunExec {
+        argv: ArgvRef<'a>,
+        env: &'a std::collections::HashMap<String, String>,
+    },
+}
+
+/// Validates L3 guest exec inputs against argv count, NUL/length rules, and the 64 KiB control frame limit.
+pub fn validate_exec_parts(
+    program: &str,
+    args: &[String],
+    env: &std::collections::HashMap<String, String>,
+) -> io::Result<()> {
+    if program.is_empty()
+        || program.len() > MAX_FRAME
+        || program.contains('\0')
+        || 1 + args.len() > MAX_EXEC_ARGV
+        || args
+            .iter()
+            .any(|arg| arg.len() > MAX_FRAME || arg.contains('\0'))
+    {
+        return Err(invalid("invalid argv"));
+    }
+    encode(
+        u64::MAX,
+        &BorrowedExec::RunExec {
+            argv: ArgvRef(program, args),
+            env,
+        },
+    )
+    .map(|_| ())
+}
+
+/// Validates a full `argv` slice and environment map against L3 guest exec limits.
+pub fn validate_exec_command(
+    argv: &[String],
+    env: &std::collections::HashMap<String, String>,
+) -> io::Result<()> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err(invalid("invalid argv"));
+    };
+    validate_exec_parts(program, args, env)
+}
+
+/// Reads one newline-delimited guest output line capped at `MAX_OUTPUT_LINE_BYTES`, draining oversized lines.
+pub fn read_bounded_output_line(
+    reader: &mut impl std::io::BufRead,
+) -> io::Result<Option<(bool, String)>> {
+    let mut out = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if available.is_empty() {
+            return if oversized || out.len() > MAX_OUTPUT_LINE_BYTES {
+                Ok(Some((true, String::new())))
+            } else if out.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some((false, String::from_utf8_lossy(&out).into_owned())))
+            };
+        }
+
+        let newline_pos = available.iter().position(|b| *b == b'\n');
+        let content_len = newline_pos.unwrap_or(available.len());
+        let take = content_len + usize::from(newline_pos.is_some());
+        if !oversized {
+            if out.len() + content_len > MAX_OUTPUT_LINE_BYTES + 1 {
+                oversized = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(&available[..content_len]);
+            }
+        }
+        reader.consume(take);
+
+        if newline_pos.is_some() {
+            if out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            if oversized || out.len() > MAX_OUTPUT_LINE_BYTES {
+                return Ok(Some((true, String::new())));
+            }
+            return Ok(Some((false, String::from_utf8_lossy(&out).into_owned())));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::BufReader;
+
+    #[test]
+    fn exec_validation_matches_run_start_limits_and_64k_frame_bound() {
+        let short_args: Vec<String> = (0..200).map(|i| format!("arg-{i}")).collect();
+        validate_exec_parts("/bin/echo", &short_args, &HashMap::new()).unwrap();
+
+        let large_arg = vec!["a".repeat(40 * 1024)];
+        validate_exec_parts("/bin/echo", &large_arg, &HashMap::new()).unwrap();
+
+        let too_many_args: Vec<String> = (0..257).map(|i| format!("a{i}")).collect();
+        assert!(validate_exec_parts("/bin/echo", &too_many_args, &HashMap::new()).is_err());
+
+        let boundary = vec!["x".repeat(MAX_FRAME - 128)];
+        let full_argv = vec!["/bin/echo".to_string(), boundary[0].clone()];
+        let actual_fit = encode(
+            u64::MAX,
+            &HostToGuest::RunExec {
+                argv: full_argv.clone(),
+                env: HashMap::new(),
+            },
+        )
+        .is_ok();
+        assert_eq!(
+            validate_exec_parts("/bin/echo", &boundary, &HashMap::new()).is_ok(),
+            actual_fit
+        );
+        assert_eq!(
+            validate_exec_command(&full_argv, &HashMap::new()).is_ok(),
+            actual_fit
+        );
+
+        let oversized_env = HashMap::from([("BIG".into(), "v".repeat(MAX_FRAME))]);
+        assert!(validate_exec_parts("/bin/true", &[], &oversized_env).is_err());
+        assert!(validate_exec_parts("", &[], &HashMap::new()).is_err());
+        assert!(validate_exec_parts("/bin/\0true", &[], &HashMap::new()).is_err());
+        assert!(validate_exec_command(&[], &HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn bounded_output_line_caps_and_drains_oversized_lines() {
+        let exact = "x".repeat(MAX_OUTPUT_LINE_BYTES);
+        let over = "y".repeat(MAX_OUTPUT_LINE_BYTES + 1);
+        let payload = format!("{exact}\r\n{over}\ntail");
+        let mut reader = BufReader::with_capacity(64, payload.as_bytes());
+        assert_eq!(
+            read_bounded_output_line(&mut reader).unwrap(),
+            Some((false, exact))
+        );
+        assert_eq!(
+            read_bounded_output_line(&mut reader).unwrap(),
+            Some((true, String::new()))
+        );
+        assert_eq!(
+            read_bounded_output_line(&mut reader).unwrap(),
+            Some((false, "tail".into()))
+        );
+        assert_eq!(read_bounded_output_line(&mut reader).unwrap(), None);
+    }
 }

@@ -248,15 +248,69 @@ extern "C" fn signal_forward(signal: i32) {
         }
     }
 }
-fn execute(argv: &[String], env: &std::collections::HashMap<String, String>) -> io::Result<i32> {
-    if argv.is_empty() || argv.len() > 128 || argv.iter().map(String::len).sum::<usize>() > 32768 {
-        return Err(io::Error::other("invalid argv"));
+fn forward_pipe(
+    pipe: impl std::io::Read,
+    stderr: bool,
+    writer: Arc<Mutex<Option<fs::File>>>,
+    generation: u64,
+) {
+    let mut reader =
+        std::io::BufReader::with_capacity(atomium_vm_proto::MAX_OUTPUT_LINE_BYTES, pipe);
+    let max = atomium_vm_proto::MAX_OUTPUT_STREAM_BYTES + atomium_vm_proto::MAX_OUTPUT_LINE_BYTES;
+    let mut forwarded = 0usize;
+    while let Ok(Some((truncated, line))) = atomium_vm_proto::read_bounded_output_line(&mut reader)
+    {
+        let prospective = forwarded.saturating_add(line.len().saturating_add(1));
+        if prospective > max {
+            break;
+        }
+        forwarded = prospective;
+        let mut guard = writer.lock().expect("output writer lock");
+        let Some(file) = guard.as_ref() else {
+            break;
+        };
+        let mut stream = TimedSocket::new(file, Duration::from_secs(5));
+        if write_frame(
+            &mut stream,
+            generation,
+            &GuestToHost::Output {
+                stderr,
+                truncated,
+                line,
+            },
+        )
+        .is_err()
+        {
+            *guard = None;
+            break;
+        }
     }
+    let mut sink = [0u8; 8192];
+    while std::io::Read::read(&mut reader, &mut sink).unwrap_or(0) > 0 {}
+}
+
+fn execute(
+    argv: &[String],
+    env: &std::collections::HashMap<String, String>,
+    output: Option<(&fs::File, u64)>,
+) -> io::Result<i32> {
+    atomium_vm_proto::validate_exec_command(argv, env)?;
     // Read before pre_exec so the post-fork hook uses only syscalls.
     let cap_last_cap: u32 = fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
         .trim()
         .parse()
         .map_err(io::Error::other)?;
+    let writer = output
+        .as_ref()
+        .map(|(sock, _)| sock.try_clone().map(|f| Arc::new(Mutex::new(Some(f)))))
+        .transpose()?;
+    let stdio = || {
+        if writer.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        }
+    };
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -271,8 +325,8 @@ fn execute(argv: &[String], env: &std::collections::HashMap<String, String>) -> 
         .env("NO_PROXY", "127.0.0.1,localhost")
         .current_dir("/workspace/tree")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(stdio())
+        .stderr(stdio());
     unsafe {
         command.pre_exec(move || {
             checked(libc::setpgid(0, 0))?;
@@ -287,6 +341,22 @@ fn execute(argv: &[String], env: &std::collections::HashMap<String, String>) -> 
         });
     }
     let mut child = command.spawn()?;
+    let mut stdout_thread = None;
+    let mut stderr_thread = None;
+    if let (Some((_, generation)), Some(writer)) = (output, writer) {
+        if let Some(out) = child.stdout.take() {
+            let shared = Arc::clone(&writer);
+            stdout_thread = Some(std::thread::spawn(move || {
+                forward_pipe(out, false, shared, generation)
+            }));
+        }
+        if let Some(err) = child.stderr.take() {
+            let shared = Arc::clone(&writer);
+            stderr_thread = Some(std::thread::spawn(move || {
+                forward_pipe(err, true, shared, generation)
+            }));
+        }
+    }
     CHILD.store(child.id() as _, Ordering::SeqCst);
     if QUIESCING.load(Ordering::SeqCst) {
         signal_forward(libc::SIGKILL);
@@ -303,6 +373,12 @@ fn execute(argv: &[String], env: &std::collections::HashMap<String, String>) -> 
         if n <= 0 {
             break;
         }
+    }
+    if let Some(handle) = stdout_thread {
+        let _ = handle.join();
+    }
+    if let Some(handle) = stderr_thread {
+        let _ = handle.join();
     }
     Ok(status.code().unwrap_or(128))
 }
@@ -633,7 +709,7 @@ fn serve(
         {
             state.executed = true;
             GuestToHost::Exit {
-                status: execute(&argv, &env)?,
+                status: execute(&argv, &env, Some((&socket, config.generation)))?,
             }
         }
         HostToGuest::Canary { kind, nonce }
@@ -672,7 +748,12 @@ fn serve(
                 CanaryKind::Credentials => "--credential-canary",
                 CanaryKind::ProcessTree => "--process-tree-canary",
             };
-            if execute(&["/init".into(), mode.into(), nonce], &Default::default())? != 0 {
+            if execute(
+                &["/init".into(), mode.into(), nonce],
+                &Default::default(),
+                None,
+            )? != 0
+            {
                 return Err(io::Error::other("guest control failed"));
             }
             if kind == CanaryKind::ProcessTree {
@@ -697,6 +778,7 @@ fn serve(
             let status = execute(
                 &["/init".into(), "--isolation-probe".into()],
                 &Default::default(),
+                None,
             )?;
             if status != 0 {
                 return Err(io::Error::other("isolation probe failed"));
@@ -1379,5 +1461,64 @@ mod tests {
         assert!(bridge_permit().is_none());
         drop(permits);
         assert!(bridge_permit().is_some());
+    }
+    #[test]
+    fn forward_pipe_streams_bounded_lines_and_drains_excess() {
+        use std::io::Write;
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let writer = Arc::new(Mutex::new(Some(fs::File::from(
+            std::os::fd::OwnedFd::from(guest),
+        ))));
+        let over = "z".repeat(atomium_vm_proto::MAX_OUTPUT_LINE_BYTES + 32);
+        let input = format!("first\r\n{over}\nlast");
+        forward_pipe(input.as_bytes(), true, writer, 7);
+        assert_eq!(
+            read_frame::<GuestToHost>(&mut host, 7).unwrap(),
+            GuestToHost::Output {
+                stderr: true,
+                truncated: false,
+                line: "first".into(),
+            }
+        );
+        assert_eq!(
+            read_frame::<GuestToHost>(&mut host, 7).unwrap(),
+            GuestToHost::Output {
+                stderr: true,
+                truncated: true,
+                line: String::new(),
+            }
+        );
+        assert_eq!(
+            read_frame::<GuestToHost>(&mut host, 7).unwrap(),
+            GuestToHost::Output {
+                stderr: true,
+                truncated: false,
+                line: "last".into(),
+            }
+        );
+        let _ = host.shutdown(std::net::Shutdown::Both);
+
+        let (writer_end, closed_end) = UnixStream::pair().unwrap();
+        drop(closed_end);
+        let shared = Arc::new(Mutex::new(Some(fs::File::from(
+            std::os::fd::OwnedFd::from(writer_end),
+        ))));
+        let (mut pipe_in, pipe_out) = UnixStream::pair().unwrap();
+        let excess = "x".repeat(atomium_vm_proto::MAX_OUTPUT_STREAM_BYTES + 16384);
+        let sender = std::thread::spawn(move || {
+            let mut cursor = excess.as_bytes();
+            while !cursor.is_empty() {
+                let n = pipe_in.write(cursor).unwrap();
+                cursor = &cursor[n..];
+            }
+        });
+        forward_pipe(
+            fs::File::from(std::os::fd::OwnedFd::from(pipe_out)),
+            false,
+            Arc::clone(&shared),
+            7,
+        );
+        sender.join().unwrap();
+        assert!(shared.lock().unwrap().is_none());
     }
 }

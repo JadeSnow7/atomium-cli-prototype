@@ -707,6 +707,13 @@ pub(crate) async fn launch(
     cfg: L3VmConfig,
     mut req: RunStartRequest,
 ) -> Result<RunRecord, RpcErr> {
+    atomium_vm_proto::validate_exec_parts(&req.program, &req.args, &req.env).map_err(|_| {
+        (
+            -32602,
+            "run command exceeds L3 64KiB control frame limit".into(),
+            None,
+        )
+    })?;
     // Wait outside the registry so startup measurements can reserve their own slots.
     let mut panic = state.l3.panic_notice.subscribe();
     let manifest = tokio::select! {
@@ -741,6 +748,13 @@ pub(crate) async fn launch(
     }
     let session = format!("ses-{}", uuid::Uuid::now_v7());
     let credentials = Credentials::prepare(state, &vm, session.clone(), &profile, &mut req)?;
+    atomium_vm_proto::validate_exec_parts(&req.program, &req.args, &req.env).map_err(|_| {
+        (
+            -32602,
+            "run command with profile environment exceeds L3 64KiB control frame limit".into(),
+            None,
+        )
+    })?;
     let workspace = match &req.workspace_id {
         Some(id) => Some(workspace::Writer::acquire(state, &vm, id).await?),
         None => None,
@@ -856,6 +870,67 @@ pub(crate) async fn measure(
     }
 }
 
+pub(crate) struct GuestOutputForwarder<'a> {
+    state: &'a DaemonState,
+    run_id: &'a str,
+    redactor: Arc<Mutex<crate::redact::RunLogRedactor>>,
+    stdout_bytes: usize,
+    stdout_truncated: bool,
+    stderr_bytes: usize,
+    stderr_truncated: bool,
+    pub(crate) discarded_during_panic: bool,
+}
+
+impl<'a> GuestOutputForwarder<'a> {
+    pub(crate) fn new(
+        state: &'a DaemonState,
+        run_id: &'a str,
+        redactor: Arc<Mutex<crate::redact::RunLogRedactor>>,
+    ) -> Self {
+        Self {
+            state,
+            run_id,
+            redactor,
+            stdout_bytes: 0,
+            stdout_truncated: false,
+            stderr_bytes: 0,
+            stderr_truncated: false,
+            discarded_during_panic: false,
+        }
+    }
+
+    /// Treats guest-reported flags/lengths as untrusted, enforces 8 KiB/1 MiB caps, and redacts secrets.
+    pub(crate) fn handle(&mut self, stderr: bool, truncated: bool, line: String) {
+        let (stream, emitted_bytes, truncation_notified) = if stderr {
+            ("stderr", &mut self.stderr_bytes, &mut self.stderr_truncated)
+        } else {
+            ("stdout", &mut self.stdout_bytes, &mut self.stdout_truncated)
+        };
+        if *truncation_notified {
+            return;
+        }
+        let guard = self.redactor.lock().expect("run redactor lock poisoned");
+        let digest_only = guard.digest_only;
+        let redactor = guard.redactor.clone();
+        drop(guard);
+        let text = if truncated || line.len() > crate::redact::MAX_LOG_LINE_BYTES {
+            crate::redact::ChildLogLine::Truncated
+        } else {
+            crate::redact::ChildLogLine::Text(line)
+        }
+        .into_audit_text(digest_only);
+        self.discarded_during_panic |= crate::redact::emit_bounded_log_line(
+            self.state,
+            self.run_id,
+            stream,
+            &text,
+            &redactor,
+            emitted_bytes,
+            truncation_notified,
+        );
+    }
+}
+
 enum Work {
     Business(Box<Run>),
     Probe(ProbeKind),
@@ -916,6 +991,7 @@ fn supervise(
     let mut backend = None;
     let mut owned = false;
     let mut published = false;
+    let mut discarded_during_panic = false;
     let mut stage = "media preparation";
     let work = (|| -> Result<i32> {
         vm.admit(|| ())?;
@@ -1151,35 +1227,46 @@ fn supervise(
             "portal registration failed"
         );
         vm.admit(|| *vm.services.lock().unwrap() = Some(run.credentials.services.clone()))?;
+        let mut forwarder =
+            GuestOutputForwarder::new(&state, &vm.id, run.credentials.redactor.clone());
         let command = atomium_vm_proto::HostToGuest::RunExec {
             argv,
             env: std::mem::take(&mut req.env),
         };
-        let status = host.execute(&vm, command, end, &manifest, || {
-            state.l3.phase(&vm, VmPhase::Running)?;
-            journal.phase = VmPhase::Running;
-            journal.write(&dir)?;
-            record.status = TaskStatus::Running;
-            record.updated_at_ms = now_ms();
-            let event = state
-                .runs
-                .mark_running(record, None, || {
-                    vm.revoked() || state.panic_latched.load(Ordering::SeqCst)
-                })?
-                .context("generation interrupted")?;
-            let _gate = state.spawn_gate.blocking_lock();
-            ensure!(!state.panic_latched.load(Ordering::SeqCst), "VM revoked");
-            vm.admit(|| state.broadcast_event(event))?;
-            ensure!(
-                vm.admit(|| run.started.take().unwrap().send(Ok(record.clone())).is_ok())?,
-                "start caller disconnected"
-            );
-            #[cfg(all(test, target_os = "macos"))]
-            {
-                state.l3.hooks.executed.notify_one();
-            }
-            Ok(())
-        })?;
+        let status = host.execute(
+            &vm,
+            command,
+            end,
+            &manifest,
+            || {
+                state.l3.phase(&vm, VmPhase::Running)?;
+                journal.phase = VmPhase::Running;
+                journal.write(&dir)?;
+                record.status = TaskStatus::Running;
+                record.updated_at_ms = now_ms();
+                let event = state
+                    .runs
+                    .mark_running(record, None, || {
+                        vm.revoked() || state.panic_latched.load(Ordering::SeqCst)
+                    })?
+                    .context("generation interrupted")?;
+                let _gate = state.spawn_gate.blocking_lock();
+                ensure!(!state.panic_latched.load(Ordering::SeqCst), "VM revoked");
+                vm.admit(|| state.broadcast_event(event))?;
+                ensure!(
+                    vm.admit(|| run.started.take().unwrap().send(Ok(record.clone())).is_ok())?,
+                    "start caller disconnected"
+                );
+                #[cfg(all(test, target_os = "macos"))]
+                {
+                    state.l3.hooks.executed.notify_one();
+                }
+                Ok(())
+            },
+            |stderr, truncated, line| forwarder.handle(stderr, truncated, line),
+        );
+        discarded_during_panic = forwarder.discarded_during_panic;
+        let status = status?;
         if let Some(ws) = &workspace {
             candidate = Some(workspace::receive(
                 &state,
@@ -1322,8 +1409,9 @@ fn supervise(
                 state.runs.upsert(record)?;
             }
             if keep {
-                let committed = tokio::runtime::Handle::current()
-                    .block_on(crate::panic_control::finish_record(&state, record, false));
+                let committed = tokio::runtime::Handle::current().block_on(
+                    crate::panic_control::finish_record(&state, record, discarded_during_panic),
+                );
                 return Ok(committed.cleanup_verified);
             }
             state.broadcast_event(state.runs.finish_run(record, verified)?);

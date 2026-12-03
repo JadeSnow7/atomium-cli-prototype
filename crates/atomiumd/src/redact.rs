@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 use crate::state::DaemonState;
 
-const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
 const TRUNCATED_CHILD_LINE: &str = "[atomium] log line truncated after 8192 bytes";
 pub(crate) const MAX_LOG_STREAM_BYTES: usize = 1024 * 1024;
 

@@ -184,9 +184,16 @@ impl Host {
         Ok(())
     }
     fn guest(&mut self, req: HostToGuest) -> io::Result<GuestToHost> {
+        let run_exec = matches!(req, HostToGuest::RunExec { .. });
         let (mut stream, id) = self.open(Purpose::Control)?;
         write_frame(&mut stream, self.generation, &req)?;
-        let reply = read_frame(&mut stream, self.generation)?;
+        let reply = loop {
+            let frame = read_frame(&mut stream, self.generation)?;
+            if run_exec && matches!(frame, GuestToHost::Output { .. }) {
+                continue;
+            }
+            break frame;
+        };
         self.release(stream, id)?;
         Ok(reply)
     }

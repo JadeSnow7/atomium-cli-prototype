@@ -96,6 +96,207 @@ fn independent_evidence_is_bound_to_generation_and_both_observations() {
     assert!(Termination::new(7, true, true).verified(7));
 }
 
+#[tokio::test]
+async fn l3_launch_validates_exec_frame_before_and_after_profile_env() {
+    use atomium_protocol::RunStartRequest;
+    use std::collections::HashMap;
+
+    let root = private_root();
+    let manifest = synthetic_manifest(&root);
+    let state = fixture_state(&root, manifest);
+    let oversized: RunStartRequest = serde_json::from_value(serde_json::json!({
+        "profile_id": "test",
+        "program": "/bin/echo",
+        "args": ["x".repeat(65000), "y".repeat(600)],
+    }))
+    .unwrap();
+    let err = crate::session_engine::handle_runs_start(&state, oversized)
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, -32602);
+    assert_ra1(&state);
+    assert_eq!(fs::read_dir(&state.runs_dir).unwrap().count(), 0);
+
+    crate::isolation::refresh(&state, None).await.unwrap();
+    let injected_key = format!("sk-synthetic-{}", uuid::Uuid::now_v7().simple());
+    state
+        .vault
+        .write_blob("inj-key", injected_key.as_bytes())
+        .unwrap();
+    let injected_profile: atomium_protocol::IdentityProfile =
+        serde_json::from_value(serde_json::json!({
+            "id": "injected-codex",
+            "display_name": "Injected Codex",
+            "agent_kind": "codex",
+            "credential": {
+                "kind": "injected",
+                "vault_blob_id": "inj-key",
+                "upstream_origin": "https://api.openai.com",
+                "inject": {
+                    "kind": "bearer"
+                }
+            },
+            "egress": {"upstream_proxy_id": null, "fail_closed": true},
+            "locale_policy": {"timezone": "UTC", "lang": "en_US.UTF-8"},
+            "state": "active"
+        }))
+        .unwrap();
+    state.profiles.upsert(&injected_profile).unwrap();
+
+    let extra_env = HashMap::from([
+        ("ATOMIUM_BASE_URL".into(), "http://127.0.0.1:9180".into()),
+        ("OPENAI_BASE_URL".into(), "http://127.0.0.1:9180/v1".into()),
+        ("TZ".into(), "UTC".into()),
+        ("LANG".into(), "en_US.UTF-8".into()),
+        ("LC_ALL".into(), "en_US.UTF-8".into()),
+    ]);
+    let mut border_len = atomium_vm_proto::MAX_FRAME - 256;
+    while atomium_vm_proto::validate_exec_parts(
+        "/bin/echo",
+        &["b".repeat(border_len + 1)],
+        &HashMap::new(),
+    )
+    .is_ok()
+    {
+        border_len += 1;
+    }
+    let arg = "b".repeat(border_len);
+    assert!(atomium_vm_proto::validate_exec_parts(
+        "/bin/echo",
+        std::slice::from_ref(&arg),
+        &HashMap::new(),
+    )
+    .is_ok());
+    assert!(atomium_vm_proto::validate_exec_parts(
+        "/bin/echo",
+        std::slice::from_ref(&arg),
+        &extra_env,
+    )
+    .is_err());
+
+    let border_req: RunStartRequest = serde_json::from_value(serde_json::json!({
+        "profile_id": "injected-codex",
+        "program": "/bin/echo",
+        "args": [arg],
+    }))
+    .unwrap();
+    let err = crate::session_engine::handle_runs_start(&state, border_req)
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, -32602);
+    assert_ra1(&state);
+    assert_eq!(fs::read_dir(&state.runs_dir).unwrap().count(), 0);
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn guest_output_forwarder_redacts_secrets_enforces_bounds_and_respects_panic() {
+    use atomium_protocol::{RunRecord, TaskEventPayload, TaskStatus};
+    use base64::Engine;
+    use std::sync::atomic::Ordering;
+
+    let root = private_root();
+    let state = DaemonState::open(&root.join("state.sqlite")).unwrap();
+    let mut sub = state.subscribe_live_events();
+    let run_id = format!("l3-{}", uuid::Uuid::now_v7());
+    let at = crate::state::now_ms();
+    let record = RunRecord {
+        session_id: Some(format!("ses-{}", uuid::Uuid::now_v7())),
+        run_id: run_id.clone(),
+        profile_id: "test".into(),
+        agent_kind: "codex".into(),
+        program: "sha256:synthetic".into(),
+        args: vec![],
+        status: TaskStatus::Running,
+        exit_code: None,
+        proxy_port: None,
+        cleanup_verified: false,
+        token_refreshed: false,
+        snapshot_version: None,
+        reason: None,
+        created_at_ms: at,
+        updated_at_ms: at,
+    };
+    state.runs.upsert(&record).unwrap();
+
+    let canary = format!("synthetic-canary-{}", uuid::Uuid::now_v7().simple());
+    let encoded_canary = base64::engine::general_purpose::STANDARD.encode(&canary);
+    let redactor = Arc::new(std::sync::Mutex::new(crate::redact::RunLogRedactor::new(
+        crate::redact::SecretRedactor::from_secret_bytes(canary.as_bytes()),
+        false,
+    )));
+    let mut forwarder = crate::l3::GuestOutputForwarder::new(&state, &run_id, redactor);
+    forwarder.handle(
+        false,
+        false,
+        format!("ok raw={canary} b64={encoded_canary}"),
+    );
+    forwarder.handle(true, false, "err line".into());
+    forwarder.handle(
+        false,
+        false,
+        "x".repeat(crate::redact::MAX_LOG_LINE_BYTES + 128),
+    );
+    let chunk = "k".repeat(4000);
+    for _ in 0..270 {
+        forwarder.handle(false, false, chunk.clone());
+    }
+    forwarder.handle(true, false, "stderr stays independent".into());
+    assert!(!forwarder.discarded_during_panic);
+
+    state.panic_latched.store(true, Ordering::SeqCst);
+    forwarder.handle(true, false, "suppressed after panic".into());
+    assert!(forwarder.discarded_during_panic);
+
+    let mut log_lines = Vec::new();
+    while let Ok(env) = sub.try_recv() {
+        if let TaskEventPayload::LogLine { stream, line } = env.payload {
+            log_lines.push((stream, line));
+        }
+    }
+    assert!(
+        log_lines[0].0 == "stdout"
+            && log_lines[0].1.contains("<redacted:sha256:")
+            && !log_lines[0].1.contains(&canary)
+            && !log_lines[0].1.contains(&encoded_canary)
+    );
+    assert_eq!(log_lines[1], ("stderr".into(), "err line".into()));
+    assert_eq!(
+        log_lines[2],
+        (
+            "stdout".into(),
+            "[atomium] log line truncated after 8192 bytes".into()
+        )
+    );
+    assert!(log_lines.iter().any(|(s, l)| {
+        s == "stdout"
+            && l == &format!(
+                "[atomium] stdout log truncated after {} bytes",
+                crate::redact::MAX_LOG_STREAM_BYTES
+            )
+    }));
+    assert!(log_lines
+        .iter()
+        .any(|(s, l)| s == "stderr" && l == "stderr stays independent"));
+    assert!(!log_lines
+        .iter()
+        .any(|(_, l)| l.contains("suppressed after panic")));
+
+    drop(state);
+    for suffix in ["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"] {
+        let p = root.join(suffix);
+        if p.exists() {
+            let bytes = fs::read(&p).unwrap();
+            assert!(!bytes.windows(canary.len()).any(|w| w == canary.as_bytes()));
+            assert!(!bytes
+                .windows(encoded_canary.len())
+                .any(|w| w == encoded_canary.as_bytes()));
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(target_os = "macos")]
 fn retention_journal(state: &DaemonState) -> (String, PathBuf, serde_json::Value) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
