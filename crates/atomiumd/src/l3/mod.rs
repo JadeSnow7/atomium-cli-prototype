@@ -400,6 +400,23 @@ impl Lifecycle {
         inner.phase = phase;
         Ok(())
     }
+    pub(crate) fn idle_for_wal(&self) -> bool {
+        use std::sync::TryLockError;
+        let entries = match self.entries.try_lock() {
+            Ok(entries) => entries,
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(error)) => panic!("L3 registry poisoned: {error}"),
+        };
+        entries.values().all(|vm| {
+            let inner = match vm.inner.try_lock() {
+                Ok(inner) => inner,
+                Err(TryLockError::WouldBlock) => return false,
+                Err(TryLockError::Poisoned(error)) => panic!("L3 instance poisoned: {error}"),
+            };
+            matches!(inner.phase, VmPhase::Retained | VmPhase::CleanupUnverified)
+        })
+    }
+
     pub(crate) fn snapshot(&self) -> Vec<Arc<SandboxInstance>> {
         self.entries
             .lock()
@@ -1459,4 +1476,39 @@ pub(crate) async fn cancel(
         .get(&vm.id)
         .map_err(|_| (-32000, "VM state unavailable".into()))?
         .ok_or_else(|| (-32004, "preparation cancelled".into()))
+}
+
+#[cfg(test)]
+mod wal_tests {
+    use super::*;
+
+    #[test]
+    fn wal_idleness_includes_finalizing_and_skips_contended_locks() {
+        let lifecycle = Lifecycle::default();
+        assert!(lifecycle.idle_for_wal());
+        let vm = lifecycle.reserve("wal-fixture".into()).unwrap();
+        for phase in [
+            VmPhase::Preparing,
+            VmPhase::Probing,
+            VmPhase::Running,
+            VmPhase::Extracting,
+            VmPhase::Finalizing,
+        ] {
+            vm.inner.lock().unwrap().phase = phase;
+            assert!(!lifecycle.idle_for_wal(), "{phase:?}");
+        }
+        for phase in [VmPhase::Retained, VmPhase::CleanupUnverified] {
+            vm.inner.lock().unwrap().phase = phase;
+            assert!(lifecycle.idle_for_wal(), "{phase:?}");
+        }
+        {
+            let _guard = lifecycle.entries.lock().unwrap();
+            assert!(!lifecycle.idle_for_wal());
+        }
+        {
+            let _guard = vm.inner.lock().unwrap();
+            assert!(!lifecycle.idle_for_wal());
+        }
+        assert!(lifecycle.idle_for_wal());
+    }
 }

@@ -25,6 +25,17 @@ pub struct RunStore {
 }
 
 impl RunStore {
+    /// SQLite returns a busy flag as a result row if readers pin the WAL.
+    pub fn checkpoint_idle_wal(&self) -> Result<bool> {
+        let conn = SecureSqliteConnection::open_with_busy_timeout(
+            &self.db_path,
+            std::time::Duration::from_millis(250),
+        )?;
+        let busy: i32 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        crate::sqlite_security::harden_sqlite_files(&self.db_path)?;
+        Ok(busy == 0)
+    }
+
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let db_path = db_path.as_ref().to_path_buf();
         if let Some(parent) = db_path.parent() {
