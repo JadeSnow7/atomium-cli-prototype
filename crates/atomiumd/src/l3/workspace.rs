@@ -10,22 +10,9 @@ pub(super) struct Writer {
     state: Arc<DaemonState>,
     run_id: String,
     pub snapshot: WorkspaceSnapshot,
+    _generation_lease: File,
 }
 impl Writer {
-    pub async fn acquire(
-        state: &Arc<DaemonState>,
-        vm: &SandboxInstance,
-        id: &str,
-    ) -> Result<Self, RpcErr> {
-        let writer = Self::reserve(state, vm, id).await?;
-        state
-            .broker
-            .bind_vm_workspace(&writer.snapshot, &vm.id, &fingerprints(state, &vm.id))
-            .map_err(|_| unavailable())?;
-        vm.inner.lock().unwrap().workspace_id = Some(id.into());
-        Ok(writer)
-    }
-
     pub async fn reserve(
         state: &Arc<DaemonState>,
         vm: &SandboxInstance,
@@ -37,6 +24,10 @@ impl Writer {
             .get_workspace(id)
             .map_err(|_| unavailable())?
             .ok_or_else(|| (-32004, "workspace not found".into(), None))?;
+        let generation_lease = state
+            .broker
+            .lease_workspace(&snapshot)
+            .map_err(|_| unavailable())?;
         state
             .leases
             .acquire_all(
@@ -52,6 +43,7 @@ impl Writer {
             state: state.clone(),
             run_id: vm.id.clone(),
             snapshot,
+            _generation_lease: generation_lease,
         })
     }
 }

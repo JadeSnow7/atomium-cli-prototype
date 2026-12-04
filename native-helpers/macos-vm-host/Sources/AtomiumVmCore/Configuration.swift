@@ -16,7 +16,7 @@ public struct PreparedArtifacts: Sendable {
 public enum VmConfiguration {
     public static func prepare(_ spec: VmSpec, store: ArtifactStore,
                                cancelled: () -> Bool = { false }) throws -> PreparedArtifacts {
-        guard spec.generation > 0, spec.disks.count <= 5,
+        guard (spec.role == .extract) == (spec.mode == .readOnlyExtract), spec.generation > 0, spec.disks.count <= 5,
               spec.disks.filter({ $0.role == "workspace" }).count == 1,
               spec.disks.first?.role == "workspace",
               Set(spec.disks.map(\.role)).count == spec.disks.count,
@@ -61,7 +61,7 @@ public enum VmConfiguration {
         }
         config.bootLoader = boot
         config.cpuCount = 1
-        config.memorySize = 512 << 20
+        config.memorySize = spec.role.memorySize
         config.networkDevices = []
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
@@ -106,14 +106,14 @@ public enum VmConfiguration {
     /// Review the constructed objects, including their bindings, before framework validation.
     public static func validate(_ bound: BoundConfiguration, spec: VmSpec) throws {
         let c = bound.configuration
-        guard c.networkDevices.isEmpty, c.directorySharingDevices.isEmpty,
+        guard (spec.role == .extract) == (spec.mode == .readOnlyExtract), c.networkDevices.isEmpty, c.directorySharingDevices.isEmpty,
               c.audioDevices.isEmpty, c.consoleDevices.isEmpty, c.serialPorts.isEmpty,
               c.memoryBalloonDevices.isEmpty, c.graphicsDevices.isEmpty,
               c.keyboards.isEmpty, c.pointingDevices.isEmpty,
               c.platform is VZGenericPlatformConfiguration,
               c.socketDevices.count == 1, c.socketDevices[0] is VZVirtioSocketDeviceConfiguration,
               c.entropyDevices.count == 1, c.entropyDevices[0] is VZVirtioEntropyDeviceConfiguration,
-              c.cpuCount == 1, c.memorySize == 512 << 20,
+              c.cpuCount == 1, c.memorySize == spec.role.memorySize,
               let boot = c.bootLoader as? VZLinuxBootLoader,
               boot.kernelURL == bound.kernel, boot.initialRamdiskURL == bound.initrd,
               boot.commandLine == bound.commandLine,

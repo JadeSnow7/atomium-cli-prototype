@@ -95,8 +95,9 @@ fn scan_copy_uses_verified_bytes_after_leaf_or_ancestor_replacement() {
         let host = root.path.join("host");
         fs::create_dir_all(host.join("sub")).unwrap();
         fs::write(host.join("sub/file"), b"original").unwrap();
-        let (scanned, _, _) =
-            scan_directory_tree(&host, &WorkspaceImportLimits::default()).unwrap();
+        let dest = root.path.join("dest");
+        scan_into(&fd::Dir::root(&host).unwrap(), &WorkspaceImportLimits::default(), false,
+            &[(fd::Dir::ensure(&dest).unwrap(), true)]).unwrap();
         fs::rename(host.join("sub"), root.path.join("original")).unwrap();
         if swap_dir {
             fs::create_dir(root.path.join("replacement")).unwrap();
@@ -106,8 +107,6 @@ fn scan_copy_uses_verified_bytes_after_leaf_or_ancestor_replacement() {
             fs::create_dir(host.join("sub")).unwrap();
             symlink(root.path.join("fixture"), host.join("sub/file")).unwrap();
         }
-        let dest = root.path.join("dest");
-        copy_scanned_tree(&scanned, &dest, true).unwrap();
         assert_eq!(fs::read(dest.join("sub/file")).unwrap(), b"original");
     }
 }
@@ -123,10 +122,10 @@ fn scan_copy_does_not_reread_growing_inode() {
         max_total_bytes: 1,
         max_files: 1,
     };
-    let (scanned, _, _) = scan_directory_tree(&host, &limits).unwrap();
-    fs::write(host.join("item"), b"grown").unwrap();
     let dest = root.path.join("dest");
-    copy_scanned_tree(&scanned, &dest, false).unwrap();
+    scan_into(&fd::Dir::root(&host).unwrap(), &limits, false,
+        &[(fd::Dir::ensure(&dest).unwrap(), false)]).unwrap();
+    fs::write(host.join("item"), b"grown").unwrap();
     assert_eq!(fs::read(dest.join("item")).unwrap(), b"a");
 }
 

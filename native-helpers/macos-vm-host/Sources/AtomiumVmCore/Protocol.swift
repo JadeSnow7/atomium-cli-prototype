@@ -14,7 +14,14 @@ public struct DiskSpec: Codable, Sendable {
     public let sha256: String?
     enum CodingKeys: String, CodingKey { case role, path, readOnly = "read_only", generation, initialize, sha256 }
 }
+public enum VmRole: String, Codable, Sendable {
+    case probe, extract, standard, heavy
+    var memorySize: UInt64 {
+        switch self { case .probe, .extract: return 256 << 20; case .standard: return 512 << 20; case .heavy: return 1536 << 20 }
+    }
+}
 public struct VmSpec: Codable, Sendable {
+    public let role: VmRole
     public let mode: VmMode
     public let generation: UInt64
     public let kernel: ArtifactSpec
@@ -74,7 +81,7 @@ public final class ControlWire: @unchecked Sendable {
         switch type {
         case "boot":
             _ = try object(message, required: ["type", "spec"])
-            let spec = try object(message["spec"], required: ["mode", "generation", "kernel", "initrd", "disks"])
+            let spec = try object(message["spec"], required: ["role", "mode", "generation", "kernel", "initrd", "disks"])
             _ = try object(spec["kernel"], required: ["path", "sha256"])
             _ = try object(spec["initrd"], required: ["path", "sha256"])
             guard let disks = spec["disks"] as? [Any], disks.count <= 5 else { throw VmFailure.protocolViolation }

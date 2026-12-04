@@ -14,12 +14,19 @@ struct Cohort {
 
 impl Cohort {
     async fn reserve(owner: &Arc<DaemonState>, config: &L3VmConfig, count: usize) -> Result<Self> {
-        atomium_runtime::l3::check_workspace_capacity(&owner.runs_dir, (8 + count as u64) << 30)?;
-        // External media does not provide the system APFS container's swap headroom.
-        atomium_runtime::l3::check_workspace_capacity(
-            Path::new("/tmp"),
-            (8 << 30) + ((count as u64) << 29),
-        )?;
+        let host = resources::sample_async(owner)
+            .await
+            .map_err(|_| anyhow::anyhow!("host resources unavailable"))?;
+        let reservation = resources::Reservation::new(
+            atomium_vm_proto::VmRole::Probe,
+            config.artifact_disk_budget()?,
+        );
+        {
+            let _gate = owner.spawn_gate.lock().await;
+            owner.l3.check_resources(host, reservation, count)?;
+        }
+        // External media cannot supply the system APFS container's swap headroom.
+        atomium_runtime::l3::check_workspace_capacity(Path::new("/tmp"), 8 << 30)?;
         let root = owner
             .runs_dir
             .join(format!("atomium-lifecycle-{}", uuid::Uuid::now_v7()));
@@ -46,7 +53,11 @@ impl Cohort {
             "eight probe slots unavailable"
         );
         for _ in 0..count {
-            let vm = owner.l3.reserve(format!("l3-{}", uuid::Uuid::now_v7()))?;
+            let vm = owner.l3.reserve_resources(
+                format!("l3-{}", uuid::Uuid::now_v7()),
+                reservation,
+                host,
+            )?;
             owner.l3.phase(&vm, VmPhase::Probing)?;
             cohort
                 .control
@@ -148,17 +159,21 @@ impl Cohort {
         for vm in &self.slots {
             self.control.l3.release(vm);
         }
-        let unknown = self
-            .control
-            .l3
-            .reserve(format!("l3-{}", uuid::Uuid::now_v7()))?;
+        let host = resources::sample_async(&self.control)
+            .await
+            .map_err(|_| anyhow::anyhow!("host resources unavailable"))?;
+        let unknown = self.control.l3.reserve_resources(
+            format!("l3-{}", uuid::Uuid::now_v7()),
+            resources::Reservation::new(atomium_vm_proto::VmRole::Probe, 0),
+            host,
+        )?;
         ensure!(
             !unknown.enforce_stop(Instant::now()).await
                 && unknown.quarantined()
                 && self
                     .control
                     .l3
-                    .claim_retained(&unknown, VmPhase::Extracting)
+                    .claim_retained(&unknown, VmPhase::Extracting, Some(host))
                     .is_err()
                 && self.control.l3.get(&unknown.id).is_some(),
             "missing witnesses did not quarantine slot"
@@ -390,4 +405,92 @@ pub(crate) async fn measure_pair(
     .await;
     cohort.finish().await?;
     result.map_err(|_| "paired session or stream closure unverified")
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn orange_host_refuses_p11_before_reservation_and_again_before_media_preparation() {
+        let root = crate::l3_tests::private_root();
+        let cfg = L3VmConfig::from_manifest(crate::l3_tests::synthetic_manifest(&root));
+        let state = crate::l3_tests::fixture_state(&root, root.join("artifacts/manifest.json"));
+        let healthy = resources::HostSample::healthy();
+        for host in [
+            resources::HostSample {
+                pressure: 2,
+                ..healthy
+            },
+            resources::HostSample {
+                swap_used: 8 << 30,
+                ..healthy
+            },
+            resources::HostSample {
+                runs_available: (12 << 30) - 1,
+                ..healthy
+            },
+        ] {
+            *state.l3.resource_sample.lock().unwrap() = Some(host);
+            assert!(Cohort::reserve(&state, &cfg, MAX_L3_VMS).await.is_err());
+            assert!(state.l3.entries.lock().unwrap().is_empty());
+            assert_eq!(fs::read_dir(&state.runs_dir).unwrap().count(), 0);
+        }
+        let reservation = resources::Reservation::new(
+            atomium_vm_proto::VmRole::Probe,
+            cfg.artifact_disk_budget().unwrap(),
+        );
+        let mut slots = Vec::new();
+        for _ in 0..MAX_L3_VMS {
+            let vm = state
+                .l3
+                .reserve_resources(format!("l3-{}", uuid::Uuid::now_v7()), reservation, healthy)
+                .unwrap();
+            state.l3.phase(&vm, VmPhase::Probing).unwrap();
+            slots.push(vm);
+        }
+        let late_samples = [
+            resources::HostSample {
+                pressure: 2,
+                ..healthy
+            },
+            resources::HostSample {
+                swap_used: 8 << 30,
+                ..healthy
+            },
+            resources::HostSample {
+                runs_available: (12 << 30) - 1,
+                ..healthy
+            },
+        ];
+        for (index, vm) in slots.into_iter().enumerate() {
+            *state.l3.resource_sample.lock().unwrap() =
+                Some(late_samples[index % late_samples.len()]);
+            let daemon = state.clone();
+            let config = cfg.clone();
+            let slot = vm.clone();
+            let (ready, observed) = oneshot::channel();
+            assert!(tokio::task::spawn_blocking(move || supervise(
+                daemon,
+                slot,
+                config,
+                "unused".into(),
+                Work::Lifecycle {
+                    ready,
+                    cancel_before_agent: false
+                }
+            ))
+            .await
+            .unwrap()
+            .is_err());
+            assert!(observed.await.is_err());
+            assert_eq!(*vm.done.borrow(), Some(true));
+        }
+        assert!(state.l3.entries.lock().unwrap().is_empty());
+        assert!(state.runs.list().unwrap().is_empty());
+        assert!(state.leases.list_active_leases().unwrap().is_empty());
+        assert_eq!(fs::read_dir(&state.runs_dir).unwrap().count(), 0);
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

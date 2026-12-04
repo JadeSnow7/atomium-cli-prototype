@@ -364,6 +364,14 @@ pub(super) fn bounded_read(mut reader: impl Read, limit: u64) -> R<Vec<u8>> {
     }
 }
 
+pub(super) fn stat_id(stat: &libc::stat) -> Id {
+    #[cfg(target_os = "macos")]
+    let dev = stat.st_dev as u64;
+    #[cfg(target_os = "linux")]
+    let dev = stat.st_dev;
+    Id(dev, stat.st_ino)
+}
+
 pub(super) fn same_stat(stat: &libc::stat, f: &File) -> R<bool> {
     let meta = f.metadata()?;
     #[cfg(target_os = "macos")]

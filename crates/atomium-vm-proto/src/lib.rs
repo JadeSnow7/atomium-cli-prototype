@@ -37,6 +37,27 @@ pub enum VmMode {
     Run,
     ReadOnlyExtract,
 }
+/// Chosen by the trusted daemon; the helper derives its exact VZ memory from this role.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VmRole {
+    Probe,
+    Extract,
+    Standard,
+    Heavy,
+}
+impl VmRole {
+    pub const fn memory_mib(self) -> u64 {
+        match self {
+            Self::Probe | Self::Extract => 256,
+            Self::Standard => 512,
+            Self::Heavy => 1536,
+        }
+    }
+    pub const fn is_business(self) -> bool {
+        matches!(self, Self::Standard | Self::Heavy)
+    }
+}
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskRole {
@@ -66,6 +87,7 @@ pub struct DiskAttachmentSpec {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VmSpec {
+    pub role: VmRole,
     pub mode: VmMode,
     pub generation: u64,
     pub kernel: ImageSpec,
@@ -368,6 +390,24 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::io::BufReader;
+
+    #[test]
+    fn private_vm_roles_are_required_and_have_fixed_memory_commitments() {
+        for (role, memory) in [
+            (VmRole::Probe, 256),
+            (VmRole::Extract, 256),
+            (VmRole::Standard, 512),
+            (VmRole::Heavy, 1536),
+        ] {
+            assert_eq!(role.memory_mib(), memory);
+        }
+        let mut spec = serde_json::json!({"mode":"run","generation":1,"kernel":{"path":"kernel","sha256":"fixture"},"initrd":{"path":"initrd","sha256":"fixture"},"disks":[]});
+        assert!(serde_json::from_value::<VmSpec>(spec.clone()).is_err());
+        spec["role"] = serde_json::json!("standard");
+        assert!(serde_json::from_value::<VmSpec>(spec.clone()).is_ok());
+        spec["role"] = serde_json::json!("custom");
+        assert!(serde_json::from_value::<VmSpec>(spec).is_err());
+    }
 
     #[test]
     fn exec_validation_matches_run_start_limits_and_64k_frame_bound() {

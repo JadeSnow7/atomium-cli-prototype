@@ -1,6 +1,6 @@
 # Atomium 磁盘与内存联合治理规格（Plane A & Plane B）
 
-状态：**草案 / 工程治理与 L3 运行时对齐规格**（2026-12-02 · 代码基线为 `main` 的 `edddece`，已合入 [ADR-0001](../collab/adr/0001-l3-linux-vm-primary-isolation.md)、[L3-1](../collab/tasks/l3-1-vm-boot-and-ipc.md) 与 [L3-2](../collab/tasks/l3-2-daemon-vm-lifecycle.md)）  
+规格基线为 2026-12-02 的 `edddece`。RG-2 的实测记录绑定 `77602f8`，见[受管守护进程与 WAL 验收卡](../collab/tasks/rg-2-managed-daemon-and-idle-wal.md)。
 关联文档：[AGENTS.md](../../AGENTS.md) · [product-spec.md](../product-spec.md) · [l3-linux-vm-isolation.md](l3-linux-vm-isolation.md) · [charter.md](../collab/charter.md)
 
 ---
@@ -132,22 +132,23 @@ split-debuginfo = "packed"
      - `Probing` / `Extracting`（只读提取 VM）：**`256 MiB`**；
      - 标准 musl CLI（如 Codex CLI）：**`512 MiB`**；
      - 重型动态运行时 CLI（如 Claude Code）：**`1536 MiB`**。
+   - 私有启动协议把角色传到 Swift helper，VZ 实际分配与账本一致。宿主根据已登记身份的 agent_kind 令 Codex 使用标准档，其余业务身份使用重型档。升级时须配套重建 helper 与签名制品清单。
    - 守护进程常规内存顶：`M_atomium_cap = min(total_ram / 2, total_ram - 6 GiB)`（16 GiB 宿主机为 `8192 MiB` 上限，日常业务软顶 `6144 MiB`），并**常驻预留 `256 MiB` 独立救援配额给 `VmMode::Extract`**，防止 8 台满额或熔断后因账本耗尽而无法启动只读抢救 VM。
    - 准入前读取 macOS `kern.memorystatus_vm_pressure_level`（`1=Normal`、`2=Warn`、`4=Critical`）；处于 `Warn` / `Critical` 时拒绝新建业务会话（返回 `-32016`，`data.kind = "host_memory_pressure"`）。
 2. **磁盘预检前移与底线提升**：
-   - 当前 `crates/atomium-runtime/src/l3.rs` 第 199–202 行在 `seal` 复制全部制品**之后**才检查 `fstatvfs >= 1 GiB`。
-   - 改造为在 `spawn_gate` 记账前及封存前即执行 `fstatvfs` 检查：要求 `runs_dir` 与 `broker_dir` 所在卷同时满足 `avail_bytes >= 8 GiB + session_disk_budget`（L3 会话为 `workspace.ext4` `1 GiB` + `overlay` `16 MiB` + `home` `16 MiB` + 非 CoW 兜底预留）；不足则直接拒绝，不创建任何目录或稀疏盘，也不写 SQLite 记录。
+   - 宿主在短锁外采样，入闸原子比较运行目录和 Broker 目录的可用空间。两个卷均须覆盖 8 GiB 底线、现存预留及新申请。每个新槽的预算包括 1 GiB 工作区、两个 16 MiB 临时盘及两层制品均需完整复制的开销。
+   - 制备前复查水位；迟到的资源拒绝释放预留和租约。恢复缺少预算的旧 journal 时，按重型角色与最多 8 GiB 制品复制量保守记账，保留态释放内存承诺。
 3. **资源配额释放不变量**：`ResourceLedger` 扣减发生在 `spawn_gate` 短临界区内；制备失败、取消或实例两证退出后通过 RAII / 终态收尾归还。**`CleanupUnverified` 隔离占位实例继续占用 VM 槽位与磁盘配额，直至重启或人工核验完结**。
 
 ### 3.2 L3 受信制品封存 APFS CoW 去重（消除 8 台 VM 写放大）
 
-当前实现定位：`crates/atomium-vm-proto/src/artifact.rs` 第 186–214 行 `VerifiedArtifact::seal_while_active` 与 `crates/atomium-runtime/src/l3.rs` 第 112–191 行。每次启动一台 L3 VM，daemon 都会在私有暂存目录全量字节拷贝一份 `atomium-vm-host`、`Image`（`~36 MiB`）、`initrd.gz`（`~13 MiB`）及可选的 `tools.img`（`300–400+ MiB`，最高上限 `1 GiB`）。若并发启动 8 台带有 `tools.img` 的 VM，除 8 倍物理磁盘占用（`~3.5 GiB` 重复拷贝）外，还会引发数 GiB 的同步写入与 `fsync` 峰值。
+daemon 和 Swift helper 分别封存受信制品。并发运行时，重复复制内核、initrd 和最高 1 GiB 的工具镜像会同时占用存储和写入带宽。
 
 优化机制（保持现有零信任 `O_NOFOLLOW` / 校验后防替换语义不变）：
 1. 校验源制品目录与 `private` 运行目录的 `st_dev` 是否处于同一 APFS 卷。
 2. 同卷下，优先对**已经打开并完成 SHA-256 校验的源文件 fd**调用 macOS `libc::fclonefileat(src_fd, dst_dir_fd, leaf_cstr, 0)`（内核级写时复制 CoW 克隆）：
    - APFS `clonefile` 生成全新的独立 inode 与 `nlink == 1`，不共享写入块，天然通过 `check_file`（`is_file && nlink == 1`）与 `set_permissions(0o400)` 封存；
-   - 随后继续执行一次只读回读校验 `copy_hash` 核对摘要与 `(dev, ino)` 未变，**完全不削弱封存安全性**，但物理块占用与写入 I/O 降至 **0 增量**（`N` 台共享底层只读块）。
+   - 只读回读目的文件，核对摘要与 `(dev, ino)`。同卷封存可共享已有数据块，仍需新 inode、目录项与校验读取。Swift helper 对内核、initrd 和工具镜像的第二次封存也要遵循这一约束。准入预算按需要完整复制时的空间计算。
 3. 跨卷或底层文件系统不支持 `ENOTSUP` 时，自动透明回退到现有的 `O_EXCL` 流式 `copy_hash` 路径。
 
 ### 3.3 保留盘（`VmPhase::Retained`）24h TTL 与宿主两证 GC
@@ -161,10 +162,8 @@ split-debuginfo = "packed"
 
 ### 3.4 `WorkspaceBroker` 流式落盘与常驻存储封顶
 
-1. **消除 Broker 256 MiB 堆内存尖峰**：
-   - 定位 `crates/atomium-core/src/broker.rs` 第 169–172 行 `ScannedFile { entry: SnapshotFileEntry, bytes: Vec<u8> }`。当前全树扫描会把所有文件内容同时读入内存 `Vec`，并发导入或冻结时瞬间推高数百 MiB 内存与 Swap。
-   - 改造方案：改为单遍流式处理——使用固定 **`64 KiB` 栈/复用缓冲区**边从源 fd（或 L3 vsock 流）读取、边更新逐文件 `Sha256`、边直接写入 `broker_dir/staging/<op_id>` 打开的相对目录 fd；内存仅保留 `Vec<SnapshotFileEntry>` 元数据（数千文件约 `1–2 MiB`），堆峰值下降 >99%。
-   - 历史候选快照淘汰：每个 `workspace_id` 默认仅保留最近 5 个 `Invalidated`（已失效且未导出）候选快照目录，超限自动清理磁盘文件并保留 SQLite 脱敏摘要行。
+1. 导入和候选冻结按文件描述符逐段校验及落盘，复用 64 KiB 缓冲，保留树清单元数据。大文件差异按流校验，小文本沿用有大小上限的预览。导入完成后一次事务切换工作区代。
+   - 每个工作区保留最近五个已失效候选目录，另保留仍受导出或租约保护的内容。回收文件后保留 SQLite 摘要供审计。
 2. **LaunchAgent 日志无界增长封顶**：
    - plist 指定 `ATOMIUM_LOG_DIR`，默认 `~/Library/Logs/Atomium`（`0700`）。标准输出及错误共用 `launchd-bootstrap.err.log`，仅作启动兜底。启动时超过 1 MiB 的兜底文件截断至零。
    - tracing 按事件轮转 `atomiumd.log`、`.1`、`.2`，总计最多三份，各限 10 MiB、权限 `0600`。启动时处理超长历史文件，拒绝重定向到链接，超长单条只写前 10 MiB。30 MiB 预算适用于这三份文件。

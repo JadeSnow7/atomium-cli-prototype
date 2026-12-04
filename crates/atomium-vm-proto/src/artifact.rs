@@ -176,6 +176,31 @@ impl Drop for SealedArtifact {
         }
     }
 }
+#[cfg(target_os = "macos")]
+fn clone_verified(source: &File, parent: &File, name: &OsStr) -> io::Result<bool> {
+    if source.metadata()?.dev() != parent.metadata()?.dev() {
+        return Ok(false);
+    }
+    if Path::new(name).file_name() != Some(name) {
+        return Err(invalid("artifact name rejected"));
+    }
+    let name = CString::new(name.as_bytes()).map_err(|_| invalid("artifact name rejected"))?;
+    if unsafe { libc::fclonefileat(source.as_raw_fd(), parent.as_raw_fd(), name.as_ptr(), 0) } == 0
+    {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EXDEV | libc::ENOTSUP) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_verified(_source: &File, _parent: &File, _name: &OsStr) -> io::Result<bool> {
+    Ok(false)
+}
+
 impl VerifiedArtifact {
     pub fn file(&self) -> &File {
         &self.file
@@ -192,9 +217,25 @@ impl VerifiedArtifact {
         active()?;
         let parent = directory(private_dir, true)?;
         let path = private_dir.join(name);
-        let mut out = at(&parent, name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)?;
+        check_file(&self.file, self.max)?;
+        let cloned = clone_verified(&self.file, &parent, name)?;
+        let mut out = at(
+            &parent,
+            name,
+            if cloned {
+                libc::O_RDONLY
+            } else {
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL
+            },
+        )?;
         let result = (|| {
-            if copy_hash(&mut self.file, self.max, &mut out, active)? != self.digest {
+            active()?;
+            let source = self.file.metadata()?;
+            let target = out.metadata()?;
+            if (source.dev(), source.ino()) == (target.dev(), target.ino()) {
+                return Err(invalid("sealed artifact shares its source inode"));
+            }
+            if !cloned && copy_hash(&mut self.file, self.max, &mut out, active)? != self.digest {
                 return Err(invalid("source changed during staging"));
             }
             out.set_permissions(Permissions::from_mode(0o400))?;
@@ -224,5 +265,30 @@ impl VerifiedArtifact {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod clone_tests {
+    use super::*;
+    #[test]
+    fn apfs_clone_uses_an_open_descriptor_and_propagates_existing_destination() {
+        let root = std::env::temp_dir().join(format!("artifact-clone-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("source");
+        std::fs::write(&path, vec![3; 65536]).unwrap();
+        let source = File::open(&path).unwrap();
+        let parent = directory(&root, true).unwrap();
+        assert!(clone_verified(&source, &parent, OsStr::new("clone")).unwrap());
+        assert_eq!(
+            clone_verified(&source, &parent, OsStr::new("clone"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        std::fs::write(path, b"changed").unwrap();
+        assert_eq!(std::fs::read(root.join("clone")).unwrap(), vec![3; 65536]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

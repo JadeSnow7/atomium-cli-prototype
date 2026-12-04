@@ -51,16 +51,9 @@ public final class ArtifactStore: @unchecked Sendable {
         let identity = "\(info.st_dev):\(info.st_ino)"
         guard identities.insert(identity).inserted else { throw VmFailure.artifact }
     }
-    public func seal(_ artifact: ArtifactSpec, name: String,
-                     cancelled: () -> Bool = { false }) throws -> URL {
-        let fd = Darwin.open(artifact.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { throw VmFailure.artifact }
-        defer { close(fd) }
-        try check(fd, limit: 1 << 30, writable: false)
-        let url = directory.appendingPathComponent(name)
-        let target = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard target >= 0 else { throw VmFailure.artifact }
-        defer { close(target) }
+    private func digest(_ fd: Int32, into output: Int32? = nil,
+                        cancelled: () -> Bool) throws -> String {
+        guard lseek(fd, 0, SEEK_SET) == 0 else { throw VmFailure.artifact }
         var digest = SHA256()
         var buffer = [UInt8](repeating: 0, count: 65536)
         var total: Int64 = 0
@@ -73,27 +66,81 @@ public final class ArtifactStore: @unchecked Sendable {
             total += Int64(count)
             guard total <= 1 << 30 else { throw VmFailure.artifact }
             digest.update(data: Data(buffer.prefix(count)))
-            var offset = 0
-            while offset < count {
-                let n = buffer.withUnsafeBytes { write(target, $0.baseAddress! + offset, count - offset) }
-                if n < 0 && errno == EINTR { continue }
-                guard n > 0 else { throw VmFailure.artifact }
-                offset += n
+            if let output {
+                var offset = 0
+                while offset < count {
+                    let n = buffer.withUnsafeBytes { write(output, $0.baseAddress! + offset, count - offset) }
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else { throw VmFailure.artifact }
+                    offset += n
+                }
             }
         }
-        let hash = digest.finalize().map { String(format: "%02x", $0) }.joined()
-        guard hash == artifact.sha256, fsync(target) == 0, fchmod(target, 0o400) == 0 else {
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func seal(_ artifact: ArtifactSpec, name: String,
+                     cancelled: () -> Bool = { false }) throws -> URL {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
             throw VmFailure.artifact
         }
-        let pinned = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        let fd = Darwin.open(artifact.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw VmFailure.artifact }
+        defer { close(fd) }
+        try check(fd, limit: 1 << 30, writable: false)
+        guard try digest(fd, cancelled: cancelled) == artifact.sha256 else { throw VmFailure.artifact }
+        let directoryFD = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directoryFD >= 0 else { throw VmFailure.artifact }
+        defer { close(directoryFD) }
+        var source = stat()
+        var parent = stat()
+        guard fstat(fd, &source) == 0, fstat(directoryFD, &parent) == 0,
+              parent.st_uid == geteuid(), parent.st_mode & 0o077 == 0, !cancelled() else {
+            throw VmFailure.artifact
+        }
+        var cloned = false
+        if source.st_dev == parent.st_dev {
+            if fclonefileat(fd, directoryFD, name, 0) == 0 {
+                cloned = true
+            } else if errno != EXDEV && errno != ENOTSUP {
+                throw VmFailure.artifact
+            }
+        }
+        let url = directory.appendingPathComponent(name)
+        let flags = cloned ? O_RDONLY : O_WRONLY | O_CREAT | O_EXCL
+        let target = openat(directoryFD, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard target >= 0 else { throw VmFailure.artifact }
+        defer { close(target) }
+        var sealed = stat()
+        guard fstat(target, &sealed) == 0 else { throw VmFailure.artifact }
+        var published = false
+        defer {
+            if !published {
+                var current = stat()
+                if fstatat(directoryFD, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                   current.st_dev == sealed.st_dev, current.st_ino == sealed.st_ino {
+                    if unlinkat(directoryFD, name, 0) != 0 { fputs("artifact_cleanup_failed\n", stderr) }
+                }
+            }
+        }
+        guard source.st_dev != sealed.st_dev || source.st_ino != sealed.st_ino else { throw VmFailure.artifact }
+        if !cloned {
+            guard try digest(fd, into: target, cancelled: cancelled) == artifact.sha256 else {
+                throw VmFailure.artifact
+            }
+        }
+        guard fsync(target) == 0, fchmod(target, 0o400) == 0 else { throw VmFailure.artifact }
+        let pinned = openat(directoryFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard pinned >= 0 else { throw VmFailure.artifact }
         do {
-            var sealed = stat()
             var opened = stat()
-            guard fstat(target, &sealed) == 0, fstat(pinned, &opened) == 0,
-                  sealed.st_dev == opened.st_dev, sealed.st_ino == opened.st_ino else { throw VmFailure.artifact }
+            guard fstat(pinned, &opened) == 0,
+                  sealed.st_dev == opened.st_dev, sealed.st_ino == opened.st_ino,
+                  opened.st_nlink == 1, opened.st_uid == geteuid(), opened.st_mode & 0o777 == 0o400,
+                  try digest(pinned, cancelled: cancelled) == artifact.sha256 else { throw VmFailure.artifact }
             try bind(url, fd: pinned, permissions: 0o400)
         } catch { close(pinned); throw error }
+        published = true
         return url
     }
     public func workspace(_ disk: DiskSpec) throws -> URL {
