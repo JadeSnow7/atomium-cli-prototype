@@ -82,26 +82,44 @@ $$\text{Mem}_{\text{committed\_atomium}} + M_{\text{req}}(\text{new}) \le M_{\te
 
 ### 2.2 Cargo Profile 瘦身方案（`RG-1` · 须先腾出 ≥ 15 GiB 空间后实施）
 
-针对 `target/debug/deps` 中出现 22.4 万+ 散落 `.o` 文件导致 `18 GiB` 膨胀的根因，在释放足额空间后对根 `Cargo.toml`（[Cargo.toml](../../Cargo.toml)）评估引入以下分层配置：
+根 [Cargo.toml](../../Cargo.toml) 在日常构建和测试中为工作区成员保留文件名和行号，macOS 将最终二进制的调试信息打包为 `.dSYM`。非工作区依赖省去调试信息。增量缓存仍会保留部分 `.o` 文件。
 
 ```toml
 [profile.dev]
-# 保留 panic backtrace 与 tracing 所需的完整文件名和行号，省去全量局部变量 DWARF 信息
 debug = "line-tables-only"
-# macOS 默认 "unpacked" 会为每个 crate/测试切片生成大量散落 .o 文件；
-# 改为 "packed" 聚合管理调试符号，大幅消减 APFS 块碎片与目录膨胀
 split-debuginfo = "packed"
 
-# 非 workspace 成员依赖（tokio / tauri / objc2-* / rusqlite 等）默认不保留调试符号
 [profile.dev.package."*"]
 debug = 0
 
-# 需要使用 LLDB 深入调试进程/fd 3/Seatbelt 时显式使用：cargo build --profile dev-lldb
+[profile.test]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+[profile.test.package."*"]
+debug = 0
+
 [profile.dev-lldb]
 inherits = "dev"
 debug = 2
 split-debuginfo = "packed"
 ```
+
+Cargo 的内置 `test` 继承 `dev`，包括 `package."*"` 覆盖。这里显式列出两者的调试设置，修改时应保持一致。需要在 LLDB 中查看工作区代码的局部变量时，可用 `cargo build --profile dev-lldb` 构建，非工作区依赖继续沿用 `debug = 0`。[Cargo Profiles](https://doc.rust-lang.org/cargo/reference/profiles.html#test)
+
+RG-1 在 `174c1b6` 上对照测量，仅改变上述 profile。环境为 macOS 26.7.3 arm64、Rust 1.98.0、同一外置 APFS 卷，每组使用空 target，固定 `CARGO_BUILD_JOBS=4` 和 `RUST_TEST_THREADS=2`。每组各测一次，耗时为墙钟时间。
+
+| 测量项 | 修改前 | 修改后 | 减少 |
+|---|---:|---:|---:|
+| 冷构建后 `debug/` 占用（`du -sk`） | 3,405,696 KiB | 2,878,376 KiB | 15.5% |
+| `debug/` 下的 `.o` 文件 | 10,179 | 4,761 | 53.2% |
+| `.dSYM` 路径（含符号链接） | 0 | 35 | — |
+| `cargo test --workspace --no-run` 冷构建 | 134.51 s | 117.08 s | 13.0% |
+| 更新 `crates/atomiumd/src/lib.rs` 时间戳后的 `cargo test -p atomiumd --lib --no-run` | 32.06 s | 27.28 s | 14.9% |
+
+从整个工作区切换到单包测试后，两组各有 56 个包参与编译，因此最后一行也包含依赖编译时间。默认配置下，LLDB 将 `run_daemon` 解析到 `crates/atomiumd/src/state.rs:493:41`。同一工具链使用 `+crt-static` 为 `aarch64-unknown-linux-musl` 构建了静态 `atomium-guestd` 和配套 `.dwp`，`objdump -p` 显示无 `INTERP` 或 `NEEDED`。Ubuntu CI 单独验证 x86_64 musl。
+
+`cargo build --profile dev-lldb -p atomium-cli` 与 `pnpm run ci:local` 均退出 0。跨层 E2E 通过工作树内的临时 `target` 符号链接读取本轮外置产物。
 
 > **不共享全局 `CARGO_TARGET_DIR` 的原因**：多 worktree 共享同一 `target` 会因 Cargo 文件锁导致多 Agent 串行排队，且不同分支切换 feature flag 时互相冲刷缓存。优先保持「活跃工作树独立小体积 + 已结束工作树即时回收」。
 
