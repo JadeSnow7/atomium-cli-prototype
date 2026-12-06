@@ -93,7 +93,7 @@ fn generation_gc_preserves_current_leased_and_pending_exports_and_reaps_proven_o
         .pending_exports
         .lock()
         .unwrap()
-        .insert("stable".into(), BTreeSet::from(["pending".into()]));
+        .insert("STABLE".into(), BTreeSet::from(["pending".into()]));
     drop(lease);
     broker.reap_orphan_staging().unwrap();
     assert!(Path::new(&first.baseline_dir).exists());
@@ -284,6 +284,12 @@ fn large_diff_images_are_verified_in_chunks_and_keep_binary_diff_contract() {
     assert!(candidate.diff.entries[0].unified_diff.is_none());
     let frozen = fd::Dir::root(Path::new(&candidate.frozen_dir)).unwrap();
     assert!(diff_text(&frozen, &candidate.files[0]).unwrap().is_none());
+    let mut oversized = candidate.files[0].clone();
+    oversized.size_bytes = MAX_WORKSPACE_IMPORT_FILE_BYTES + 1;
+    assert!(matches!(
+        diff_text(&frozen, &oversized),
+        Err(BrokerError::LimitExceeded(_))
+    ));
     let file = Path::new(&candidate.frozen_dir).join("large");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&file, &bytes).unwrap();
@@ -436,4 +442,182 @@ fn committed_import_and_publication_report_success_when_collection_fails_then_re
     broker.collect_storage().unwrap();
     assert!(!Path::new(&workspace.baseline_dir).exists());
     assert!(Path::new(&imported.baseline_dir).exists());
+}
+
+#[test]
+fn import_rejects_case_aliases_with_one_or_two_databases() {
+    for shared in [false, true] {
+        let root = TestDir::new("workspace-spelling");
+        let broker = open_broker(&root.path);
+        let source = root.path.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a"), b"active").unwrap();
+        let id = if shared { "Same" } else { "Foo" };
+        let ws = broker
+            .import_and_record(&source, Some(id.into()), None)
+            .unwrap();
+        let second = shared.then(|| {
+            WorkspaceBroker::open(root.path.join("other.sqlite"), &broker.broker_dir).unwrap()
+        });
+        assert!(matches!(
+            second.as_ref().unwrap_or(&broker).import_and_record(
+                &source,
+                Some(id.to_ascii_lowercase()),
+                None
+            ),
+            Err(BrokerError::CaseFoldCollision(_))
+        ));
+        for dir in [ws.baseline_dir, ws.working_dir] {
+            assert_eq!(fs::read(Path::new(&dir).join("a")).unwrap(), b"active");
+        }
+        assert_eq!(
+            fs::read_dir(broker.broker_dir.join("workspaces").join(id))
+                .unwrap()
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn reopening_legacy_workspace_spellings_preserves_active_generations() {
+    let root = TestDir::new("legacy-spelling");
+    let broker = open_broker(&root.path);
+    let source = root.path.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"), b"active").unwrap();
+    broker
+        .import_and_record(&source, Some("Foo".into()), None)
+        .unwrap();
+    fs::write(source.join("a"), b"second").unwrap();
+    let second = broker
+        .import_and_record(&source, Some("Other".into()), None)
+        .unwrap();
+    let namespace = broker.broker_dir.join("workspaces");
+    if namespace.join("foo").exists() {
+        // Both generations share one physical parent on a folding filesystem.
+        let other = namespace.join("Other");
+        for entry in fs::read_dir(&other).unwrap() {
+            let entry = entry.unwrap();
+            fs::rename(entry.path(), namespace.join("Foo").join(entry.file_name())).unwrap();
+        }
+        fs::remove_dir(other).unwrap();
+    } else {
+        fs::rename(namespace.join("Other"), namespace.join("foo")).unwrap();
+    }
+    let conn = SecureSqliteConnection::open(&broker.db_path).unwrap();
+    conn.execute(
+        "UPDATE workspace_snapshots SET workspace_id='foo', snapshot_json=json_set(snapshot_json,
+         '$.workspace_id','foo','$.baseline_dir',?1,'$.working_dir',?2) WHERE workspace_id='Other'",
+        params![
+            second.baseline_dir.replace("/Other/", "/foo/"),
+            second.working_dir.replace("/Other/", "/foo/")
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    drop(broker);
+    let reopened = open_broker(&root.path);
+    reopened.collect_storage().unwrap();
+    for (id, contents) in [("Foo", b"active"), ("foo", b"second")] {
+        let workspace = reopened.get_workspace(id).unwrap().unwrap();
+        for dir in [workspace.baseline_dir, workspace.working_dir] {
+            assert_eq!(fs::read(Path::new(&dir).join("a")).unwrap(), contents);
+        }
+    }
+}
+
+#[test]
+fn import_rejects_controller_and_its_ancestors_and_descendants_by_identity() {
+    let root = TestDir::new("controller-overlap");
+    let parent = root.path.join("Café");
+    let controller = parent.join("Broker");
+    let child = controller.join("child");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(child.join("sentinel"), b"private fixture").unwrap();
+    let broker = WorkspaceBroker::open(root.path.join("state.sqlite"), &controller).unwrap();
+    let mut sources = vec![parent.clone(), controller.clone(), child];
+    for spelling in ["CAFÉ", "Cafe\u{301}"] {
+        let alias = root.path.join(spelling);
+        if alias.join("BROKER").is_dir() {
+            sources.extend([
+                alias.clone(),
+                alias.join("BROKER"),
+                alias.join("BROKER/child"),
+            ]);
+        }
+    }
+    for source in sources {
+        assert!(matches!(broker.import_and_record(&source, None, None),
+            Err(BrokerError::InvalidDirectory(msg)) if msg == "workspace source overlaps controller storage"));
+        assert!(!controller.join("workspaces").exists());
+    }
+    // A nested mount of the controller presents the same child identity.
+    let scan_root = fd::Dir::root(&parent).unwrap();
+    assert!(
+        matches!(scan_into_excluding(&scan_root, &Default::default(), false, &[], &[], Some(fd::id(&broker.broker_root.0).unwrap())),
+        Err(BrokerError::InvalidDirectory(msg)) if msg == "workspace source overlaps controller storage")
+    );
+}
+
+#[test]
+fn candidate_gc_refuses_replaced_or_public_directory() {
+    for replace in [false, true] {
+        let root = TestDir::new("unsafe-candidate-gc");
+        let (broker, ws, first, _) = freeze_single_file_workspace(&root.path, "a", b"old", b"new");
+        let candidate = Path::new(&first.frozen_dir).parent().unwrap();
+        let held = broker.candidate_files.lock().unwrap();
+        for _ in 0..7 {
+            broker
+                .freeze_candidate(&ws.workspace_id, None, None, None)
+                .unwrap();
+        }
+        drop(held);
+        assert_eq!(
+            broker
+                .get_candidate(&first.candidate_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            CandidateStatus::Invalidated
+        );
+        if replace {
+            let saved = root.path.join("saved");
+            fs::rename(candidate, &saved).unwrap();
+            std::os::unix::fs::symlink(saved, candidate).unwrap();
+        } else {
+            fs::set_permissions(candidate, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(matches!(
+            broker.collect_storage(),
+            Err(BrokerError::InvalidDirectory(_))
+        ));
+        assert_eq!(fs::read(candidate.join("snapshot/a")).unwrap(), b"new");
+        assert_eq!(candidate.is_symlink(), replace);
+    }
+}
+
+#[test]
+fn exported_status_alone_protects_a_persisted_candidate() {
+    let root = TestDir::new("exported-gc");
+    let (broker, ws, mut first, _) = freeze_single_file_workspace(&root.path, "a", b"old", b"new");
+    first.status = CandidateStatus::Exported;
+    broker.upsert_candidate(&first).unwrap();
+    for _ in 0..8 {
+        broker
+            .freeze_candidate(&ws.workspace_id, None, None, None)
+            .unwrap();
+    }
+    assert_eq!(
+        broker
+            .get_candidate(&first.candidate_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        CandidateStatus::Exported
+    );
+    assert_eq!(
+        fs::read(Path::new(&first.frozen_dir).join("a")).unwrap(),
+        b"new"
+    );
 }

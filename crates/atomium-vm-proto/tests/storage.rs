@@ -292,6 +292,15 @@ fn artifact_seal_is_independent_and_never_replaces_an_existing_leaf() {
     assert_eq!(copied.nlink(), 1);
     fs::write(&path, vec![9; bytes.len()]).unwrap();
     assert_eq!(fs::read(staged.path()).unwrap(), bytes);
+    let err = source
+        .seal(root.path(), OsStr::new("changed"))
+        .err()
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(err.to_string(), "artifact checksum mismatch");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(err.to_string(), "source changed during staging");
+    assert!(!root.path().join("changed").exists());
     assert!(source.seal(root.path(), OsStr::new("sealed")).is_err());
     assert_eq!(fs::read(staged.path()).unwrap(), bytes);
     assert!(source.seal(root.path(), OsStr::new("../escape")).is_err());

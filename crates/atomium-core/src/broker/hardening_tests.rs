@@ -88,45 +88,173 @@ fn hardlinked_source_is_rejected() {
 }
 
 #[test]
-fn scan_copy_uses_verified_bytes_after_leaf_or_ancestor_replacement() {
-    use std::os::unix::fs::symlink;
-    for swap_dir in [false, true] {
-        let root = TestDir::new("snapshot-fd");
-        let host = root.path.join("host");
-        fs::create_dir_all(host.join("sub")).unwrap();
-        fs::write(host.join("sub/file"), b"original").unwrap();
-        let dest = root.path.join("dest");
-        scan_into(&fd::Dir::root(&host).unwrap(), &WorkspaceImportLimits::default(), false,
-            &[(fd::Dir::ensure(&dest).unwrap(), true)]).unwrap();
-        fs::rename(host.join("sub"), root.path.join("original")).unwrap();
-        if swap_dir {
-            fs::create_dir(root.path.join("replacement")).unwrap();
-            fs::write(root.path.join("replacement/file"), b"other").unwrap();
-            symlink(root.path.join("replacement"), host.join("sub")).unwrap();
-        } else {
-            fs::create_dir(host.join("sub")).unwrap();
-            symlink(root.path.join("fixture"), host.join("sub/file")).unwrap();
+fn scan_keeps_pinned_parent_when_ancestor_changes_mid_read() {
+    let root = TestDir::new("scan-pinned-parent");
+    let host = root.path.join("host");
+    let bytes = vec![7; 128 * 1024];
+    fs::create_dir_all(host.join("sub")).unwrap();
+    fs::write(host.join("sub/file"), &bytes).unwrap();
+    let sub = host.join("sub");
+    let moved = root.path.join("original");
+    CHUNK_HOOK.with_borrow_mut(|hook| {
+        *hook = Some((
+            ChunkRead::Scan,
+            Box::new(move || {
+                fs::rename(&sub, moved).unwrap();
+                std::os::unix::fs::symlink("unrelated", sub).unwrap();
+            }),
+        ))
+    });
+    let ws = open_broker(&root.path)
+        .import_and_record(&host, None, None)
+        .unwrap();
+    assert_eq!(
+        fs::read(Path::new(&ws.baseline_dir).join("sub/file")).unwrap(),
+        bytes
+    );
+    assert!(host.join("sub").is_symlink());
+}
+
+#[test]
+fn import_and_large_diff_reject_mid_read_changes_and_remove_partial_trees() {
+    use std::os::unix::fs::{symlink, FileExt};
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Replace,
+        Grow,
+        Truncate,
+        Overwrite,
+        Chmod,
+    }
+    for point in [ChunkRead::Scan, ChunkRead::Diff] {
+        for change in [
+            Change::Replace,
+            Change::Grow,
+            Change::Truncate,
+            Change::Overwrite,
+            Change::Chmod,
+        ] {
+            let root = TestDir::new("mid-read");
+            let source = root.path.join("source");
+            fs::create_dir(&source).unwrap();
+            let size = MAX_DIFF_TEXT_BYTES + 1;
+            fs::write(source.join("item"), vec![7; size]).unwrap();
+            let broker = open_broker(&root.path);
+            let mut leaf = source.join("item");
+            let mut staging_parent = broker.broker_dir.join("workspaces/test");
+            if point == ChunkRead::Diff {
+                let ws = broker
+                    .import_and_record(&source, Some("test".into()), None)
+                    .unwrap();
+                fs::remove_file(Path::new(&ws.working_dir).join("item")).unwrap();
+                leaf = Path::new(&ws.baseline_dir).join("item");
+                staging_parent = broker.broker_dir.join("candidates");
+            }
+            fs::set_permissions(&leaf, fs::Permissions::from_mode(0o600)).unwrap();
+            CHUNK_HOOK.with_borrow_mut(|hook| {
+                *hook = Some((
+                    point,
+                    Box::new(move || {
+                        match change {
+                            Change::Replace => {
+                                // Keep the old inode linked while changing its directory entry.
+                                fs::rename(&leaf, leaf.with_extension("old")).unwrap();
+                                symlink("unused", &leaf).unwrap();
+                            }
+                            Change::Grow => fs::OpenOptions::new()
+                                .append(true)
+                                .open(&leaf)
+                                .unwrap()
+                                .write_all(b"x")
+                                .unwrap(),
+                            Change::Truncate => fs::OpenOptions::new()
+                                .write(true)
+                                .open(&leaf)
+                                .unwrap()
+                                .set_len(19)
+                                .unwrap(),
+                            Change::Overwrite => fs::OpenOptions::new()
+                                .write(true)
+                                .open(&leaf)
+                                .unwrap()
+                                .write_all_at(b"x", 0)
+                                .unwrap(),
+                            Change::Chmod => {
+                                fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700))
+                                    .unwrap()
+                            }
+                        }
+                    }),
+                ))
+            });
+            match point {
+                ChunkRead::Scan => assert!(
+                    matches!(
+                        broker.import_and_record(&source, Some("test".into()), None),
+                        Err(BrokerError::InvalidDirectory(_))
+                    ),
+                    "{change:?}"
+                ),
+                ChunkRead::Diff => assert!(
+                    matches!(
+                        broker.freeze_candidate("test", None, None, None),
+                        Err(BrokerError::DigestMismatch(_))
+                    ),
+                    "{change:?}"
+                ),
+            }
+            assert!(CHUNK_HOOK.with_borrow(Option::is_none));
+            assert_eq!(fs::read_dir(staging_parent).unwrap().count(), 0);
         }
-        assert_eq!(fs::read(dest.join("sub/file")).unwrap(), b"original");
     }
 }
 
 #[test]
-fn scan_copy_does_not_reread_growing_inode() {
-    let root = TestDir::new("growth");
-    let host = root.path.join("host");
-    fs::create_dir(&host).unwrap();
-    fs::write(host.join("item"), b"a").unwrap();
-    let limits = WorkspaceImportLimits {
-        max_file_bytes: 1,
-        max_total_bytes: 1,
-        max_files: 1,
-    };
-    let dest = root.path.join("dest");
-    scan_into(&fd::Dir::root(&host).unwrap(), &limits, false,
-        &[(fd::Dir::ensure(&dest).unwrap(), false)]).unwrap();
-    fs::write(host.join("item"), b"grown").unwrap();
-    assert_eq!(fs::read(dest.join("item")).unwrap(), b"a");
+fn failure_on_second_file_removes_staged_files_and_marker() {
+    for failure in ["max_file_bytes", "max_total_bytes", "symlink"] {
+        let root = TestDir::new("partial-import");
+        let source = root.path.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a"), b"first").unwrap();
+        let broker = open_broker(&root.path);
+        let parent = broker.broker_dir.join("workspaces/test");
+        let check = parent.clone();
+        CHUNK_HOOK.with_borrow_mut(|hook| {
+            *hook = Some((
+                ChunkRead::Scan,
+                Box::new(move || {
+                    let stage = fs::read_dir(check)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .find(|p| p.is_dir())
+                        .unwrap();
+                    for sub in ["baseline", "working"] {
+                        assert_eq!(fs::read(stage.join(sub).join("a")).unwrap(), b"first");
+                    }
+                }),
+            ))
+        });
+        let mut limits = WorkspaceImportLimits::default();
+        if failure == "symlink" {
+            std::os::unix::fs::symlink("unused", source.join("b")).unwrap();
+        } else {
+            fs::write(source.join("b"), b"second").unwrap();
+            if failure == "max_file_bytes" {
+                limits.max_file_bytes = 5;
+            } else {
+                limits.max_total_bytes = 10;
+            }
+        }
+        let error = broker
+            .import_and_record(&source, Some("test".into()), Some(limits))
+            .unwrap_err();
+        match failure {
+            "symlink" => assert!(matches!(error, BrokerError::SymlinkRejected(_))),
+            limit => assert!(matches!(error, BrokerError::LimitExceeded(msg) if msg == limit)),
+        }
+        assert!(CHUNK_HOOK.with_borrow(Option::is_none));
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+    }
 }
 
 #[test]

@@ -109,10 +109,16 @@ public final class ArtifactStore: @unchecked Sendable {
         let url = directory.appendingPathComponent(name)
         let flags = cloned ? O_RDONLY : O_WRONLY | O_CREAT | O_EXCL
         let target = openat(directoryFD, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
-        guard target >= 0 else { throw VmFailure.artifact }
+        guard target >= 0 else {
+            if cloned && unlinkat(directoryFD, name, 0) != 0 { fputs("artifact_cleanup_failed\n", stderr) }
+            throw VmFailure.artifact
+        }
         defer { close(target) }
         var sealed = stat()
-        guard fstat(target, &sealed) == 0 else { throw VmFailure.artifact }
+        guard fstat(target, &sealed) == 0 else {
+            if unlinkat(directoryFD, name, 0) != 0 { fputs("artifact_cleanup_failed\n", stderr) }
+            throw VmFailure.artifact
+        }
         var published = false
         defer {
             if !published {
@@ -129,7 +135,7 @@ public final class ArtifactStore: @unchecked Sendable {
                 throw VmFailure.artifact
             }
         }
-        guard fsync(target) == 0, fchmod(target, 0o400) == 0 else { throw VmFailure.artifact }
+        guard fchmod(target, 0o400) == 0, fsync(target) == 0 else { throw VmFailure.artifact }
         let pinned = openat(directoryFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard pinned >= 0 else { throw VmFailure.artifact }
         do {

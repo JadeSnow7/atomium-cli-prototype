@@ -50,7 +50,7 @@ $$\text{Disk}_{\text{avail}} \ge \underbrace{D_{\text{swap\_headroom}}}_{4\,\tex
 
 $$\text{Mem}_{\text{committed\_atomium}} + M_{\text{req}}(\text{new}) \le M_{\text{atomium\_cap}} \quad \land \quad \text{Pressure}_{\text{macOS}} \neq \text{Critical}$$
 
-其中 `D_swap_headroom + D_os_safety = 8 GiB` 为不可侵占的宿主机安全底线。
+其中 `D_swap_headroom + D_os_safety = 8 GiB` 为不可侵占的宿主机安全底线。常规内存预算另为只读救援角色 `VmRole::Extract` 预留独立的 `256 MiB` 配额（见 §3.1）。
 
 ### 1.4 四级联合水位状态机（16 GiB RAM / 228 GiB SSD 基线标定）
 

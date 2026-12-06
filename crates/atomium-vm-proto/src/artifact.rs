@@ -163,7 +163,10 @@ fn unlink_owned(parent: &File, path: &Path, file: &File) -> io::Result<()> {
     if (entry.dev(), entry.ino()) != (opened.dev(), opened.ino()) {
         return Err(invalid("sealed artifact replaced"));
     }
-    let name = CString::new(name.as_bytes()).unwrap();
+    unlink_leaf(parent, name)
+}
+fn unlink_leaf(parent: &File, name: &OsStr) -> io::Result<()> {
+    let name = CString::new(name.as_bytes()).map_err(|_| invalid("artifact name rejected"))?;
     if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -219,7 +222,7 @@ impl VerifiedArtifact {
         let path = private_dir.join(name);
         check_file(&self.file, self.max)?;
         let cloned = clone_verified(&self.file, &parent, name)?;
-        let mut out = at(
+        let mut out = match at(
             &parent,
             name,
             if cloned {
@@ -227,11 +230,24 @@ impl VerifiedArtifact {
             } else {
                 libc::O_RDWR | libc::O_CREAT | libc::O_EXCL
             },
-        )?;
+        ) {
+            Ok(file) => file,
+            Err(error) if cloned => {
+                unlink_leaf(&parent, name)?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let target = match out.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                unlink_leaf(&parent, name)?;
+                return Err(error);
+            }
+        };
         let result = (|| {
             active()?;
             let source = self.file.metadata()?;
-            let target = out.metadata()?;
             if (source.dev(), source.ino()) == (target.dev(), target.ino()) {
                 return Err(invalid("sealed artifact shares its source inode"));
             }

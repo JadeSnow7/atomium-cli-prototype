@@ -410,13 +410,25 @@ pub(super) async fn collect_resources(state: &Arc<DaemonState>) {
     {
         return;
     }
+    struct Collection(Arc<DaemonState>);
+    impl Drop for Collection {
+        fn drop(&mut self) {
+            self.0.l3.resource_gc_running.store(false, Ordering::SeqCst);
+        }
+    }
+    let collection = Collection(state.clone());
     reap_expired(state).await;
-    let worker_state = state.clone();
-    match tokio::task::spawn_blocking(move || worker_state.broker.collect_storage()).await {
+    // A cancelled await leaves spawn_blocking running. Keep the flag until
+    // that worker actually returns or unwinds.
+    match tokio::task::spawn_blocking(move || {
+        let guard = collection;
+        guard.0.broker.collect_storage()
+    })
+    .await
+    {
         Ok(Ok(_)) => tracing::debug!("resource collection completed"),
         _ => tracing::error!("resource collection failed"),
     }
-    state.l3.resource_gc_running.store(false, Ordering::SeqCst);
 }
 
 pub(crate) fn start_reaper(state: &Arc<DaemonState>) {

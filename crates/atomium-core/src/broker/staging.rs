@@ -1,17 +1,17 @@
 use super::*;
-use rusqlite::OptionalExtension;
 use std::os::fd::AsRawFd;
 
-fn lock(file: &File, nonblocking: bool) -> Result<bool, BrokerError> {
-    let flags = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
-    if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
-        return Ok(true);
-    }
-    let error = std::io::Error::last_os_error();
-    if nonblocking && error.kind() == std::io::ErrorKind::WouldBlock {
-        Ok(false)
-    } else {
-        Err(error.into())
+pub(super) fn flock(file: &File, flags: libc::c_int) -> Result<bool, BrokerError> {
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock if flags & libc::LOCK_NB != 0 => return Ok(false),
+            _ => return Err(error.into()),
+        }
     }
 }
 
@@ -24,7 +24,8 @@ struct LeaseRecord {
 pub(super) struct Lease {
     parent: fd::Dir,
     marker: String,
-    file: File,
+    _file: File,
+    marker_id: fd::Id,
     tree: fd::Id,
     pub(super) published: bool,
 }
@@ -34,10 +35,11 @@ impl Lease {
         let parent = fd::Dir::ensure(path)?;
         // The inventory also locks the parent, so it cannot observe a marker
         // before its creator has locked it and recorded the tree identity.
-        lock(&parent.0, false)?;
+        flock(&parent.0, libc::LOCK_EX)?;
         let marker = format!(".lease-{name}");
         let mut file = parent.create(&marker)?;
-        lock(&file, false)?;
+        flock(&file, libc::LOCK_EX)?;
+        let marker_id = fd::id(&file)?;
         let directory = match parent.mkdir(name) {
             Ok(directory) => directory,
             Err(error) => {
@@ -67,20 +69,19 @@ impl Lease {
             parent.unlink(&marker)?;
             return Err(error);
         }
-        if unsafe { libc::flock(parent.0.as_raw_fd(), libc::LOCK_UN) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        flock(&parent.0, libc::LOCK_UN)?;
         Ok(Self {
             parent,
             marker,
-            file,
+            _file: file,
+            marker_id,
             tree,
             published: false,
         })
     }
 
-    pub fn identities(&self) -> Result<[fd::Id; 2], BrokerError> {
-        Ok([self.tree, fd::id(&self.file)?])
+    pub fn identities(&self) -> [fd::Id; 2] {
+        [self.tree, self.marker_id]
     }
 
     pub fn remove_tree(&self, path: &Path) -> Result<(), BrokerError> {
@@ -108,7 +109,7 @@ impl Drop for Lease {
         }
         if self
             .parent
-            .unlink_inode(&self.marker, fd::id(&self.file).expect("lease metadata"))
+            .unlink_inode(&self.marker, self.marker_id)
             .is_err()
         {
             eprintln!("broker_staging_lease_cleanup_failed");
@@ -122,9 +123,7 @@ impl WorkspaceBroker {
             .parent()
             .ok_or_else(|| BrokerError::InvalidDirectory("workspace generation parent".into()))?;
         let root = fd::Dir::root(parent)?;
-        if unsafe { libc::flock(root.0.as_raw_fd(), libc::LOCK_SH) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        flock(&root.0, libc::LOCK_SH)?;
         Ok(root.0)
     }
 
@@ -165,15 +164,23 @@ impl WorkspaceBroker {
             }
         }
         let mut count = 0;
+        let mut active_version = None;
+        let mut active_generations = BTreeSet::new();
         for relative in roots {
             let root = match self
                 .broker_root
-                .parent(&format!("{}/leaf", relative.display()), false)?
+                .parent(&format!("{}/leaf", relative.display()), false)
             {
-                Some(root) => root,
-                None => continue,
+                Ok(Some(root)) => root,
+                Ok(None) => continue,
+                Err(BrokerError::CaseFoldCollision(_))
+                    if relative.parent() == Some(Path::new("workspaces")) =>
+                {
+                    continue
+                }
+                Err(error) => return Err(error),
             };
-            if !lock(&root.0, true)? {
+            if !flock(&root.0, libc::LOCK_EX | libc::LOCK_NB)? {
                 continue;
             }
             let result: Result<u32, BrokerError> = (|| {
@@ -189,7 +196,18 @@ impl WorkspaceBroker {
                     if uuid::Uuid::parse_str(id).is_err() {
                         continue;
                     }
-                    let file = root.regular(&marker)?;
+                    let file = match root.regular(&marker) {
+                        Ok(file) => file,
+                        Err(BrokerError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                            continue
+                        }
+                        Err(BrokerError::SpecialFileRejected(_))
+                            if root.stat(&marker)?.is_none() =>
+                        {
+                            continue
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let meta = file.metadata()?;
                     if meta.uid() != unsafe { libc::geteuid() }
                         || meta.mode() & 0o777 != 0o600
@@ -197,7 +215,9 @@ impl WorkspaceBroker {
                     {
                         continue;
                     }
-                    if !lock(&file, true)? {
+                    if !flock(&file, libc::LOCK_EX | libc::LOCK_NB)?
+                        || file.metadata()?.nlink() == 0
+                    {
                         continue;
                     }
                     let record: LeaseRecord =
@@ -220,34 +240,25 @@ impl WorkspaceBroker {
                         {
                             continue;
                         }
-                        let path = self.broker_dir.join(&relative).join(name);
-                        let workspace_id = relative
-                            .strip_prefix("workspaces")
-                            .ok()
-                            .filter(|tail| tail.components().count() == 1)
-                            .and_then(|tail| tail.file_name())
-                            .and_then(|name| name.to_str());
-                        let current = if let Some(workspace_id) = workspace_id {
-                            let baseline: Option<String> = connection.query_row(
-                                "SELECT json_extract(snapshot_json,'$.baseline_dir') FROM workspace_snapshots WHERE workspace_id=?1",
-                                [workspace_id], |row| row.get(0),
-                            ).optional().map_err(|error| BrokerError::Storage(error.to_string()))?;
-                            match baseline {
-                                Some(baseline) => {
-                                    fd::absolute(&crate::private_paths::expand_path(&baseline))?
-                                        == path.join("baseline")
-                                }
-                                None => false,
-                            }
-                        } else {
-                            false
-                        };
-                        if current
+                        // Check after claiming the marker. A concurrent import can commit
+                        // and release its lease between enumeration and this lock.
+                        let version: i64 = connection
+                            .query_row("PRAGMA data_version", [], |row| row.get(0))
+                            .map_err(|e| BrokerError::Storage(e.to_string()))?;
+                        if active_version != Some(version) {
+                            active_generations = active_generation_ids(&connection)?;
+                            active_version = Some(version);
+                        }
+                        if active_generations.contains(&record.tree)
                             || relative
                                 .file_name()
                                 .and_then(|name| name.to_str())
-                                .is_some_and(|workspace| pending.contains_key(workspace))
-                            || !lock(&dir.0, true)?
+                                .is_some_and(|workspace| {
+                                    pending
+                                        .keys()
+                                        .any(|key| key.eq_ignore_ascii_case(workspace))
+                                })
+                            || !flock(&dir.0, libc::LOCK_EX | libc::LOCK_NB)?
                         {
                             continue;
                         }
@@ -258,11 +269,38 @@ impl WorkspaceBroker {
                 }
                 Ok(removed)
             })();
-            if unsafe { libc::flock(root.0.as_raw_fd(), libc::LOCK_UN) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
+            flock(&root.0, libc::LOCK_UN)?;
             count += result?;
         }
         Ok(count)
     }
+}
+
+fn active_generation_ids(
+    connection: &rusqlite::Connection,
+) -> Result<BTreeSet<fd::Id>, BrokerError> {
+    let mut query = connection.prepare(
+        "SELECT workspace_id, json_extract(snapshot_json,'$.baseline_dir') FROM workspace_snapshots",
+    ).map_err(|e| BrokerError::Storage(e.to_string()))?;
+    let rows = query
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| BrokerError::Storage(e.to_string()))?;
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        let (workspace, baseline) = row.map_err(|e| BrokerError::Storage(e.to_string()))?;
+        let baseline = crate::private_paths::expand_path(&baseline);
+        let path = Path::new(&baseline)
+            .parent()
+            .ok_or(BrokerError::InvalidDirectory(workspace))?;
+        match fd::Dir::root(path) {
+            Ok(dir) => {
+                ids.insert(fd::id(&dir.0)?);
+            }
+            Err(BrokerError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(ids)
 }

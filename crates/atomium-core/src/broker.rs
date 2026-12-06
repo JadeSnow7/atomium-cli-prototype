@@ -215,7 +215,35 @@ fn scan_into(
     candidate: bool,
     destinations: &[(fd::Dir, bool)],
 ) -> Result<(Vec<SnapshotFileEntry>, u64, u32), BrokerError> {
-    scan_into_excluding(root, limits, candidate, destinations, &[])
+    scan_into_excluding(root, limits, candidate, destinations, &[], None)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum ChunkRead {
+    Scan,
+    Diff,
+}
+
+#[cfg(test)]
+type ChunkHook = (ChunkRead, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    static CHUNK_HOOK: std::cell::RefCell<Option<ChunkHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_chunk_hook(point: ChunkRead) {
+    CHUNK_HOOK.with_borrow_mut(|hook| {
+        if hook.as_ref().is_some_and(|(at, _)| *at == point) {
+            (hook.take().unwrap().1)();
+        }
+    });
+}
+
+fn controller_overlap() -> BrokerError {
+    BrokerError::InvalidDirectory("workspace source overlaps controller storage".into())
 }
 
 fn scan_into_excluding(
@@ -224,9 +252,11 @@ fn scan_into_excluding(
     candidate: bool,
     destinations: &[(fd::Dir, bool)],
     excluded_identities: &[fd::Id],
+    controller: Option<fd::Id>,
 ) -> Result<(Vec<SnapshotFileEntry>, u64, u32), BrokerError> {
     struct Scan<'a> {
         excluded_identities: &'a [fd::Id],
+        controller: Option<fd::Id>,
         destinations: &'a [(fd::Dir, bool)],
         buffer: [u8; 64 * 1024],
         limits: &'a WorkspaceImportLimits,
@@ -264,6 +294,9 @@ fn scan_into_excluding(
                 let stat = dir
                     .stat(&name)?
                     .ok_or_else(|| BrokerError::InvalidDirectory(rel.clone()))?;
+                if self.controller == Some(fd::stat_id(&stat)) {
+                    return Err(controller_overlap());
+                }
                 if self.excluded_identities.contains(&fd::stat_id(&stat)) {
                     continue;
                 }
@@ -320,13 +353,6 @@ fn scan_into_excluding(
                         for (root, read_only) in self.destinations {
                             let parent = root.parent(&rel, true)?.expect("creation requested");
                             let output = parent.create(transaction::leaf(&rel))?;
-                            let mode = match (*read_only, executable) {
-                                (true, true) => 0o500,
-                                (true, false) => 0o400,
-                                (false, true) => 0o700,
-                                (false, false) => 0o600,
-                            };
-                            output.set_permissions(fs::Permissions::from_mode(mode))?;
                             outputs.push((parent, output, *read_only));
                         }
                         let mut source = &file;
@@ -351,10 +377,16 @@ fn scan_into_excluding(
                             for (_, output, _) in &mut outputs {
                                 output.write_all(&self.buffer[..n])?;
                             }
+                            #[cfg(test)]
+                            run_chunk_hook(ChunkRead::Scan);
                         }
                         let after = file.metadata()?;
                         if after.nlink() != 1
+                            || before.len() != size_bytes
                             || after.len() != size_bytes
+                            || (after.mode() & 0o111 != 0) != executable
+                            || dir.stat(&name)?.as_ref().map(fd::stat_id)
+                                != Some(fd::stat_id(&stat))
                             || before.ctime() != after.ctime()
                             || before.ctime_nsec() != after.ctime_nsec()
                         {
@@ -363,6 +395,13 @@ fn scan_into_excluding(
                             ));
                         }
                         for (parent, output, read_only) in outputs {
+                            let mode = match (read_only, executable) {
+                                (true, true) => 0o500,
+                                (true, false) => 0o400,
+                                (false, true) => 0o700,
+                                (false, false) => 0o600,
+                            };
+                            output.set_permissions(fs::Permissions::from_mode(mode))?;
                             if read_only {
                                 output.sync_all()?;
                                 parent.0.sync_all()?;
@@ -384,6 +423,7 @@ fn scan_into_excluding(
     }
     let mut scan = Scan {
         excluded_identities,
+        controller,
         destinations,
         buffer: [0; 64 * 1024],
         limits,
@@ -468,7 +508,8 @@ pub fn import_workspace(
         limits,
         false,
         &[(fd::Dir::root(staging.path())?, false)],
-        &staging.lease.identities()?,
+        &staging.lease.identities(),
+        None,
     )?;
     publish_tree(staging.path(), dest_dir, || Ok(()))?;
 
@@ -628,6 +669,9 @@ fn unified_diff_text(rel_path: &str, old_text: Option<&str>, new_text: Option<&s
 }
 
 fn diff_text(dir: &fd::Dir, entry: &SnapshotFileEntry) -> Result<Option<Vec<u8>>, BrokerError> {
+    if entry.size_bytes > MAX_WORKSPACE_IMPORT_FILE_BYTES {
+        return Err(BrokerError::LimitExceeded("max_file_bytes".into()));
+    }
     if entry.size_bytes <= MAX_DIFF_TEXT_BYTES as u64 {
         let bytes = transaction::snapshot_bytes(dir, entry)?;
         return Ok((!is_probably_binary(&bytes)).then_some(bytes));
@@ -665,11 +709,14 @@ fn diff_text(dir: &fd::Dir, entry: &SnapshotFileEntry) -> Result<Option<Vec<u8>>
             return Err(BrokerError::DigestMismatch(entry.relative_path.clone()));
         }
         hash.update(&buffer[..n]);
+        #[cfg(test)]
+        run_chunk_hook(ChunkRead::Diff);
     }
     let after = file.metadata()?;
     if total != entry.size_bytes
         || hex::encode(hash.finalize()) != entry.sha256
         || after.nlink() != 1
+        || parent.stat(leaf)?.as_ref().map(fd::stat_id) != Some(fd::stat_id(&stat))
         || after.len() != total
         || before.ctime() != after.ctime()
         || before.ctime_nsec() != after.ctime_nsec()
@@ -1062,8 +1109,8 @@ impl PrivateTree {
 impl Drop for PrivateTree {
     fn drop(&mut self) {
         if let Some(path) = &self.path {
-            if let Err(error) = self.lease.remove_tree(path) {
-                let _ = error;
+            if self.lease.remove_tree(path).is_err() {
+                self.lease.published = true;
                 eprintln!("broker_staging_cleanup_failed");
             }
         }
@@ -1217,14 +1264,27 @@ impl WorkspaceBroker {
         let canonical_source = fd::absolute(source_dir)?;
         let source = fd::Dir::workspace(&canonical_source)?;
         validate_workspace_import_limits(&limits)?;
-        if canonical_source.starts_with(&self.broker_dir)
-            || self.broker_dir.starts_with(&canonical_source)
-        {
-            return Err(BrokerError::InvalidDirectory(
-                "workspace source overlaps controller storage".into(),
-            ));
+        let controller = fd::id(&self.broker_root.0)?;
+        if source.has_ancestor(controller)? || self.broker_root.has_ancestor(fd::id(&source.0)?)? {
+            return Err(controller_overlap());
         }
-        let parent = self.broker_dir.join("workspaces").join(&ws_id);
+        let mut conn = SecureSqliteConnection::open(&self.db_path)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        check_workspace_spelling(&conn, &ws_id)?;
+        let workspaces = self.broker_dir.join("workspaces");
+        {
+            // Different databases can share the same namespace. Claim the on-disk
+            // spelling under its directory lock before creating any generation.
+            let namespace = fd::Dir::ensure(&workspaces)?;
+            staging::flock(&namespace.0, libc::LOCK_EX)?;
+            namespace.exact(&ws_id)?;
+            if namespace.stat(&ws_id)?.is_none() {
+                namespace.mkdir(&ws_id)?;
+            }
+        }
+        let parent = workspaces.join(&ws_id);
         let staged = PrivateTree::create_owned(
             &parent,
             &format!(".staging-{}", uuid::Uuid::now_v7()),
@@ -1237,8 +1297,14 @@ impl WorkspaceBroker {
             (root.mkdir("baseline")?, true),
             (root.mkdir("working")?, false),
         ];
-        let (files, total_bytes, excluded_count) =
-            scan_into(&source, &limits, false, &destinations)?;
+        let (files, total_bytes, excluded_count) = scan_into_excluding(
+            &source,
+            &limits,
+            false,
+            &destinations,
+            &[],
+            Some(controller),
+        )?;
         let snapshot = WorkspaceSnapshot {
             workspace_id: ws_id.clone(),
             source_dir: canonical_source.to_string_lossy().into_owned(),
@@ -1252,10 +1318,6 @@ impl WorkspaceBroker {
             created_at_ms: now_ms(),
         };
 
-        let mut conn = SecureSqliteConnection::open(&self.db_path)
-            .map_err(|e| BrokerError::Storage(e.to_string()))?;
-        conn.pragma_update(None, "busy_timeout", 5000)
-            .map_err(|e| BrokerError::Storage(e.to_string()))?;
         let mut record =
             serde_json::to_value(&snapshot).map_err(|e| BrokerError::Storage(e.to_string()))?;
         record["broker_root_id"] = serde_json::to_value(fd::id(&source.0)?)
@@ -1263,8 +1325,9 @@ impl WorkspaceBroker {
         let json = crate::private_paths::to_string(&record)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        check_workspace_spelling(&tx, &ws_id)?;
         tx.execute(
             "DELETE FROM workspace_vm_generation WHERE workspace_id=?1",
             [&snapshot.workspace_id],
@@ -2428,6 +2491,17 @@ impl WorkspaceBroker {
             Ok(None)
         }
     }
+}
+
+fn check_workspace_spelling(conn: &rusqlite::Connection, id: &str) -> Result<(), BrokerError> {
+    let collision = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_snapshots WHERE lower(workspace_id)=lower(?1) AND workspace_id!=?1)",
+        [id], |row| row.get::<_, bool>(0),
+    ).map_err(|e| BrokerError::Storage(e.to_string()))?;
+    if collision {
+        return Err(BrokerError::CaseFoldCollision(id.into()));
+    }
+    Ok(())
 }
 
 fn validate_broker_id(kind: &str, id: &str) -> std::result::Result<(), BrokerError> {
