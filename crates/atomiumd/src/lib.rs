@@ -1,6 +1,7 @@
 mod instance_lock;
 mod isolation;
 mod l3;
+mod logging;
 mod panic_control;
 mod portal;
 mod redact;

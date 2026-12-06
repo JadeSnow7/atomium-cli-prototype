@@ -55,6 +55,8 @@ impl SecureSqliteConnection {
         if !journal.eq_ignore_ascii_case("wal") {
             conn.pragma_update(None, "journal_mode", "WAL")?;
         }
+        conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
+        conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
         harden_sqlite_files(&db_path)?;
         Ok(Self { conn, db_path })
     }
@@ -135,6 +137,16 @@ mod tests {
         let db = dir.join("test.sqlite");
         {
             let conn = SecureSqliteConnection::open(&db).unwrap();
+            for (pragma, expected) in [
+                ("PRAGMA wal_autocheckpoint", 1000_i64),
+                ("PRAGMA journal_size_limit", 67_108_864),
+            ] {
+                assert_eq!(
+                    conn.query_row(pragma, [], |row| row.get::<_, i64>(0))
+                        .unwrap(),
+                    expected
+                );
+            }
             conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
                 .unwrap();
         }

@@ -133,12 +133,9 @@ RG-1 在 `174c1b6` 上对照测量，仅改变上述 profile。环境为 macOS 2
 
 ### 2.4 LaunchAgent 受管二进制晋升槽（`RG-2`）
 
-现状问题：[launchagent.rs](../../crates/atomium-cli/src/launchagent.rs) 第 147–151 行目前直接把 `current_exe().with_file_name("atomiumd")`（开发期即某个 worktree 的 `target/debug/atomiumd`）写入 `ProgramArguments`，仅打印警告提示重建会令 `cdhash` 失效。
-
-治理改造方案：
-1. 新增受管运行时安装槽 `~/Library/Application Support/Atomium/bin/atomiumd`（父目录 `0700`，可执行文件 `0755`）及同级元数据文件 `manifest.json`（仅记录 `source_commit`、`sha256`、`cdhash`、`installed_at`，零凭据）。
-2. `atomium-cli daemon launchagent install --write`（以及 L3 制品部署目录）禁止直接引用任何包含 `/target/` 组件的路径写入 plist；改为由受控安装步骤将已验证的二进制原子复制到受管 `bin/` 目录并核验签名后，再将固定受管路径写入 `io.atomium.daemon.plist`。
-3. 若确需临时测试本地构建产物，应通过独立测试配置或显式开发命令启动，彻底解耦 `cargo clean` 与常驻 LaunchAgent 的生命周期。
+1. `launchagent print` 渲染固定的 `~/Library/Application Support/Atomium/bin/atomiumd`。程序、日志、socket、数据库、Vault、运行目录、Broker 和可选 L3 `manifest.json` 均使用绝对路径，拒绝 `target`、`.build` 与父目录组件。
+2. `install --write` 从 CLI 同目录打开 `atomiumd` 及存在的 `atomium-portal`。构建目录可作晋升源。打开源目录和文件时禁止跟随末级符号链接，要求目录和普通可执行文件归当前用户或 root 所有，且组和其他人均不可写。
+3. 在私有暂存目录复制可执行文件（`0755`），在 macOS 上核验暂存可执行文件的签名，再一次性发布 `bin/`（`0700`）。元数据 `manifest.json`（`0600`）仅含 `source_commit`、`sha256`、`cdhash`、`installed_at_ms` 与存在时的 `portal_sha256`。无法核实伴生二进制的构建提交时，`source_commit` 记为 `null`。同代发布可防止升级时遗留上版门户。安装仅输出后续 launchctl 命令。
 
 ---
 
@@ -187,10 +184,11 @@ RG-1 在 `174c1b6` 上对照测量，仅改变上述 profile。环境为 macOS 2
    - 改造方案：改为单遍流式处理——使用固定 **`64 KiB` 栈/复用缓冲区**边从源 fd（或 L3 vsock 流）读取、边更新逐文件 `Sha256`、边直接写入 `broker_dir/staging/<op_id>` 打开的相对目录 fd；内存仅保留 `Vec<SnapshotFileEntry>` 元数据（数千文件约 `1–2 MiB`），堆峰值下降 >99%。
    - 历史候选快照淘汰：每个 `workspace_id` 默认仅保留最近 5 个 `Invalidated`（已失效且未导出）候选快照目录，超限自动清理磁盘文件并保留 SQLite 脱敏摘要行。
 2. **LaunchAgent 日志无界增长封顶**：
-   - 修复 `crates/atomium-cli/src/launchagent.rs` 第 84–85 行直接把 `StandardOutPath`/`StandardErrorPath` 无限追加到 `~/Library/Logs/Atomium/atomiumd.log` 的问题。
-   - `atomiumd` 内置受限滚动日志写入器（单文件上限 `10 MiB` × 最多保留 3 份 = **封顶 `30 MiB`**，权限 `0600`），仅保留启动初期标准错误兜底并在 daemon 启动时检查截断历史超长外层日志。
+   - plist 指定 `ATOMIUM_LOG_DIR`，默认 `~/Library/Logs/Atomium`（`0700`）。标准输出及错误共用 `launchd-bootstrap.err.log`，仅作启动兜底。启动时超过 1 MiB 的兜底文件截断至零。
+   - tracing 按事件轮转 `atomiumd.log`、`.1`、`.2`，总计最多三份，各限 10 MiB、权限 `0600`。启动时处理超长历史文件，拒绝重定向到链接，超长单条只写前 10 MiB。30 MiB 预算适用于这三份文件。
 3. **SQLite WAL 有界化**：
-   - 数据库连接初始化执行 `PRAGMA wal_autocheckpoint = 1000; PRAGMA journal_mode_limit = 67108864;`（限制 `.sqlite-wal` 最大驻留 `64 MiB`），并在无活跃会话的空闲周期执行 `PRAGMA wal_checkpoint(TRUNCATE)` 回收空闲页。
+   - 每个受管连接启用 WAL 后设置 `PRAGMA wal_autocheckpoint = 1000` 与 `PRAGMA journal_size_limit = 67108864`。64 MiB 限制 WAL 重置后的保留大小。大事务或长期读者可以使使用中的 WAL 暂时超出此值。
+   - 空闲周期按 C.5 尝试获取 spawn_gate 并检查 L1 与 L3 注册表；锁竞争、熔断锁存或存在活跃会话时跳过。仅 Retained / CleanupUnverified 的 L3 表允许回收。释放全部内存锁后在阻塞线程执行 `PRAGMA wal_checkpoint(TRUNCATE)`，busy_timeout 为 250 ms；检查 SQLite 返回的 busy 状态，并收紧主库和辅助文件权限。
 
 ---
 
@@ -202,5 +200,5 @@ RG-1 在 `174c1b6` 上对照测量，仅改变上述 profile。环境为 macOS 2
 |---|---|---|---|
 | **RG-0（本轮）** | 落盘本规格、`INDEX.md` 路由、[scripts/resource_doctor.sh](../../scripts/resource_doctor.sh)、[scripts/test_shell_scripts.sh](../../scripts/test_shell_scripts.sh)，并输出实机安全止血命令清单 | A0 落盘 + A3 外部清理清单 | `pnpm run test:scripts` 全绿；`resource_doctor.sh` 覆盖 `Red` 阻断（exit 75）、主工作树保护、未合入分支保护与 plist 引用保护 4 项负向测试 |
 | **RG-1** | 根 `Cargo.toml` 开发 profile 分层（`line-tables-only` + `packed` + 依赖 `debug = 0` + `dev-lldb`） | A1 / R1 | **前提：磁盘可用空间 ≥ 15 GiB**；对比实测优化前后单 worktree `target/debug` 体积、`.o` 文件数量及冷/增量构建耗时；`cargo test --workspace` 与 LLDB 回溯行号可用 |
-| **RG-2** | `crates/atomium-cli/src/launchagent.rs` 受管 `bin/` 安装槽、`atomiumd` 日志轮转（30 MiB 封顶）与 SQLite WAL 截断 | A1 / R2 | **负向**：`launchagent install` 传入 `/target/` 下或不可信权限路径必须被拒；日志超 `10 MiB` 触发轮转且总占用 ≤ `30 MiB`，权限保持 `0600`；零明文凭据落入 `manifest.json` 与滚动日志 |
+| **RG-2** | `crates/atomium-cli/src/launchagent.rs` 受管 `bin/` 安装槽、`atomiumd` 日志轮转（30 MiB 封顶）与 SQLite WAL 截断 | A1 / R2 | **负向**：plist 引用 `target` / `.build` 或晋升源权限不可信必须被拒；日志超 `10 MiB` 触发轮转且总占用 ≤ `30 MiB`，权限保持 `0600`；零明文凭据落入 `manifest.json` 与滚动日志 |
 | **RG-3** | `crates/atomium-vm-proto/src/artifact.rs` APFS `fclonefileat`、`crates/atomiumd/src/l3/` `ResourceLedger` + 24h TTL 核验 GC、`crates/atomium-core/src/broker.rs` 流式落盘 *(若扩协议 `CapabilitiesReport` 须先提 A2)* | A1–A2 / R2 | **负向**：可用磁盘 `< 8 GiB + budget`、内存账本满或 `Warn/Critical` 压力下 `runs.start` 必返 `-32016` 且 RA-1 零残留目录/租约；`CleanupUnverified` 盘超 24h 仍拒绝删除且继续占位；`clonefile` 后篡改源文件或跨卷回退均可通过 `verify` 或按规则拒绝 |
