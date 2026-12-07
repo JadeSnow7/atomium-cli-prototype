@@ -581,13 +581,41 @@ fn measure_browser_m0(expected_samples: usize) -> io::Result<()> {
     let mut rounds = Vec::new();
     let mut failure = None;
     let mut debug_stages = Vec::new();
+    let smoke = expected_samples == 1;
     for round in 0..expected_samples {
         let measured = (|| -> io::Result<serde_json::Value> {
             let private = root.join(format!("browser-round-{round}"));
             new_private(&private)?;
             let start = Instant::now();
-            let (kernel, _kernel_pin) = stage("Image", "L3_KERNEL_SHA256", &root, &private)?;
-            let (initrd, _initrd_pin) = stage("initrd.gz", "L3_INITRD_SHA256", &root, &private)?;
+            let mut artifact_timings = serde_json::Map::new();
+            let mut timed_stage = |name: &str,
+                                   hash_key: &str|
+             -> io::Result<(ImageSpec, SealedArtifact)> {
+                let hash = env::var(hash_key).map_err(io::Error::other)?;
+                let began = Instant::now();
+                let mut artifact = verify_opened_artifact(
+                    &root.join(name),
+                    hex::decode(&hash)
+                        .map_err(io::Error::other)?
+                        .try_into()
+                        .map_err(|_| error("invalid fixture digest"))?,
+                    256 << 20,
+                )?;
+                let verified_ms = began.elapsed().as_secs_f64() * 1000.0;
+                let sealing = Instant::now();
+                let pin = artifact.seal(&private, name.as_ref())?;
+                artifact_timings.insert(name.into(), json!({"verify_ms": verified_ms, "seal_ms": sealing.elapsed().as_secs_f64() * 1000.0}));
+                Ok((
+                    ImageSpec {
+                        path: pin.path().into(),
+                        sha256: hash,
+                    },
+                    pin,
+                ))
+            };
+            let (kernel, _kernel_pin) = timed_stage("Image", "L3_KERNEL_SHA256")?;
+            let (initrd, _initrd_pin) = timed_stage("initrd.gz", "L3_INITRD_SHA256")?;
+            let rootfs_verify = Instant::now();
             let hash = env::var("L3_BROWSER_SHA256").map_err(io::Error::other)?;
             let mut browser = verify_opened_artifact(
                 &browser_path,
@@ -597,7 +625,10 @@ fn measure_browser_m0(expected_samples: usize) -> io::Result<()> {
                     .map_err(|_| error("invalid browser digest"))?,
                 240 << 20,
             )?;
+            let rootfs_verify_ms = rootfs_verify.elapsed().as_secs_f64() * 1000.0;
+            let rootfs_seal = Instant::now();
             let pin = browser.seal(&private, std::ffi::OsStr::new("browser-rootfs.img"))?;
+            artifact_timings.insert("browser-rootfs.img".into(), json!({"verify_ms": rootfs_verify_ms, "seal_ms": rootfs_seal.elapsed().as_secs_f64() * 1000.0}));
             let disk = private.join("workspace.ext4");
             fs::OpenOptions::new()
                 .write(true)
@@ -634,6 +665,40 @@ fn measure_browser_m0(expected_samples: usize) -> io::Result<()> {
             let mut host = Host::spawn(DISK_GEN)?;
             host.ready(spec)?;
             let vm_ready_ms = start.elapsed().as_secs_f64() * 1000.0;
+            // Smoke diagnostics add host observation latency before Chromium starts.
+            // Full ten-round runs retain the original startup and RSS sequence.
+            let boot_xpc = if smoke {
+                let live = xpcs()?;
+                let added = live.difference(&baseline).copied().collect::<Vec<_>>();
+                if added.len() != 1 {
+                    return Err(error("boot XPC identity ambiguous"));
+                }
+                let pid = added[0];
+                let files = Command::new("/usr/sbin/lsof")
+                    .args(["-n", "-P", "-p", &pid.to_string(), "-Fn"])
+                    .output()?;
+                if !files.status.success()
+                    || !String::from_utf8_lossy(&files.stdout)
+                        .lines()
+                        .any(|line| line == format!("n{}", disk.display()))
+                {
+                    return Err(error("boot XPC does not hold this round workspace"));
+                }
+                let stats = Command::new("/bin/ps")
+                    .args(["-p", &pid.to_string(), "-o", "rss="])
+                    .output()?;
+                if !stats.status.success() {
+                    return Err(error("boot XPC RSS observation failed"));
+                }
+                let rss_kib: u64 = String::from_utf8(stats.stdout)
+                    .map_err(io::Error::other)?
+                    .trim()
+                    .parse()
+                    .map_err(io::Error::other)?;
+                Some((pid, rss_kib))
+            } else {
+                None
+            };
             debug_stages.push(json!({"round":round+1,"host_sealed_ms":sealed_ms,"vm_ready_ms":vm_ready_ms,"cdp_ready_ms":null}));
             let (mut stream, id) = host.open(Purpose::Control)?;
             stream.set_read_timeout(Some(Duration::from_secs(50)))?;
@@ -684,6 +749,9 @@ fn measure_browser_m0(expected_samples: usize) -> io::Result<()> {
                 return Err(error("browser XPC identity ambiguous"));
             }
             let pid = added[0];
+            if boot_xpc.is_some_and(|(boot_pid, _)| boot_pid != pid) {
+                return Err(error("boot and idle XPC identity changed"));
+            }
             let files = Command::new("/usr/sbin/lsof")
                 .args(["-n", "-P", "-p", &pid.to_string(), "-Fn"])
                 .output()?;
@@ -762,7 +830,7 @@ fn measure_browser_m0(expected_samples: usize) -> io::Result<()> {
                 png,
             )?;
             Ok(
-                json!({"round":round+1,"cold_ms":cold_ms,"idle_rss_kib":rss_kib,"idle_page":"about:blank","sandbox":sandbox,"before_idle":before_idle,"after_idle":after_idle,"userns_negative":userns_negative,"stages_ms":{"host_sealed":sealed_ms,"vm_ready":vm_ready_ms,"cdp_ready":cold_ms},"normal_stop":round%2==0,"helper_group_empty":true,"helper_and_vz_stopped":true}),
+                json!({"round":round+1,"cold_ms":cold_ms,"idle_rss_kib":rss_kib,"idle_page":"about:blank","artifact_timings_ms":artifact_timings,"smoke_boot_xpc":boot_xpc.map(|(_, rss)| json!({"rss_kib":rss,"cold_start_includes_diagnostic_latency":true})),"sandbox":sandbox,"before_idle":before_idle,"after_idle":after_idle,"userns_negative":userns_negative,"stages_ms":{"host_sealed":sealed_ms,"vm_ready":vm_ready_ms,"cdp_ready":cold_ms},"normal_stop":round%2==0,"helper_group_empty":true,"helper_and_vz_stopped":true}),
             )
         })();
         match measured {
@@ -786,7 +854,6 @@ fn measure_browser_m0(expected_samples: usize) -> io::Result<()> {
         .iter()
         .filter_map(|s| s["idle_rss_kib"].as_u64())
         .max();
-    let smoke = expected_samples == 1;
     let pass = rounds.len() == expected_samples
         && failure.is_none()
         && (smoke || p95.is_some_and(|x| x <= 2200.0) && rss.is_some_and(|x| x <= 450 * 1024));

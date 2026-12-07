@@ -22,6 +22,7 @@
 | `ADR_0002` | BrowserThin、HTTPS 出网、同 VM 本地应用、字体、下载审批 | [0002-l3-headless-browser-sandbox.md](adr/0002-l3-headless-browser-sandbox.md) | 浏览器 RFC 五项长期架构裁决与授权边界 |
 | `BROWSER_SPEC` | 无头 Chromium、CDP、browserd、二进制帧、接管、IME | [l3-headless-browser-sandbox.md](../plans/l3-headless-browser-sandbox.md) | 浏览器沙盒跨 PR 设计、宿主与 Guest 契约及 M0–M3 验收目标 |
 | `BROWSER_M0` | 瘦镜像、VM 档位、UserNS、冷启动与只读挂载 | [browser-m0-thin-image.md](tasks/browser-m0-thin-image.md) | 首个浏览器镜像与真机验证任务的写入范围和证据入口 |
+| `BROWSER_M0_PERF` | 空页内存归因、宿主制品封存、M4 对照 | [browser-m0-performance.md](tasks/browser-m0-performance.md) | M0 性能优化与十轮复测 |
 | `L3_SPEC` | fd 3 SCM_RIGHTS、VZ 连接表、8 台熔断、ext4 流、12 探针 | [l3-linux-vm-isolation.md](../plans/l3-linux-vm-isolation.md) | L3 阶段技术规格、B3–B8 硬契约、四层门禁与 `L3-0..L3-5` 拆卡 |
 | `L3_0` | macOS 26.7.3 真机 MicroVM E-L3-1..5 原型与实测数据 | [l3-0-macos-vm-spike.md](tasks/l3-0-macos-vm-spike.md) · `docs/prototypes/l3-0/` | L3-0 原型实验卡与可复取夹具/脱敏实测结果归档 |
 | `L3_1` | `atomium-vm-proto`、静态 `guestd`、`macos-vm-host`、`fd 3` 连接表 | [l3-1-vm-boot-and-ipc.md](tasks/l3-1-vm-boot-and-ipc.md) · `crates/atomium-vm-proto/` · `crates/atomium-guestd/` · `native-helpers/macos-vm-host/` | L3-1 可验证每 VM 引导链、首字节 `SCM_RIGHTS`、只读介质与进程回收实现 |

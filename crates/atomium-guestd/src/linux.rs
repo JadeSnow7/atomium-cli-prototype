@@ -819,6 +819,186 @@ fn browser_m0_renderers(browser: u32, candidates: &[u32]) -> io::Result<serde_js
     Ok(json!({"browser_alive":true,"renderer_count":renderers.len(),"renderers":renderers}))
 }
 
+fn browser_m0_memory_counters(path: &str, fields: &[&str]) -> io::Result<serde_json::Value> {
+    let text = fs::read_to_string(path)?;
+    let mut values = serde_json::Map::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let name = parts
+            .next()
+            .expect("kernel counter name")
+            .trim_end_matches(':');
+        if fields.contains(&name) {
+            let value: u64 = parts
+                .next()
+                .ok_or_else(|| io::Error::other("kernel counter missing"))?
+                .parse()
+                .map_err(io::Error::other)?;
+            values.insert(name.into(), value.into());
+        }
+    }
+    Ok(values.into())
+}
+
+fn browser_m0_meminfo() -> io::Result<serde_json::Value> {
+    browser_m0_memory_counters(
+        "/proc/meminfo",
+        &[
+            "MemTotal",
+            "MemFree",
+            "MemAvailable",
+            "Buffers",
+            "Cached",
+            "SwapCached",
+            "Active(anon)",
+            "Inactive(anon)",
+            "Active(file)",
+            "Inactive(file)",
+            "AnonPages",
+            "Mapped",
+            "Shmem",
+            "Slab",
+            "SReclaimable",
+            "SUnreclaim",
+            "KernelStack",
+            "PageTables",
+            "Percpu",
+            "Unevictable",
+            "Mlocked",
+            "VmallocUsed",
+            "CmaTotal",
+            "CmaFree",
+        ],
+    )
+}
+
+fn browser_m0_memory(browser: u32) -> io::Result<serde_json::Value> {
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    let mut parents = BTreeMap::new();
+    let mut vanished = 0;
+    let mut kernel_threads = 0;
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let status = match fs::read_to_string(entry.path().join("status")) {
+            Ok(status) => status,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                vanished += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if status.lines().any(|line| {
+            line.strip_prefix("Kthread:")
+                .is_some_and(|v| v.trim() == "1")
+        }) {
+            kernel_threads += 1;
+            continue;
+        }
+        let parent: u32 = status
+            .lines()
+            .find_map(|s| s.strip_prefix("PPid:"))
+            .ok_or_else(|| io::Error::other("process parent missing"))?
+            .trim()
+            .parse()
+            .map_err(io::Error::other)?;
+        parents.insert(pid, parent);
+    }
+    let mut groups: BTreeMap<&str, BTreeMap<String, u64>> = BTreeMap::new();
+    let mut unreadable: BTreeMap<i32, u64> = BTreeMap::new();
+    for &pid in parents.keys() {
+        let mut ancestor = pid;
+        let mut in_browser = false;
+        while ancestor != 0 {
+            if ancestor == browser {
+                in_browser = true;
+                break;
+            }
+            let Some(&parent) = parents.get(&ancestor) else {
+                break;
+            };
+            if parent == ancestor {
+                return Err(io::Error::other("process parent cycle"));
+            }
+            ancestor = parent;
+        }
+        let role = if pid == browser {
+            "browser"
+        } else if in_browser {
+            // Process titles are used only to select a fixed role. Raw titles never leave the Guest.
+            let cmdline = match fs::read(format!("/proc/{pid}/cmdline")) {
+                Ok(bytes) => bytes,
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                    vanished += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let title = String::from_utf8_lossy(&cmdline);
+            if title.contains("--type=renderer") {
+                "renderer"
+            } else if title.contains("--type=zygote") {
+                "zygote"
+            } else if title.contains("--type=gpu-process") {
+                "gpu"
+            } else if title.contains("--type=utility") {
+                "utility"
+            } else {
+                "browser_other"
+            }
+        } else {
+            "guest_other"
+        };
+        let counters = match browser_m0_memory_counters(
+            &format!("/proc/{pid}/smaps_rollup"),
+            &[
+                "Rss",
+                "Pss",
+                "Pss_Anon",
+                "Pss_File",
+                "Pss_Shmem",
+                "Private_Clean",
+                "Private_Dirty",
+                "Swap",
+                "SwapPss",
+            ],
+        ) {
+            Ok(counters) => counters,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                vanished += 1;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                *unreadable
+                    .entry(
+                        error
+                            .raw_os_error()
+                            .ok_or_else(|| io::Error::other("missing proc errno"))?,
+                    )
+                    .or_default() += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let totals = groups.entry(role).or_default();
+        *totals.entry("process_count".into()).or_default() += 1;
+        for (key, value) in counters.as_object().expect("counter object") {
+            *totals.entry(key.clone()).or_default() += value.as_u64().expect("numeric counter");
+        }
+    }
+    Ok(json!({"meminfo_kib":browser_m0_meminfo()?,
+        "vmstat":browser_m0_memory_counters("/proc/vmstat", &["nr_free_pages", "nr_file_pages", "nr_anon_pages", "nr_shmem", "nr_slab_reclaimable", "nr_slab_unreclaimable", "pgfault", "pgmajfault", "pswpin", "pswpout", "pgpgin", "pgpgout"] )?,
+        "process_groups_kib":groups,"smaps_permission_denied_by_errno":unreadable,"vanished_processes":vanished,"excluded_kernel_threads":kernel_threads,
+        "accounting":"role PSS sums apportion shared mappings; role RSS double-counts shared mappings; meminfo fields overlap and must not be summed; vmstat nr_* counts pages, other vmstat fields are cumulative counters"}))
+}
+
 // The fixture runs only in the dedicated image/profile selected by the trusted helper.
 fn browser_m0(socket: &fs::File, generation: u64, deny_userns: bool) -> io::Result<()> {
     use serde_json::{json, Value};
@@ -902,6 +1082,7 @@ fn browser_m0(socket: &fs::File, generation: u64, deny_userns: bool) -> io::Resu
             restrict_agent(cap_last_cap)
         });
     }
+    let pre_browser_meminfo = browser_m0_meminfo()?;
     let spawned = command.spawn();
     unsafe {
         libc::close(read_fd);
@@ -1020,6 +1201,7 @@ fn browser_m0(socket: &fs::File, generation: u64, deny_userns: bool) -> io::Resu
             generation,
             &GuestToHost::BrowserM0Result { report: idle },
         )?;
+        let mut idle_observations = 0;
         loop {
             let request: HostToGuest = read_frame(
                 &mut TimedSocket::new(socket, Duration::from_secs(120)),
@@ -1042,6 +1224,13 @@ fn browser_m0(socket: &fs::File, generation: u64, deny_userns: bool) -> io::Resu
                     let mut observation =
                         browser_m0_renderers(child.id(), &renderer_ids(&process_info)?)?;
                     observation["page_url"] = json!("about:blank");
+                    idle_observations += 1;
+                    // The host's second observation follows its unchanged 30s RSS sample.
+                    if idle_observations == 2 {
+                        observation["memory"] = browser_m0_memory(child.id())?;
+                        observation["memory"]["pre_browser_meminfo_kib"] =
+                            pre_browser_meminfo.clone();
+                    }
                     write_frame(
                         &mut TimedSocket::new(socket, Duration::from_secs(5)),
                         generation,
