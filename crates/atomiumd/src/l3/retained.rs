@@ -105,6 +105,19 @@ pub(crate) async fn retained_rpc(
         return Err((-32004, "retained disk not found".into(), None));
     }
     let rescue = method == "workspaces.rescue";
+    if rescue {
+        let journal =
+            read_journal(&state.runs_dir.join(&original.id)).map_err(|_| unavailable())?;
+        if deadline_ms(&journal).is_none_or(|deadline| state.l3.retention_now() >= deadline) {
+            resources::start_yellow_gc(state);
+            return Err((-32012, "retained workspace extraction expired".into(), None));
+        }
+    }
+    let host = if rescue {
+        Some(resources::sample_async(state).await?)
+    } else {
+        None
+    };
     let vm = {
         let _panic = state.panic_gate.try_lock().map_err(|_| busy())?;
         let _gate = state.spawn_gate.lock().await;
@@ -117,8 +130,12 @@ pub(crate) async fn retained_rpc(
                 } else {
                     VmPhase::Finalizing
                 },
+                host,
             )
-            .map_err(|_| busy())?
+            .map_err(|error| match error.downcast::<resources::Refusal>() {
+                Ok(refusal) => refusal.rpc(),
+                Err(_) => busy(),
+            })?
     };
     let dir = state.runs_dir.join(&vm.id);
     let j = match read_journal(&dir) {
@@ -230,6 +247,7 @@ pub(super) fn operate(
         let hash = disk_hash(&dir, &original, vm)?;
         original.last_generation = Some(vm.generation);
         let mut j = Journal {
+            reservation: Some(vm.reservation),
             generation: vm.generation,
             helper: None,
             xpc: None,
@@ -242,6 +260,7 @@ pub(super) fn operate(
         j.write(&dir)?;
         let mut backend = None;
         let transfer = (|| -> Result<_> {
+            resources::recheck(state, vm)?;
             let media = cfg.prepare_extract(&dir, vm.generation, manifest, disk_gen, || {
                 vm.admit(|| ())
                     .map_err(|_| std::io::Error::other("extraction revoked"))
@@ -367,17 +386,51 @@ pub(crate) async fn reap_expired(state: &Arc<DaemonState>) {
                 vm.stop(false, end);
                 vm
             };
-            vm.enforce_stop(end).await;
-        } else {
-            let _ = retained_rpc(
-                state,
-                "workspaces.retained_discard",
-                json!({"retained_disk_id":disk.retained_disk_id}),
-            )
-            .await;
+            if !vm.enforce_stop(end).await {
+                tracing::error!("retained_disk_expiry_stop_unverified");
+            }
+        } else if retained_rpc(
+            state,
+            "workspaces.retained_discard",
+            json!({"retained_disk_id":disk.retained_disk_id}),
+        )
+        .await
+        .is_err()
+        {
+            tracing::error!("retained_disk_expiry_cleanup_failed");
         }
     }
 }
+pub(super) async fn collect_resources(state: &Arc<DaemonState>) {
+    if state
+        .l3
+        .resource_gc_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    struct Collection(Arc<DaemonState>);
+    impl Drop for Collection {
+        fn drop(&mut self) {
+            self.0.l3.resource_gc_running.store(false, Ordering::SeqCst);
+        }
+    }
+    let collection = Collection(state.clone());
+    reap_expired(state).await;
+    // A cancelled await leaves spawn_blocking running. Keep the flag until
+    // that worker actually returns or unwinds.
+    match tokio::task::spawn_blocking(move || {
+        let guard = collection;
+        guard.0.broker.collect_storage()
+    })
+    .await
+    {
+        Ok(Ok(_)) => tracing::debug!("resource collection completed"),
+        _ => tracing::error!("resource collection failed"),
+    }
+}
+
 pub(crate) fn start_reaper(state: &Arc<DaemonState>) {
     let weak = Arc::downgrade(state);
     tokio::spawn(async move {
@@ -385,9 +438,9 @@ pub(crate) fn start_reaper(state: &Arc<DaemonState>) {
             let Some(state) = weak.upgrade() else {
                 break;
             };
-            reap_expired(&state).await;
+            collect_resources(&state).await;
             drop(state);
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(10 * 60)).await;
         }
     });
 }

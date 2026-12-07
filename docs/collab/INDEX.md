@@ -27,7 +27,9 @@
 | `L3_4` | `fd 3` 拆路、会话 `vsock` 网关/门户、`CredentialSpec::Injected`、只读 `tmpfs` 投影与 `tools.img` | [l3-4-p0-egress-portal-and-credentials.md](tasks/l3-4-p0-egress-portal-and-credentials.md) · `crates/atomium-gateway/src/egress/l3.rs` · `crates/atomiumd/src/l3/{channel.rs,credentials.rs}` | L3-4 固定源 HTTPS 反代代填、ClientHello SNI 校验、只读 `tmpfs` 投影、单调 `O-8` 与只读工具盘实现 |
 | `L3_5` | `P01..P12` 12 项强探针、开机无死锁准入、离线 `doctor` 与四层 CI | [l3-5-mandatory-probes-and-admission.md](tasks/l3-5-mandatory-probes-and-admission.md) · `crates/atomiumd/src/isolation.rs` · `crates/atomiumd/src/l3/probes.rs` · `.github/workflows/ci.yml` | L3-5 必选强探针正反实测、真实多会话准入闭环与 Linux/macOS CI 门禁实现 |
 | `T0_A` | WorkspaceBroker Unicode 17 折叠、保留名与 openat 事务加固 | [t0-a-broker-path-and-fd-hardening.md](tasks/t0-a-broker-path-and-fd-hardening.md) | B1/B2 保留名拦截、目录 FD 锚定与导出恢复加固任务卡与证据 |
-| `RES_GOV` | 磁盘/内存水位、APFS Swap 耦合、Worktree GC、L3 CoW 封存、准入账本 | [resource-governance.md](../plans/resource-governance.md) · `scripts/resource_doctor.sh` | 研发工程面与守护进程运行时磁盘/内存联合治理规格及安全巡检工具 |
+| `RES_GOV` | 磁盘/内存水位、APFS Swap 耦合、Worktree GC、L3 CoW 封存、准入账本 | [resource-governance.md](../plans/resource-governance.md) · `scripts/resource_doctor.sh` · `Cargo.toml` | 研发工程面与守护进程运行时磁盘/内存联合治理规格、RG-1 Profile 分层及安全巡检工具 |
+| `RG_2` | LaunchAgent 受管槽、30 MiB 滚动日志、SQLite WAL 封顶与空闲截断 | [rg-2-managed-daemon-and-idle-wal.md](tasks/rg-2-managed-daemon-and-idle-wal.md) · `crates/atomium-cli/src/launchagent/` · `crates/atomiumd/src/logging.rs` | RG-2 受管二进制原子晋升、滚动日志与空闲 WAL 检查点任务卡与实测证据 |
+| `RG_3` | L3 准入账本、`-32016` 水位拒绝、APFS CoW 封存、Broker 流式扫描与候选/代回收 | [rg-3-runtime-resources.md](tasks/rg-3-runtime-resources.md) · `crates/atomiumd/src/l3/resources.rs` · `crates/atomium-core/src/broker/{gc,staging}.rs` · `crates/atomium-vm-proto/src/artifact.rs` | RG-3 L3 内存/磁盘准入账本、CoW 封存、流式工作区处理与 Broker GC 任务卡与 R2 复验记录 |
 | `S1_ARCHIVE` | 跨 UID 原生窗口、`L1-GUI`、`no-go`、`macos-box-host` | [s1-native-gui-box.md](../prototypes/s1-native-gui-box.md) · `native-helpers/macos-box-host/` | S1 实验历史证据与归档边界（非现行产品路线） |
 | `MILESTONE` | 阶段里程碑、CI Job 与历史实测归档 | [DEVELOPMENT-STATUS.md](../../DEVELOPMENT-STATUS.md) | **仅作集成后里程碑快照**，不作实时任务状态源 |
 

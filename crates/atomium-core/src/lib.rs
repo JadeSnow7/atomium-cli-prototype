@@ -8,6 +8,99 @@ pub mod sqlite_security;
 pub mod store;
 pub mod vault;
 
+/// Paths shared by the LaunchAgent installer and the daemon's managed log sink.
+pub mod managed_fs {
+    use anyhow::{ensure, Result};
+    use std::fs::{self, File, OpenOptions};
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Component, Path, PathBuf};
+
+    /// Each prefix is checked before descending, so no untrusted ancestor can
+    /// replace the next component. Darwin's fixed system aliases are the exception.
+    pub fn ensure_user_directory(path: &Path, private: bool) -> Result<File> {
+        ensure!(
+            path.is_absolute()
+                && path.parent().is_some()
+                && !path.components().any(|part| part == Component::ParentDir),
+            "expected a user directory"
+        );
+        let path = path.to_owned();
+        #[cfg(target_os = "macos")]
+        let path = ["/tmp", "/var"]
+            .iter()
+            .find_map(|alias| {
+                path.strip_prefix(alias)
+                    .ok()
+                    .map(|rest| Path::new("/private").join(&alias[1..]).join(rest))
+            })
+            .unwrap_or(path);
+        let uid = unsafe { libc::geteuid() };
+        let mut prefix = PathBuf::from("/");
+        let mut parts = path.components().skip(1).peekable();
+        while let Some(part) = parts.next() {
+            let Component::Normal(name) = part else {
+                anyhow::bail!("invalid user directory path")
+            };
+            let leaf = parts.peek().is_none();
+            prefix.push(name);
+            match fs::DirBuilder::new().mode(0o700).create(&prefix) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&prefix)?;
+            let meta = dir.metadata()?;
+            let sticky_root = !leaf && meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+            ensure!(
+                (meta.uid() == uid || (!leaf && meta.uid() == 0))
+                    && (meta.mode() & 0o022 == 0 || sticky_root),
+                "insecure user directory"
+            );
+            if leaf {
+                if private {
+                    dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+                }
+                return Ok(dir);
+            }
+        }
+        anyhow::bail!("expected a user directory")
+    }
+
+    pub fn open_log_file(path: &Path, create: bool) -> std::io::Result<File> {
+        let file = OpenOptions::new()
+            .append(true)
+            .create(create)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 {
+            return Err(std::io::Error::other("insecure log file"));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+
+    pub fn sha256_reader(mut reader: impl std::io::Read) -> std::io::Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        std::io::copy(&mut reader, &mut digest)?;
+        Ok(hex::encode(digest.finalize()))
+    }
+
+    pub fn lock_directory(dir: &File) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 pub use broker::{
     compute_tree_digest, import_workspace, validate_relative_path, BrokerError, ImportedTree,
     WorkspaceBroker, MAX_WORKSPACE_IMPORT_FILES, MAX_WORKSPACE_IMPORT_FILE_BYTES,

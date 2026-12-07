@@ -1,6 +1,6 @@
 # Atomium 磁盘与内存联合治理规格（Plane A & Plane B）
 
-状态：**草案 / 工程治理与 L3 运行时对齐规格**（2026-12-02 · 代码基线为 `main` 的 `edddece`，已合入 [ADR-0001](../collab/adr/0001-l3-linux-vm-primary-isolation.md)、[L3-1](../collab/tasks/l3-1-vm-boot-and-ipc.md) 与 [L3-2](../collab/tasks/l3-2-daemon-vm-lifecycle.md)）  
+规格基线为 2026-12-02 的 `edddece`。RG-2 的实测记录绑定 `77602f8`，见[受管守护进程与 WAL 验收卡](../collab/tasks/rg-2-managed-daemon-and-idle-wal.md)。
 关联文档：[AGENTS.md](../../AGENTS.md) · [product-spec.md](../product-spec.md) · [l3-linux-vm-isolation.md](l3-linux-vm-isolation.md) · [charter.md](../collab/charter.md)
 
 ---
@@ -50,7 +50,7 @@ $$\text{Disk}_{\text{avail}} \ge \underbrace{D_{\text{swap\_headroom}}}_{4\,\tex
 
 $$\text{Mem}_{\text{committed\_atomium}} + M_{\text{req}}(\text{new}) \le M_{\text{atomium\_cap}} \quad \land \quad \text{Pressure}_{\text{macOS}} \neq \text{Critical}$$
 
-其中 `D_swap_headroom + D_os_safety = 8 GiB` 为不可侵占的宿主机安全底线。
+其中 `D_swap_headroom + D_os_safety = 8 GiB` 为不可侵占的宿主机安全底线。常规内存预算另为只读救援角色 `VmRole::Extract` 预留独立的 `256 MiB` 配额（见 §3.1）。
 
 ### 1.4 四级联合水位状态机（16 GiB RAM / 228 GiB SSD 基线标定）
 
@@ -82,26 +82,44 @@ $$\text{Mem}_{\text{committed\_atomium}} + M_{\text{req}}(\text{new}) \le M_{\te
 
 ### 2.2 Cargo Profile 瘦身方案（`RG-1` · 须先腾出 ≥ 15 GiB 空间后实施）
 
-针对 `target/debug/deps` 中出现 22.4 万+ 散落 `.o` 文件导致 `18 GiB` 膨胀的根因，在释放足额空间后对根 `Cargo.toml`（[Cargo.toml](../../Cargo.toml)）评估引入以下分层配置：
+根 [Cargo.toml](../../Cargo.toml) 在日常构建和测试中为工作区成员保留文件名和行号，macOS 将最终二进制的调试信息打包为 `.dSYM`。非工作区依赖省去调试信息。增量缓存仍会保留部分 `.o` 文件。
 
 ```toml
 [profile.dev]
-# 保留 panic backtrace 与 tracing 所需的完整文件名和行号，省去全量局部变量 DWARF 信息
 debug = "line-tables-only"
-# macOS 默认 "unpacked" 会为每个 crate/测试切片生成大量散落 .o 文件；
-# 改为 "packed" 聚合管理调试符号，大幅消减 APFS 块碎片与目录膨胀
 split-debuginfo = "packed"
 
-# 非 workspace 成员依赖（tokio / tauri / objc2-* / rusqlite 等）默认不保留调试符号
 [profile.dev.package."*"]
 debug = 0
 
-# 需要使用 LLDB 深入调试进程/fd 3/Seatbelt 时显式使用：cargo build --profile dev-lldb
+[profile.test]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+[profile.test.package."*"]
+debug = 0
+
 [profile.dev-lldb]
 inherits = "dev"
 debug = 2
 split-debuginfo = "packed"
 ```
+
+Cargo 的内置 `test` 继承 `dev`，包括 `package."*"` 覆盖。这里显式列出两者的调试设置，修改时应保持一致。需要在 LLDB 中查看工作区代码的局部变量时，可用 `cargo build --profile dev-lldb` 构建，非工作区依赖继续沿用 `debug = 0`。[Cargo Profiles](https://doc.rust-lang.org/cargo/reference/profiles.html#test)
+
+RG-1 在 `174c1b6` 上对照测量，仅改变上述 profile。环境为 macOS 26.7.3 arm64、Rust 1.98.0、同一外置 APFS 卷，每组使用空 target，固定 `CARGO_BUILD_JOBS=4` 和 `RUST_TEST_THREADS=2`。每组各测一次，耗时为墙钟时间。
+
+| 测量项 | 修改前 | 修改后 | 减少 |
+|---|---:|---:|---:|
+| 冷构建后 `debug/` 占用（`du -sk`） | 3,405,696 KiB | 2,878,376 KiB | 15.5% |
+| `debug/` 下的 `.o` 文件 | 10,179 | 4,761 | 53.2% |
+| `.dSYM` 路径（含符号链接） | 0 | 35 | — |
+| `cargo test --workspace --no-run` 冷构建 | 134.51 s | 117.08 s | 13.0% |
+| 更新 `crates/atomiumd/src/lib.rs` 时间戳后的 `cargo test -p atomiumd --lib --no-run` | 32.06 s | 27.28 s | 14.9% |
+
+从整个工作区切换到单包测试后，两组各有 56 个包参与编译，因此最后一行也包含依赖编译时间。默认配置下，LLDB 将 `run_daemon` 解析到 `crates/atomiumd/src/state.rs:493:41`。同一工具链使用 `+crt-static` 为 `aarch64-unknown-linux-musl` 构建了静态 `atomium-guestd` 和配套 `.dwp`，`objdump -p` 显示无 `INTERP` 或 `NEEDED`。Ubuntu CI 单独验证 x86_64 musl。
+
+`cargo build --profile dev-lldb -p atomium-cli` 与 `pnpm run ci:local` 均退出 0。跨层 E2E 通过工作树内的临时 `target` 符号链接读取本轮外置产物。
 
 > **不共享全局 `CARGO_TARGET_DIR` 的原因**：多 worktree 共享同一 `target` 会因 Cargo 文件锁导致多 Agent 串行排队，且不同分支切换 feature flag 时互相冲刷缓存。优先保持「活跃工作树独立小体积 + 已结束工作树即时回收」。
 
@@ -115,12 +133,9 @@ split-debuginfo = "packed"
 
 ### 2.4 LaunchAgent 受管二进制晋升槽（`RG-2`）
 
-现状问题：[launchagent.rs](../../crates/atomium-cli/src/launchagent.rs) 第 147–151 行目前直接把 `current_exe().with_file_name("atomiumd")`（开发期即某个 worktree 的 `target/debug/atomiumd`）写入 `ProgramArguments`，仅打印警告提示重建会令 `cdhash` 失效。
-
-治理改造方案：
-1. 新增受管运行时安装槽 `~/Library/Application Support/Atomium/bin/atomiumd`（父目录 `0700`，可执行文件 `0755`）及同级元数据文件 `manifest.json`（仅记录 `source_commit`、`sha256`、`cdhash`、`installed_at`，零凭据）。
-2. `atomium-cli daemon launchagent install --write`（以及 L3 制品部署目录）禁止直接引用任何包含 `/target/` 组件的路径写入 plist；改为由受控安装步骤将已验证的二进制原子复制到受管 `bin/` 目录并核验签名后，再将固定受管路径写入 `io.atomium.daemon.plist`。
-3. 若确需临时测试本地构建产物，应通过独立测试配置或显式开发命令启动，彻底解耦 `cargo clean` 与常驻 LaunchAgent 的生命周期。
+1. `launchagent print` 渲染固定的 `~/Library/Application Support/Atomium/bin/atomiumd`。程序、日志、socket、数据库、Vault、运行目录、Broker 和可选 L3 `manifest.json` 均使用绝对路径，拒绝 `target`、`.build` 与父目录组件。
+2. `install --write` 从 CLI 同目录打开 `atomiumd` 及存在的 `atomium-portal`。构建目录可作晋升源。打开源目录和文件时禁止跟随末级符号链接，要求目录和普通可执行文件归当前用户或 root 所有，且组和其他人均不可写。
+3. 在私有暂存目录复制可执行文件（`0755`），在 macOS 上核验暂存可执行文件的签名，再一次性发布 `bin/`（`0700`）。元数据 `manifest.json`（`0600`）仅含 `source_commit`、`sha256`、`cdhash`、`installed_at_ms` 与存在时的 `portal_sha256`。无法核实伴生二进制的构建提交时，`source_commit` 记为 `null`。同代发布可防止升级时遗留上版门户。安装仅输出后续 launchctl 命令。
 
 ---
 
@@ -135,22 +150,23 @@ split-debuginfo = "packed"
      - `Probing` / `Extracting`（只读提取 VM）：**`256 MiB`**；
      - 标准 musl CLI（如 Codex CLI）：**`512 MiB`**；
      - 重型动态运行时 CLI（如 Claude Code）：**`1536 MiB`**。
+   - 私有启动协议把角色传到 Swift helper，VZ 实际分配与账本一致。宿主根据已登记身份的 agent_kind 令 Codex 使用标准档，其余业务身份使用重型档。升级时须配套重建 helper 与签名制品清单。
    - 守护进程常规内存顶：`M_atomium_cap = min(total_ram / 2, total_ram - 6 GiB)`（16 GiB 宿主机为 `8192 MiB` 上限，日常业务软顶 `6144 MiB`），并**常驻预留 `256 MiB` 独立救援配额给 `VmMode::Extract`**，防止 8 台满额或熔断后因账本耗尽而无法启动只读抢救 VM。
    - 准入前读取 macOS `kern.memorystatus_vm_pressure_level`（`1=Normal`、`2=Warn`、`4=Critical`）；处于 `Warn` / `Critical` 时拒绝新建业务会话（返回 `-32016`，`data.kind = "host_memory_pressure"`）。
 2. **磁盘预检前移与底线提升**：
-   - 当前 `crates/atomium-runtime/src/l3.rs` 第 199–202 行在 `seal` 复制全部制品**之后**才检查 `fstatvfs >= 1 GiB`。
-   - 改造为在 `spawn_gate` 记账前及封存前即执行 `fstatvfs` 检查：要求 `runs_dir` 与 `broker_dir` 所在卷同时满足 `avail_bytes >= 8 GiB + session_disk_budget`（L3 会话为 `workspace.ext4` `1 GiB` + `overlay` `16 MiB` + `home` `16 MiB` + 非 CoW 兜底预留）；不足则直接拒绝，不创建任何目录或稀疏盘，也不写 SQLite 记录。
+   - 宿主在短锁外采样，入闸原子比较运行目录和 Broker 目录的可用空间。两个卷均须覆盖 8 GiB 底线、现存预留及新申请。每个新槽的预算包括 1 GiB 工作区、两个 16 MiB 临时盘及两层制品均需完整复制的开销。
+   - 制备前复查水位；迟到的资源拒绝释放预留和租约。恢复缺少预算的旧 journal 时，按重型角色与最多 8 GiB 制品复制量保守记账，保留态释放内存承诺。
 3. **资源配额释放不变量**：`ResourceLedger` 扣减发生在 `spawn_gate` 短临界区内；制备失败、取消或实例两证退出后通过 RAII / 终态收尾归还。**`CleanupUnverified` 隔离占位实例继续占用 VM 槽位与磁盘配额，直至重启或人工核验完结**。
 
 ### 3.2 L3 受信制品封存 APFS CoW 去重（消除 8 台 VM 写放大）
 
-当前实现定位：`crates/atomium-vm-proto/src/artifact.rs` 第 186–214 行 `VerifiedArtifact::seal_while_active` 与 `crates/atomium-runtime/src/l3.rs` 第 112–191 行。每次启动一台 L3 VM，daemon 都会在私有暂存目录全量字节拷贝一份 `atomium-vm-host`、`Image`（`~36 MiB`）、`initrd.gz`（`~13 MiB`）及可选的 `tools.img`（`300–400+ MiB`，最高上限 `1 GiB`）。若并发启动 8 台带有 `tools.img` 的 VM，除 8 倍物理磁盘占用（`~3.5 GiB` 重复拷贝）外，还会引发数 GiB 的同步写入与 `fsync` 峰值。
+daemon 和 Swift helper 分别封存受信制品。并发运行时，重复复制内核、initrd 和最高 1 GiB 的工具镜像会同时占用存储和写入带宽。
 
 优化机制（保持现有零信任 `O_NOFOLLOW` / 校验后防替换语义不变）：
 1. 校验源制品目录与 `private` 运行目录的 `st_dev` 是否处于同一 APFS 卷。
 2. 同卷下，优先对**已经打开并完成 SHA-256 校验的源文件 fd**调用 macOS `libc::fclonefileat(src_fd, dst_dir_fd, leaf_cstr, 0)`（内核级写时复制 CoW 克隆）：
    - APFS `clonefile` 生成全新的独立 inode 与 `nlink == 1`，不共享写入块，天然通过 `check_file`（`is_file && nlink == 1`）与 `set_permissions(0o400)` 封存；
-   - 随后继续执行一次只读回读校验 `copy_hash` 核对摘要与 `(dev, ino)` 未变，**完全不削弱封存安全性**，但物理块占用与写入 I/O 降至 **0 增量**（`N` 台共享底层只读块）。
+   - 只读回读目的文件，核对摘要与 `(dev, ino)`。同卷封存可共享已有数据块，仍需新 inode、目录项与校验读取。Swift helper 对内核、initrd 和工具镜像的第二次封存也要遵循这一约束。准入预算按需要完整复制时的空间计算。
 3. 跨卷或底层文件系统不支持 `ENOTSUP` 时，自动透明回退到现有的 `O_EXCL` 流式 `copy_hash` 路径。
 
 ### 3.3 保留盘（`VmPhase::Retained`）24h TTL 与宿主两证 GC
@@ -164,15 +180,14 @@ split-debuginfo = "packed"
 
 ### 3.4 `WorkspaceBroker` 流式落盘与常驻存储封顶
 
-1. **消除 Broker 256 MiB 堆内存尖峰**：
-   - 定位 `crates/atomium-core/src/broker.rs` 第 169–172 行 `ScannedFile { entry: SnapshotFileEntry, bytes: Vec<u8> }`。当前全树扫描会把所有文件内容同时读入内存 `Vec`，并发导入或冻结时瞬间推高数百 MiB 内存与 Swap。
-   - 改造方案：改为单遍流式处理——使用固定 **`64 KiB` 栈/复用缓冲区**边从源 fd（或 L3 vsock 流）读取、边更新逐文件 `Sha256`、边直接写入 `broker_dir/staging/<op_id>` 打开的相对目录 fd；内存仅保留 `Vec<SnapshotFileEntry>` 元数据（数千文件约 `1–2 MiB`），堆峰值下降 >99%。
-   - 历史候选快照淘汰：每个 `workspace_id` 默认仅保留最近 5 个 `Invalidated`（已失效且未导出）候选快照目录，超限自动清理磁盘文件并保留 SQLite 脱敏摘要行。
+1. 导入和候选冻结按文件描述符逐段校验及落盘，复用 64 KiB 缓冲，保留树清单元数据。大文件差异按流校验，小文本沿用有大小上限的预览。导入完成后一次事务切换工作区代。
+   - 每个工作区保留最近五个已失效候选目录，另保留仍受导出或租约保护的内容。回收文件后保留 SQLite 摘要供审计。
 2. **LaunchAgent 日志无界增长封顶**：
-   - 修复 `crates/atomium-cli/src/launchagent.rs` 第 84–85 行直接把 `StandardOutPath`/`StandardErrorPath` 无限追加到 `~/Library/Logs/Atomium/atomiumd.log` 的问题。
-   - `atomiumd` 内置受限滚动日志写入器（单文件上限 `10 MiB` × 最多保留 3 份 = **封顶 `30 MiB`**，权限 `0600`），仅保留启动初期标准错误兜底并在 daemon 启动时检查截断历史超长外层日志。
+   - plist 指定 `ATOMIUM_LOG_DIR`，默认 `~/Library/Logs/Atomium`（`0700`）。标准输出及错误共用 `launchd-bootstrap.err.log`，仅作启动兜底。启动时超过 1 MiB 的兜底文件截断至零。
+   - tracing 按事件轮转 `atomiumd.log`、`.1`、`.2`，总计最多三份，各限 10 MiB、权限 `0600`。启动时处理超长历史文件，拒绝重定向到链接，超长单条只写前 10 MiB。30 MiB 预算适用于这三份文件。
 3. **SQLite WAL 有界化**：
-   - 数据库连接初始化执行 `PRAGMA wal_autocheckpoint = 1000; PRAGMA journal_mode_limit = 67108864;`（限制 `.sqlite-wal` 最大驻留 `64 MiB`），并在无活跃会话的空闲周期执行 `PRAGMA wal_checkpoint(TRUNCATE)` 回收空闲页。
+   - 每个受管连接启用 WAL 后设置 `PRAGMA wal_autocheckpoint = 1000` 与 `PRAGMA journal_size_limit = 67108864`。64 MiB 限制 WAL 重置后的保留大小。大事务或长期读者可以使使用中的 WAL 暂时超出此值。
+   - 空闲周期按 C.5 尝试获取 spawn_gate 并检查 L1 与 L3 注册表；锁竞争、熔断锁存或存在活跃会话时跳过。仅 Retained / CleanupUnverified 的 L3 表允许回收。释放全部内存锁后在阻塞线程执行 `PRAGMA wal_checkpoint(TRUNCATE)`，busy_timeout 为 250 ms；检查 SQLite 返回的 busy 状态，并收紧主库和辅助文件权限。
 
 ---
 
@@ -184,5 +199,5 @@ split-debuginfo = "packed"
 |---|---|---|---|
 | **RG-0（本轮）** | 落盘本规格、`INDEX.md` 路由、[scripts/resource_doctor.sh](../../scripts/resource_doctor.sh)、[scripts/test_shell_scripts.sh](../../scripts/test_shell_scripts.sh)，并输出实机安全止血命令清单 | A0 落盘 + A3 外部清理清单 | `pnpm run test:scripts` 全绿；`resource_doctor.sh` 覆盖 `Red` 阻断（exit 75）、主工作树保护、未合入分支保护与 plist 引用保护 4 项负向测试 |
 | **RG-1** | 根 `Cargo.toml` 开发 profile 分层（`line-tables-only` + `packed` + 依赖 `debug = 0` + `dev-lldb`） | A1 / R1 | **前提：磁盘可用空间 ≥ 15 GiB**；对比实测优化前后单 worktree `target/debug` 体积、`.o` 文件数量及冷/增量构建耗时；`cargo test --workspace` 与 LLDB 回溯行号可用 |
-| **RG-2** | `crates/atomium-cli/src/launchagent.rs` 受管 `bin/` 安装槽、`atomiumd` 日志轮转（30 MiB 封顶）与 SQLite WAL 截断 | A1 / R2 | **负向**：`launchagent install` 传入 `/target/` 下或不可信权限路径必须被拒；日志超 `10 MiB` 触发轮转且总占用 ≤ `30 MiB`，权限保持 `0600`；零明文凭据落入 `manifest.json` 与滚动日志 |
+| **RG-2** | `crates/atomium-cli/src/launchagent.rs` 受管 `bin/` 安装槽、`atomiumd` 日志轮转（30 MiB 封顶）与 SQLite WAL 截断 | A1 / R2 | **负向**：plist 引用 `target` / `.build` 或晋升源权限不可信必须被拒；日志超 `10 MiB` 触发轮转且总占用 ≤ `30 MiB`，权限保持 `0600`；零明文凭据落入 `manifest.json` 与滚动日志 |
 | **RG-3** | `crates/atomium-vm-proto/src/artifact.rs` APFS `fclonefileat`、`crates/atomiumd/src/l3/` `ResourceLedger` + 24h TTL 核验 GC、`crates/atomium-core/src/broker.rs` 流式落盘 *(若扩协议 `CapabilitiesReport` 须先提 A2)* | A1–A2 / R2 | **负向**：可用磁盘 `< 8 GiB + budget`、内存账本满或 `Warn/Critical` 压力下 `runs.start` 必返 `-32016` 且 RA-1 零残留目录/租约；`CleanupUnverified` 盘超 24h 仍拒绝删除且继续占位；`clonefile` 后篡改源文件或跨卷回退均可通过 `verify` 或按规则拒绝 |

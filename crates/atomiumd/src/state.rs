@@ -490,16 +490,60 @@ pub fn default_db_path() -> PathBuf {
         .unwrap_or_else(|_| std::env::temp_dir().join("atomiumd.sqlite"))
 }
 
-pub async fn run_daemon() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+fn wal_checkpoint_allowed(state: &DaemonState) -> bool {
+    let Ok(_gate) = state.spawn_gate.try_lock() else {
+        return false;
+    };
+    if state
+        .panic_latched
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return false;
+    }
+    let Ok(preflight) = state.preflight_runs.try_lock() else {
+        return false;
+    };
+    let Ok(pending) = state.pending_runs.try_lock() else {
+        return false;
+    };
+    let Ok(active) = state.active_runs.try_lock() else {
+        return false;
+    };
+    preflight.is_empty() && pending.is_empty() && active.is_empty() && state.l3.idle_for_wal()
+}
 
+async fn checkpoint_wal_if_idle(state: Arc<DaemonState>) -> Result<Option<bool>> {
+    tokio::task::spawn_blocking(move || {
+        // Observe idleness after entering the blocking pool. SQLite I/O must never hold C.5 locks.
+        if !wal_checkpoint_allowed(&state) {
+            return Ok(None);
+        }
+        state.runs.checkpoint_idle_wal().map(Some)
+    })
+    .await
+    .expect("WAL maintenance worker failed")
+}
+
+async fn maintain_idle_wal(state: Arc<DaemonState>, period: std::time::Duration) {
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        match checkpoint_wal_if_idle(state.clone()).await {
+            Ok(outcome) => tracing::debug!(completed = ?outcome, "idle WAL maintenance checked"),
+            Err(_) => tracing::warn!("idle WAL checkpoint failed"),
+        }
+    }
+}
+
+pub async fn run_daemon() -> Result<()> {
+    crate::logging::prepare_bootstrap()?;
     let sock_path = default_socket_path();
     atomium_runtime::probes::validate_control_socket_path(&sock_path)?;
     let db_path = default_db_path();
     let _instance_locks = crate::instance_lock::InstanceLocks::acquire(&db_path, &sock_path)?;
 
+    crate::logging::init()?;
     let state = {
         let base_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
         let vault_dir = std::env::var("ATOMIUM_VAULT_DIR")
@@ -579,7 +623,10 @@ pub async fn run_daemon() -> Result<()> {
 
     tracing::info!("atomiumd listening on 0600 unix socket");
 
-    serve_listener(listener, state).await
+    tokio::select! {
+        result = serve_listener(listener, state.clone()) => result,
+        () = maintain_idle_wal(state, std::time::Duration::from_secs(60)) => unreachable!(),
+    }
 }
 
 #[cfg(test)]
@@ -601,4 +648,172 @@ pub(crate) fn test_socket_temp_dir(prefix: &str) -> PathBuf {
         PathBuf::from("/tmp")
     };
     base.join(name)
+}
+
+#[cfg(test)]
+mod wal_tests {
+    use super::*;
+    use atomium_core::sqlite_security::SecureSqliteConnection;
+
+    #[tokio::test]
+    async fn checkpoint_reclaims_real_wal_and_preserves_redaction() {
+        let root = test_socket_temp_dir("wal");
+        fs::create_dir(&root).unwrap();
+        let db = root.join("state.sqlite");
+        let wal = root.join("state.sqlite-wal");
+        let state = Arc::new(DaemonState::open(&db).unwrap());
+        let conn = SecureSqliteConnection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE bulk(payload BLOB)")
+            .unwrap();
+        for _ in 0..4 {
+            conn.execute_batch("BEGIN; INSERT INTO bulk VALUES (zeroblob(1048576)); COMMIT;")
+                .unwrap();
+        }
+        let canary = format!("fixture-{}", uuid::Uuid::now_v7());
+        let redactor = crate::redact::SecretRedactor::from_secret_bytes(canary.as_bytes());
+        crate::redact::emit_bounded_log_line(
+            &state, "wal-test", "stdout", &canary, &redactor, &mut 0, &mut false,
+        );
+        let contains = |path: &Path, text: &str| {
+            let bytes = fs::read(path).unwrap();
+            bytes.windows(text.len()).any(|s| s == text.as_bytes())
+        };
+        let marker = redactor.redact(&canary);
+        assert!(contains(&wal, &marker));
+        assert!(!contains(&wal, &canary) && !contains(&db, &canary));
+        assert!(fs::metadata(&wal).unwrap().len() > 0);
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            checkpoint_wal_if_idle(state.clone()).await.unwrap(),
+            Some(false)
+        );
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            checkpoint_wal_if_idle(state.clone()).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+        assert!(contains(&db, &marker));
+        assert!(!contains(&db, &canary));
+        for path in [&db, &wal] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(conn);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_skips_active_runs_locks_and_panic() {
+        let root = test_socket_temp_dir("wal-idle");
+        fs::create_dir(&root).unwrap();
+        let db = root.join("state.sqlite");
+        let wal = root.join("state.sqlite-wal");
+        let state = Arc::new(DaemonState::open(&db).unwrap());
+        let conn = SecureSqliteConnection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bulk(payload BLOB); INSERT INTO bulk VALUES (zeroblob(1024));",
+        )
+        .unwrap();
+        let wal_bytes = fs::metadata(&wal).unwrap().len();
+        assert!(wal_bytes > 0);
+        {
+            let _guard = state.spawn_gate.lock().await;
+            assert_eq!(checkpoint_wal_if_idle(state.clone()).await.unwrap(), None);
+        }
+        for registry in [&state.preflight_runs, &state.pending_runs] {
+            let mut guard = registry.lock().await;
+            assert_eq!(checkpoint_wal_if_idle(state.clone()).await.unwrap(), None);
+            let control = PendingRunControl {
+                cancel: watch::channel(false).0,
+                done: watch::channel(false).0,
+                terminal: watch::channel(None).0,
+            };
+            guard.insert("pending".into(), control);
+            drop(guard);
+            assert_eq!(checkpoint_wal_if_idle(state.clone()).await.unwrap(), None);
+            registry.lock().await.clear();
+        }
+        {
+            let mut active = state.active_runs.lock().await;
+            assert_eq!(checkpoint_wal_if_idle(state.clone()).await.unwrap(), None);
+            active.insert(
+                "active".into(),
+                ActiveRunControl {
+                    cancel_in_progress: false,
+                    cancel_tx: watch::channel(None).0,
+                    egress_handle: Arc::new(Mutex::new(None)),
+                    done_notify: Arc::new(Notify::new()),
+                    terminal: watch::channel(None).0,
+                    workspace_dir: root.join("workspace"),
+                },
+            );
+        }
+        assert_eq!(checkpoint_wal_if_idle(state.clone()).await.unwrap(), None);
+        state.active_runs.lock().await.clear();
+        state
+            .panic_latched
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(checkpoint_wal_if_idle(state.clone()).await.unwrap(), None);
+        state
+            .panic_latched
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        state.l3.reserve("preparing".into()).unwrap();
+        assert_eq!(checkpoint_wal_if_idle(state.clone()).await.unwrap(), None);
+        assert_eq!(fs::metadata(&wal).unwrap().len(), wal_bytes);
+        drop(conn);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn maintenance_recovers_after_failure_and_stops_scheduling_when_cancelled() {
+        let root = test_socket_temp_dir("wal-timer");
+        fs::create_dir(&root).unwrap();
+        let db = root.join("state.sqlite");
+        let wal = root.join("state.sqlite-wal");
+        let state = Arc::new(DaemonState::open(&db).unwrap());
+        let conn = SecureSqliteConnection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bulk(payload BLOB); INSERT INTO bulk VALUES (zeroblob(1024));",
+        )
+        .unwrap();
+        assert!(fs::metadata(&wal).unwrap().len() > 0);
+        let parked = root.with_extension("parked");
+        fs::rename(&root, &parked).unwrap();
+        assert!(checkpoint_wal_if_idle(state.clone()).await.is_err());
+        let worker = tokio::spawn(maintain_idle_wal(
+            state.clone(),
+            std::time::Duration::from_millis(20),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(!worker.is_finished());
+        fs::rename(&parked, &root).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while fs::metadata(&wal).unwrap().len() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        // Cancelling the future stops new rounds. A running blocking checkpoint drains naturally.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while Arc::strong_count(&state) != 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        conn.execute_batch("INSERT INTO bulk VALUES (zeroblob(1024));")
+            .unwrap();
+        let wal_bytes = fs::metadata(&wal).unwrap().len();
+        assert!(wal_bytes > 0);
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(fs::metadata(&wal).unwrap().len(), wal_bytes);
+        drop(conn);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

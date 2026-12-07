@@ -273,3 +273,72 @@ fn executable_flag_is_a_strict_boolean() {
     bytes.push(2);
     invalid_record(&bytes);
 }
+
+#[test]
+fn artifact_seal_is_independent_and_never_replaces_an_existing_leaf() {
+    use std::os::unix::fs::MetadataExt;
+    let root = Temp::new();
+    let path = root.path().join("source");
+    let bytes = vec![4; 3 * 65536];
+    fs::write(&path, &bytes).unwrap();
+    let mut source = verify_opened_artifact(&path, digest(&bytes), bytes.len() as u64).unwrap();
+    let staged = source.seal(root.path(), OsStr::new("sealed")).unwrap();
+    let original = fs::metadata(&path).unwrap();
+    let copied = fs::metadata(staged.path()).unwrap();
+    assert_ne!(
+        (original.dev(), original.ino()),
+        (copied.dev(), copied.ino())
+    );
+    assert_eq!(copied.nlink(), 1);
+    fs::write(&path, vec![9; bytes.len()]).unwrap();
+    assert_eq!(fs::read(staged.path()).unwrap(), bytes);
+    let err = source
+        .seal(root.path(), OsStr::new("changed"))
+        .err()
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(err.to_string(), "artifact checksum mismatch");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(err.to_string(), "source changed during staging");
+    assert!(!root.path().join("changed").exists());
+    assert!(source.seal(root.path(), OsStr::new("sealed")).is_err());
+    assert_eq!(fs::read(staged.path()).unwrap(), bytes);
+    assert!(source.seal(root.path(), OsStr::new("../escape")).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a second writable volume via ATOMIUM_TEST_OTHER_VOLUME"]
+fn artifact_cross_volume_copy_keeps_digest_permissions_and_independence() {
+    use std::os::unix::fs::MetadataExt;
+    let root = Temp::new();
+    let other = std::env::var_os("ATOMIUM_TEST_OTHER_VOLUME").expect("second volume");
+    let destination = PathBuf::from(other).join(format!("artifact-cross-{}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&destination)
+        .unwrap();
+    let destination = Temp(destination);
+    assert_ne!(
+        fs::metadata(root.path()).unwrap().dev(),
+        fs::metadata(destination.path()).unwrap().dev()
+    );
+    let path = root.path().join("source");
+    let bytes = vec![3; 3 * 65536];
+    fs::write(&path, &bytes).unwrap();
+    let mut artifact = verify_opened_artifact(&path, digest(&bytes), bytes.len() as u64).unwrap();
+    let sealed = artifact
+        .seal(destination.path(), OsStr::new("kernel"))
+        .unwrap();
+    assert_eq!(fs::read(sealed.path()).unwrap(), bytes);
+    assert_eq!(
+        fs::metadata(sealed.path()).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    fs::write(path, b"changed").unwrap();
+    assert_eq!(fs::read(sealed.path()).unwrap(), bytes);
+    assert!(artifact
+        .seal(destination.path(), OsStr::new("changed"))
+        .is_err());
+    assert!(!destination.path().join("changed").exists());
+}

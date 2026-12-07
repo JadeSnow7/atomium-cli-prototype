@@ -1,11 +1,14 @@
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use std::collections::BTreeMap;
+#[cfg(all(test, target_os = "macos"))]
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+mod managed;
 use std::path::{Path, PathBuf};
 
-const ALLOWED: [&str; 7] = [
+const ALLOWED: [&str; 9] = [
+    "ATOMIUM_LOG_DIR",
+    "ATOMIUM_L3_MANIFEST",
     "ATOMIUM_SOCKET",
     "ATOMIUM_DB",
     "ATOMIUM_VAULT_DIR",
@@ -34,11 +37,20 @@ fn xml(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn managed_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.components().all(|c| {
+            c != std::path::Component::ParentDir
+                && c.as_os_str() != "target"
+                && c.as_os_str() != ".build"
+        })
+}
+
 pub(crate) fn render(program: &Path, env: &BTreeMap<String, String>, log: &Path) -> Result<String> {
-    if !program.is_absolute() || program.file_name().is_none_or(|name| name != "atomiumd") {
+    if !managed_path(program) || program.file_name().is_none_or(|name| name != "atomiumd") {
         bail!("ProgramArguments requires the absolute atomiumd executable without shell arguments");
     }
-    if !log.is_absolute() {
+    if !managed_path(log) {
         bail!("log path must be absolute");
     }
     for (key, value) in env {
@@ -54,9 +66,23 @@ pub(crate) fn render(program: &Path, env: &BTreeMap<String, String>, log: &Path)
         }
         if key != "RUST_LOG"
             && key != "ATOMIUM_USE_MACOS_KEYCHAIN"
-            && !Path::new(value).is_absolute()
+            && !managed_path(Path::new(value))
         {
-            bail!("{key} must be an absolute path");
+            bail!("invalid managed path for {key}");
+        }
+        if key == "ATOMIUM_L3_MANIFEST"
+            && Path::new(value)
+                .file_name()
+                .is_none_or(|name| name != "manifest.json")
+        {
+            bail!("expected manifest.json");
+        }
+        if key == "ATOMIUM_USE_MACOS_KEYCHAIN"
+            && !["true", "false", "1", "0"]
+                .iter()
+                .any(|valid| value.eq_ignore_ascii_case(valid))
+        {
+            bail!("invalid keychain setting");
         }
         if key == "RUST_LOG" && !["error", "warn", "info"].contains(&value.as_str()) {
             bail!("RUST_LOG must be error, warn or info");
@@ -144,12 +170,8 @@ pub fn run(action: LaunchAgentAction) -> Result<()> {
     if std::env::var_os("ATOMIUM_DEV_UNSANDBOXED").is_some() {
         bail!("ATOMIUM_DEV_UNSANDBOXED is forbidden in a LaunchAgent configuration");
     }
-    let program = fs::canonicalize(std::env::current_exe()?.with_file_name("atomiumd"))
-        .context("resolve sibling atomiumd executable")?;
-    if program.components().any(|c| c.as_os_str() == "target") {
-        eprintln!("Warning: worktree target builds change atomiumd cdhash and invalidate TCC evidence after rebuilding.");
-    }
     let support = home.join("Library/Application Support/Atomium");
+    let program = support.join("bin/atomiumd");
     let logs = home.join("Library/Logs/Atomium");
     let mut env = BTreeMap::from([
         (
@@ -180,6 +202,10 @@ pub fn run(action: LaunchAgentAction) -> Result<()> {
         ),
         ("ATOMIUM_USE_MACOS_KEYCHAIN".into(), "true".into()),
         ("RUST_LOG".into(), "info".into()),
+        (
+            "ATOMIUM_LOG_DIR".into(),
+            logs.to_string_lossy().into_owned(),
+        ),
     ]);
     let inherited = inherited_environment(|key| std::env::var(key).ok());
     eprintln!(
@@ -191,30 +217,19 @@ pub fn run(action: LaunchAgentAction) -> Result<()> {
             .join(", ")
     );
     env.extend(inherited);
-    let document = render(&program, &env, &logs.join("atomiumd.log"))?;
+    let logs = Path::new(&env["ATOMIUM_LOG_DIR"]);
+    let bootstrap = logs.join("launchd-bootstrap.err.log");
+    let document = render(&program, &env, &bootstrap)?;
     match action {
         LaunchAgentAction::Print => print!("{document}"),
         LaunchAgentAction::Install { write: true } => {
-            for dir in [&support, &logs] {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir)?;
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            }
-            let agents = plist.parent().expect("plist parent");
-            match fs::create_dir(agents) {
-                Ok(()) => fs::set_permissions(agents, fs::Permissions::from_mode(0o755))?,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-            if fs::metadata(agents)?.permissions().mode() & 0o022 != 0 {
-                eprintln!("Warning: LaunchAgents is writable by group or others");
-            }
-            let temporary = plist.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
-            fs::write(&temporary, document)?;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644))?;
-            fs::rename(temporary, &plist)?;
+            managed::install(
+                &std::env::current_exe()?,
+                &support,
+                &bootstrap,
+                &plist,
+                &document,
+            )?;
             println!("launchctl bootstrap gui/$(id -u) {}", quote(&plist));
         }
         LaunchAgentAction::Install { write: false } => bail!("install requires --write"),
@@ -235,6 +250,8 @@ mod tests {
                 key.to_owned(),
                 if key == "ATOMIUM_USE_MACOS_KEYCHAIN" {
                     "true"
+                } else if key == "ATOMIUM_L3_MANIFEST" {
+                    "/opt/manifest.json"
                 } else if key == "RUST_LOG" {
                     "info"
                 } else {
@@ -337,6 +354,54 @@ mod tests {
         }
     }
     #[test]
+    fn reject_build_and_unmanaged_paths() {
+        let log = Path::new("/tmp/log");
+        for path in [
+            "/a/target/debug/atomiumd",
+            "/a/.build/atomiumd",
+            "../atomiumd",
+            "/a/../atomiumd",
+            "/bin/sh",
+        ] {
+            assert!(render(Path::new(path), &BTreeMap::new(), log).is_err());
+        }
+        for key in ALLOWED
+            .into_iter()
+            .filter(|key| !matches!(*key, "RUST_LOG" | "ATOMIUM_USE_MACOS_KEYCHAIN"))
+        {
+            for value in [
+                "/a/target/manifest.json",
+                "/a/.build/manifest.json",
+                "/a/../manifest.json",
+                "relative",
+            ] {
+                assert!(render(
+                    Path::new("/opt/atomiumd"),
+                    &BTreeMap::from([(key.into(), value.into())]),
+                    log
+                )
+                .is_err());
+            }
+        }
+        for key in ALLOWED
+            .into_iter()
+            .filter(|key| !matches!(*key, "RUST_LOG" | "ATOMIUM_USE_MACOS_KEYCHAIN"))
+        {
+            assert!(render(
+                Path::new("/opt/Atomium App/atomiumd"),
+                &BTreeMap::from([(key.into(), "/tmp/Atomium App/manifest.json".into())]),
+                Path::new("/tmp/Atomium App/bootstrap.log")
+            )
+            .is_ok());
+        }
+        assert!(render(
+            Path::new("/opt/atomiumd"),
+            &BTreeMap::from([("ATOMIUM_L3_MANIFEST".into(), "/opt/image.json".into())]),
+            log
+        )
+        .is_err());
+    }
+    #[test]
     fn inherited_keys_include_only_present_allowlisted_names() {
         let caller = BTreeMap::from([
             ("RUST_LOG", "warn"),
@@ -390,6 +455,8 @@ mod tests {
                     key.to_owned(),
                     if key == "ATOMIUM_USE_MACOS_KEYCHAIN" {
                         "true"
+                    } else if key == "ATOMIUM_L3_MANIFEST" {
+                        "/opt/manifest.json"
                     } else if key == "RUST_LOG" {
                         "info"
                     } else {
@@ -434,7 +501,7 @@ mod tests {
         ] {
             assert!(document.contains(&format!("<key>{field}</key>")), "{field}");
         }
-        assert_eq!(document.matches("<key>").count(), 18);
-        assert_eq!(env.len(), 7);
+        assert_eq!(document.matches("<key>").count(), 20);
+        assert_eq!(env.len(), 9);
     }
 }

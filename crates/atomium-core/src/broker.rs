@@ -8,7 +8,8 @@ use rusqlite::params;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -16,7 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 mod fd;
+mod gc;
 mod names;
+mod staging;
 mod transaction;
 
 const MAX_DIFF_TEXT_BYTES: usize = 256 * 1024;
@@ -166,11 +169,6 @@ pub fn compute_tree_digest(entries: &[SnapshotFileEntry]) -> String {
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
-struct ScannedFile {
-    entry: SnapshotFileEntry,
-    bytes: Vec<u8>,
-}
-
 fn validate_workspace_import_limits(
     limits: &WorkspaceImportLimits,
 ) -> std::result::Result<(), BrokerError> {
@@ -195,10 +193,11 @@ fn validate_workspace_import_limits(
     Ok(())
 }
 
+#[cfg(test)]
 fn scan_directory_tree(
     root: &Path,
     limits: &WorkspaceImportLimits,
-) -> std::result::Result<(Vec<ScannedFile>, u64, u32), BrokerError> {
+) -> std::result::Result<(Vec<SnapshotFileEntry>, u64, u32), BrokerError> {
     scan(&fd::Dir::workspace(root)?, limits, false)
 }
 
@@ -206,11 +205,63 @@ fn scan(
     root: &fd::Dir,
     limits: &WorkspaceImportLimits,
     candidate: bool,
-) -> Result<(Vec<ScannedFile>, u64, u32), BrokerError> {
+) -> Result<(Vec<SnapshotFileEntry>, u64, u32), BrokerError> {
+    scan_into(root, limits, candidate, &[])
+}
+
+fn scan_into(
+    root: &fd::Dir,
+    limits: &WorkspaceImportLimits,
+    candidate: bool,
+    destinations: &[(fd::Dir, bool)],
+) -> Result<(Vec<SnapshotFileEntry>, u64, u32), BrokerError> {
+    scan_into_excluding(root, limits, candidate, destinations, &[], None)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum ChunkRead {
+    Scan,
+    Diff,
+}
+
+#[cfg(test)]
+type ChunkHook = (ChunkRead, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    static CHUNK_HOOK: std::cell::RefCell<Option<ChunkHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_chunk_hook(point: ChunkRead) {
+    CHUNK_HOOK.with_borrow_mut(|hook| {
+        if hook.as_ref().is_some_and(|(at, _)| *at == point) {
+            (hook.take().unwrap().1)();
+        }
+    });
+}
+
+fn controller_overlap() -> BrokerError {
+    BrokerError::InvalidDirectory("workspace source overlaps controller storage".into())
+}
+
+fn scan_into_excluding(
+    root: &fd::Dir,
+    limits: &WorkspaceImportLimits,
+    candidate: bool,
+    destinations: &[(fd::Dir, bool)],
+    excluded_identities: &[fd::Id],
+    controller: Option<fd::Id>,
+) -> Result<(Vec<SnapshotFileEntry>, u64, u32), BrokerError> {
     struct Scan<'a> {
+        excluded_identities: &'a [fd::Id],
+        controller: Option<fd::Id>,
+        destinations: &'a [(fd::Dir, bool)],
+        buffer: [u8; 64 * 1024],
         limits: &'a WorkspaceImportLimits,
         candidate: bool,
-        files: Vec<ScannedFile>,
+        files: Vec<SnapshotFileEntry>,
         total: u64,
         excluded: u32,
         dirs: u32,
@@ -243,6 +294,12 @@ fn scan(
                 let stat = dir
                     .stat(&name)?
                     .ok_or_else(|| BrokerError::InvalidDirectory(rel.clone()))?;
+                if self.controller == Some(fd::stat_id(&stat)) {
+                    return Err(controller_overlap());
+                }
+                if self.excluded_identities.contains(&fd::stat_id(&stat)) {
+                    continue;
+                }
                 let kind = stat.st_mode & libc::S_IFMT;
                 if (reserved && matches!(kind, libc::S_IFREG | libc::S_IFDIR))
                     || (!self.candidate && kind == libc::S_IFDIR && names::cache(&name))
@@ -282,26 +339,81 @@ fn scan(
                             .limits
                             .max_file_bytes
                             .min(self.limits.max_total_bytes - self.total);
-                        let bytes = fd::bytes(&file, limit).map_err(|err| match err {
-                            BrokerError::LimitExceeded(_) => BrokerError::LimitExceeded(
-                                if limit == self.limits.max_file_bytes {
-                                    "max_file_bytes"
-                                } else {
-                                    "max_total_bytes"
-                                }
-                                .into(),
-                            ),
-                            other => other,
-                        })?;
-                        let size_bytes = bytes.len() as u64;
+                        let limit_name = if limit == self.limits.max_file_bytes {
+                            "max_file_bytes"
+                        } else {
+                            "max_total_bytes"
+                        };
+                        let before = file.metadata()?;
+                        if before.len() > limit {
+                            return Err(BrokerError::LimitExceeded(limit_name.into()));
+                        }
+                        let executable = before.permissions().mode() & 0o111 != 0;
+                        let mut outputs = Vec::new();
+                        for (root, read_only) in self.destinations {
+                            let parent = root.parent(&rel, true)?.expect("creation requested");
+                            let output = parent.create(transaction::leaf(&rel))?;
+                            outputs.push((parent, output, *read_only));
+                        }
+                        let mut source = &file;
+                        let mut size_bytes = 0_u64;
+                        let mut hash = Sha256::new();
+                        loop {
+                            let left = limit - size_bytes;
+                            let chunk =
+                                (self.buffer.len() as u64).min(left.saturating_add(1)) as usize;
+                            let n = match source.read(&mut self.buffer[..chunk]) {
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                result => result?,
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            if n as u64 > left {
+                                return Err(BrokerError::LimitExceeded(limit_name.into()));
+                            }
+                            size_bytes += n as u64;
+                            hash.update(&self.buffer[..n]);
+                            for (_, output, _) in &mut outputs {
+                                output.write_all(&self.buffer[..n])?;
+                            }
+                            #[cfg(test)]
+                            run_chunk_hook(ChunkRead::Scan);
+                        }
+                        let after = file.metadata()?;
+                        if after.nlink() != 1
+                            || before.len() != size_bytes
+                            || after.len() != size_bytes
+                            || (after.mode() & 0o111 != 0) != executable
+                            || dir.stat(&name)?.as_ref().map(fd::stat_id)
+                                != Some(fd::stat_id(&stat))
+                            || before.ctime() != after.ctime()
+                            || before.ctime_nsec() != after.ctime_nsec()
+                        {
+                            return Err(BrokerError::InvalidDirectory(
+                                "file changed while reading".into(),
+                            ));
+                        }
+                        for (parent, output, read_only) in outputs {
+                            let mode = match (read_only, executable) {
+                                (true, true) => 0o500,
+                                (true, false) => 0o400,
+                                (false, true) => 0o700,
+                                (false, false) => 0o600,
+                            };
+                            output.set_permissions(fs::Permissions::from_mode(mode))?;
+                            if read_only {
+                                output.sync_all()?;
+                                parent.0.sync_all()?;
+                            }
+                        }
                         self.total += size_bytes;
-                        let entry = SnapshotFileEntry {
+                        self.files.push(SnapshotFileEntry {
                             relative_path: rel,
                             size_bytes,
-                            executable: file.metadata()?.permissions().mode() & 0o111 != 0,
-                            sha256: hex::encode(Sha256::digest(&bytes)),
-                        };
-                        self.files.push(ScannedFile { entry, bytes });
+                            executable,
+                            sha256: hex::encode(hash.finalize()),
+                        });
                     }
                     _ => return Err(BrokerError::SpecialFileRejected(rel)),
                 }
@@ -310,6 +422,10 @@ fn scan(
         }
     }
     let mut scan = Scan {
+        excluded_identities,
+        controller,
+        destinations,
+        buffer: [0; 64 * 1024],
         limits,
         candidate,
         files: Vec::new(),
@@ -319,50 +435,63 @@ fn scan(
     };
     scan.walk(root, "", 0, false)?;
     scan.files
-        .sort_by(|a, b| a.entry.relative_path.cmp(&b.entry.relative_path));
+        .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok((scan.files, scan.total, scan.excluded))
 }
 
-fn copy_scanned_tree(
-    scanned: &[ScannedFile],
-    dest_dir: &Path,
-    read_only_files: bool,
-) -> std::result::Result<(), BrokerError> {
-    let path = fd::absolute(dest_dir)?;
-    let parent = fd::Dir::ensure(path.parent().ok_or_else(|| {
-        BrokerError::InvalidDirectory("snapshot destination needs a parent".into())
-    })?)?;
-    let name = path
+/// Publish a fully staged sibling tree and restore the previous generation if
+/// persisting its metadata fails. All renames stay below the pinned parent.
+fn publish_tree<T>(
+    staged: &Path,
+    destination: &Path,
+    persist: impl FnOnce() -> Result<T, BrokerError>,
+) -> Result<T, BrokerError> {
+    let destination = fd::absolute(destination)?;
+    let staged = fd::absolute(staged)?;
+    let parent = fd::Dir::root(destination.parent().expect("absolute destination"))?;
+    if staged.parent() != destination.parent() {
+        return Err(BrokerError::InvalidDirectory(
+            "staging parent differs".into(),
+        ));
+    }
+    let source = staged
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| BrokerError::InvalidDirectory("invalid snapshot destination".into()))?;
-    parent.remove_tree(name)?;
-    let root = parent.mkdir(name)?;
-    let res = (|| -> std::result::Result<(), BrokerError> {
-        for item in scanned {
-            let rel = &item.entry.relative_path;
-            let dir = root.parent(rel, true)?.expect("creation requested");
-            let mut file = dir.create(transaction::leaf(rel))?;
-            file.write_all(&item.bytes)?;
-            let mode = match (read_only_files, item.entry.executable) {
-                (true, true) => 0o500,
-                (true, false) => 0o400,
-                (false, true) => 0o700,
-                (false, false) => 0o600,
-            };
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
-            if read_only_files {
-                file.sync_all()?;
-                dir.0.sync_all()?;
-            }
-        }
-        Ok(())
-    })();
-
-    if res.is_err() {
-        parent.remove_tree(name)?;
+        .expect("staging leaf");
+    let target = destination
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| BrokerError::InvalidDirectory("destination leaf".into()))?;
+    let existing = parent.stat(target)?.is_some();
+    if existing {
+        parent.child(target)?;
     }
-    res
+    parent.move_entry(source, target, existing)?;
+    match persist() {
+        Ok(result) => {
+            if existing {
+                parent.remove_tree(source)?;
+            }
+            Ok(result)
+        }
+        Err(error) => {
+            if existing {
+                parent.move_entry(source, target, true)?;
+            } else {
+                parent.move_entry(target, source, false)?;
+            }
+            Err(error)
+        }
+    }
+}
+
+fn staging_sibling(destination: &Path) -> Result<PrivateTree, BrokerError> {
+    let absolute = fd::absolute(destination)?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| BrokerError::InvalidDirectory("destination parent".into()))?;
+    let name = format!(".staging-{}", uuid::Uuid::now_v7());
+    PrivateTree::create(parent, &name)
 }
 
 /// Validate and copy regular files from `source_dir` into `dest_dir`, enforcing symlink,
@@ -373,10 +502,17 @@ pub fn import_workspace(
     limits: &WorkspaceImportLimits,
 ) -> std::result::Result<ImportedTree, BrokerError> {
     validate_workspace_import_limits(limits)?;
-    let (scanned, total_bytes, excluded_count) = scan_directory_tree(source_dir, limits)?;
-    copy_scanned_tree(&scanned, dest_dir, false)?;
+    let staging = staging_sibling(dest_dir)?;
+    let (files, total_bytes, excluded_count) = scan_into_excluding(
+        &fd::Dir::workspace(source_dir)?,
+        limits,
+        false,
+        &[(fd::Dir::root(staging.path())?, false)],
+        &staging.lease.identities(),
+        None,
+    )?;
+    publish_tree(staging.path(), dest_dir, || Ok(()))?;
 
-    let files: Vec<SnapshotFileEntry> = scanned.into_iter().map(|s| s.entry).collect();
     let baseline_digest = compute_tree_digest(&files);
     let file_count = files.len() as u32;
 
@@ -532,6 +668,65 @@ fn unified_diff_text(rel_path: &str, old_text: Option<&str>, new_text: Option<&s
     out
 }
 
+fn diff_text(dir: &fd::Dir, entry: &SnapshotFileEntry) -> Result<Option<Vec<u8>>, BrokerError> {
+    if entry.size_bytes > MAX_WORKSPACE_IMPORT_FILE_BYTES {
+        return Err(BrokerError::LimitExceeded("max_file_bytes".into()));
+    }
+    if entry.size_bytes <= MAX_DIFF_TEXT_BYTES as u64 {
+        let bytes = transaction::snapshot_bytes(dir, entry)?;
+        return Ok((!is_probably_binary(&bytes)).then_some(bytes));
+    }
+    names::allowed(&entry.relative_path)?;
+    let parent = dir
+        .parent(&entry.relative_path, false)?
+        .ok_or_else(|| BrokerError::DigestMismatch(entry.relative_path.clone()))?;
+    let leaf = transaction::leaf(&entry.relative_path);
+    parent.exact(leaf)?;
+    let stat = parent
+        .stat(leaf)?
+        .ok_or_else(|| BrokerError::DigestMismatch(entry.relative_path.clone()))?;
+    let mut file = parent.regular(leaf)?;
+    let before = file.metadata()?;
+    if !fd::same_stat(&stat, &file)?
+        || before.len() != entry.size_bytes
+        || (before.mode() & 0o111 != 0) != entry.executable
+    {
+        return Err(BrokerError::DigestMismatch(entry.relative_path.clone()));
+    }
+    let mut buffer = [0; 64 * 1024];
+    let mut hash = Sha256::new();
+    let mut total = 0_u64;
+    loop {
+        let n = match file.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > entry.size_bytes {
+            return Err(BrokerError::DigestMismatch(entry.relative_path.clone()));
+        }
+        hash.update(&buffer[..n]);
+        #[cfg(test)]
+        run_chunk_hook(ChunkRead::Diff);
+    }
+    let after = file.metadata()?;
+    if total != entry.size_bytes
+        || hex::encode(hash.finalize()) != entry.sha256
+        || after.nlink() != 1
+        || parent.stat(leaf)?.as_ref().map(fd::stat_id) != Some(fd::stat_id(&stat))
+        || after.len() != total
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+        || (after.mode() & 0o111 != 0) != entry.executable
+    {
+        return Err(BrokerError::DigestMismatch(entry.relative_path.clone()));
+    }
+    Ok(None)
+}
+
 fn compute_diff_summary(
     baseline_dir: &Path,
     baseline_files: &[SnapshotFileEntry],
@@ -568,13 +763,14 @@ fn compute_diff_summary(
         match (b, c) {
             (None, Some(cf)) => {
                 added_files += 1;
-                let bytes = transaction::snapshot_bytes(&frozen, cf)?;
-                let is_bin = is_probably_binary(&bytes) || bytes.len() > MAX_DIFF_TEXT_BYTES;
+                let bytes = diff_text(&frozen, cf)?;
+                let is_bin = bytes.is_none();
                 let file_diff = if is_bin {
                     combined_diff.push_str(&format!("Binary file b/{rel_path} added\n"));
                     None
                 } else {
-                    let text = std::str::from_utf8(&bytes).unwrap_or("");
+                    let text = std::str::from_utf8(bytes.as_deref().expect("text file"))
+                        .expect("validated UTF-8");
                     let d = unified_diff_text(rel_path, None, Some(text));
                     combined_diff.push_str(&d);
                     Some(d)
@@ -592,13 +788,14 @@ fn compute_diff_summary(
             }
             (Some(bf), None) => {
                 deleted_files += 1;
-                let bytes = transaction::snapshot_bytes(&baseline, bf)?;
-                let is_bin = is_probably_binary(&bytes) || bytes.len() > MAX_DIFF_TEXT_BYTES;
+                let bytes = diff_text(&baseline, bf)?;
+                let is_bin = bytes.is_none();
                 let file_diff = if is_bin {
                     combined_diff.push_str(&format!("Binary file a/{rel_path} deleted\n"));
                     None
                 } else {
-                    let text = std::str::from_utf8(&bytes).unwrap_or("");
+                    let text = std::str::from_utf8(bytes.as_deref().expect("text file"))
+                        .expect("validated UTF-8");
                     let d = unified_diff_text(rel_path, Some(text), None);
                     combined_diff.push_str(&d);
                     Some(d)
@@ -616,20 +813,19 @@ fn compute_diff_summary(
             }
             (Some(bf), Some(cf)) if bf.sha256 != cf.sha256 || bf.executable != cf.executable => {
                 modified_files += 1;
-                let old_bytes = transaction::snapshot_bytes(&baseline, bf)?;
-                let new_bytes = transaction::snapshot_bytes(&frozen, cf)?;
-                let is_bin = is_probably_binary(&old_bytes)
-                    || is_probably_binary(&new_bytes)
-                    || old_bytes.len() > MAX_DIFF_TEXT_BYTES
-                    || new_bytes.len() > MAX_DIFF_TEXT_BYTES;
+                let old_bytes = diff_text(&baseline, bf)?;
+                let new_bytes = diff_text(&frozen, cf)?;
+                let is_bin = old_bytes.is_none() || new_bytes.is_none();
                 let file_diff = if is_bin {
                     combined_diff.push_str(&format!(
                         "Binary files a/{rel_path} and b/{rel_path} differ\n"
                     ));
                     None
                 } else {
-                    let old_t = std::str::from_utf8(&old_bytes).unwrap_or("");
-                    let new_t = std::str::from_utf8(&new_bytes).unwrap_or("");
+                    let old_t = std::str::from_utf8(old_bytes.as_deref().expect("text file"))
+                        .expect("validated UTF-8");
+                    let new_t = std::str::from_utf8(new_bytes.as_deref().expect("text file"))
+                        .expect("validated UTF-8");
                     let mut d = if bf.sha256 != cf.sha256 {
                         unified_diff_text(rel_path, Some(old_t), Some(new_t))
                     } else {
@@ -891,16 +1087,30 @@ fn export_receipt(candidate: &CandidateSnapshot, approval_id: &str, target: &Pat
 }
 
 /// Owns one freshly created tree until it has been durably published.
-pub struct PrivateTree(Option<PathBuf>);
+pub struct PrivateTree {
+    path: Option<PathBuf>,
+    lease: staging::Lease,
+}
 impl PrivateTree {
+    fn create(parent: &Path, name: &str) -> Result<Self, BrokerError> {
+        Self::create_owned(parent, name, None)
+    }
+    fn create_owned(parent: &Path, name: &str, owner: Option<&str>) -> Result<Self, BrokerError> {
+        let lease = staging::Lease::create(parent, name, owner)?;
+        Ok(Self {
+            path: Some(parent.join(name)),
+            lease,
+        })
+    }
     pub fn path(&self) -> &Path {
-        self.0.as_deref().expect("owned staging")
+        self.path.as_deref().expect("owned staging")
     }
 }
 impl Drop for PrivateTree {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            if fs::remove_dir_all(path).is_err() {
+        if let Some(path) = &self.path {
+            if self.lease.remove_tree(path).is_err() {
+                self.lease.published = true;
                 eprintln!("broker_staging_cleanup_failed");
             }
         }
@@ -913,7 +1123,7 @@ pub struct PreparedCandidate {
 }
 impl PreparedCandidate {
     fn keep(mut self) -> CandidateSnapshot {
-        self.tree.0.take();
+        self.tree.path.take();
         self.snapshot
     }
 }
@@ -921,13 +1131,16 @@ impl PreparedCandidate {
 pub struct WorkspaceBroker {
     db_path: PathBuf,
     broker_dir: PathBuf,
+    gc_owner: String,
     pending_exports: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    candidate_files: Mutex<()>,
+    broker_root: fd::Dir,
 }
 
 impl WorkspaceBroker {
     pub fn open(db_path: impl AsRef<Path>, broker_dir: impl AsRef<Path>) -> Result<Self> {
         let db_path = db_path.as_ref().to_path_buf();
-        let broker_dir = broker_dir.as_ref().to_path_buf();
+        let broker_dir = fd::absolute(broker_dir.as_ref())?;
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -941,6 +1154,10 @@ impl WorkspaceBroker {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(
             r#"
+            CREATE TABLE IF NOT EXISTS broker_gc_owner (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                owner_id TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS workspace_snapshots (
                 workspace_id     TEXT PRIMARY KEY,
                 source_dir       TEXT NOT NULL,
@@ -984,16 +1201,30 @@ impl WorkspaceBroker {
             "#,
         )?;
 
+        conn.execute(
+            "INSERT OR IGNORE INTO broker_gc_owner VALUES (1,?1)",
+            [uuid::Uuid::now_v7().to_string()],
+        )?;
+        let gc_owner = conn.query_row(
+            "SELECT owner_id FROM broker_gc_owner WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
         let broker = Self {
             db_path,
+            gc_owner,
             broker_dir,
             pending_exports: Mutex::new(BTreeMap::new()),
+            candidate_files: Mutex::new(()),
+            broker_root,
         };
         broker.visit_journals(|_, journal| {
             if journal.phase != "committed" && journal.phase != "rolled_back" {
                 broker.track_pending_export(&journal);
             }
         })?;
+        broker.prune_invalidated_candidates(None)?;
+        broker.reap_orphan_staging()?;
         Ok(broker)
     }
 
@@ -1033,14 +1264,47 @@ impl WorkspaceBroker {
         let canonical_source = fd::absolute(source_dir)?;
         let source = fd::Dir::workspace(&canonical_source)?;
         validate_workspace_import_limits(&limits)?;
-        let ws_root = self.broker_dir.join("workspaces").join(&ws_id);
-        let baseline_dir = ws_root.join("baseline");
-        let working_dir = ws_root.join("working");
-
-        let (scanned, total_bytes, excluded_count) = scan(&source, &limits, false)?;
-        copy_scanned_tree(&scanned, &baseline_dir, true)?;
-        copy_scanned_tree(&scanned, &working_dir, false)?;
-        let files: Vec<_> = scanned.into_iter().map(|s| s.entry).collect();
+        let controller = fd::id(&self.broker_root.0)?;
+        if source.has_ancestor(controller)? || self.broker_root.has_ancestor(fd::id(&source.0)?)? {
+            return Err(controller_overlap());
+        }
+        let mut conn = SecureSqliteConnection::open(&self.db_path)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        check_workspace_spelling(&conn, &ws_id)?;
+        let workspaces = self.broker_dir.join("workspaces");
+        {
+            // Different databases can share the same namespace. Claim the on-disk
+            // spelling under its directory lock before creating any generation.
+            let namespace = fd::Dir::ensure(&workspaces)?;
+            staging::flock(&namespace.0, libc::LOCK_EX)?;
+            namespace.exact(&ws_id)?;
+            if namespace.stat(&ws_id)?.is_none() {
+                namespace.mkdir(&ws_id)?;
+            }
+        }
+        let parent = workspaces.join(&ws_id);
+        let staged = PrivateTree::create_owned(
+            &parent,
+            &format!(".staging-{}", uuid::Uuid::now_v7()),
+            Some(&self.gc_owner),
+        )?;
+        let baseline_dir = staged.path().join("baseline");
+        let working_dir = staged.path().join("working");
+        let root = fd::Dir::root(staged.path())?;
+        let destinations = [
+            (root.mkdir("baseline")?, true),
+            (root.mkdir("working")?, false),
+        ];
+        let (files, total_bytes, excluded_count) = scan_into_excluding(
+            &source,
+            &limits,
+            false,
+            &destinations,
+            &[],
+            Some(controller),
+        )?;
         let snapshot = WorkspaceSnapshot {
             workspace_id: ws_id.clone(),
             source_dir: canonical_source.to_string_lossy().into_owned(),
@@ -1054,10 +1318,6 @@ impl WorkspaceBroker {
             created_at_ms: now_ms(),
         };
 
-        let mut conn = SecureSqliteConnection::open(&self.db_path)
-            .map_err(|e| BrokerError::Storage(e.to_string()))?;
-        conn.pragma_update(None, "busy_timeout", 5000)
-            .map_err(|e| BrokerError::Storage(e.to_string()))?;
         let mut record =
             serde_json::to_value(&snapshot).map_err(|e| BrokerError::Storage(e.to_string()))?;
         record["broker_root_id"] = serde_json::to_value(fd::id(&source.0)?)
@@ -1065,8 +1325,9 @@ impl WorkspaceBroker {
         let json = crate::private_paths::to_string(&record)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        check_workspace_spelling(&tx, &ws_id)?;
         tx.execute(
             "DELETE FROM workspace_vm_generation WHERE workspace_id=?1",
             [&snapshot.workspace_id],
@@ -1092,7 +1353,16 @@ impl WorkspaceBroker {
 
         tx.commit()
             .map_err(|e| BrokerError::Storage(e.to_string()))?;
+        let mut staged = staged;
+        staged.path.take();
+        staged.lease.published = true;
+        drop(staged);
+        self.collect_after_commit(Some(&snapshot.workspace_id));
         Ok(snapshot)
+    }
+
+    pub fn storage_dir(&self) -> &Path {
+        &self.broker_dir
     }
 
     pub fn get_workspace(
@@ -1252,8 +1522,7 @@ impl WorkspaceBroker {
     pub fn stream_staging(&self) -> Result<PrivateTree, BrokerError> {
         let root = self.stream_root()?.join("streams");
         let name = uuid::Uuid::now_v7().to_string();
-        fd::Dir::ensure(&root)?.mkdir(&name)?;
-        Ok(PrivateTree(Some(root.join(name))))
+        PrivateTree::create_owned(&root, &name, Some(&self.gc_owner))
     }
 
     pub fn prepare_stream_candidate(
@@ -1280,15 +1549,17 @@ impl WorkspaceBroker {
         root: &Path,
     ) -> Result<PreparedCandidate, BrokerError> {
         validate_workspace_import_limits(&limits)?;
+        let _generation_lease = self.lease_workspace(workspace)?;
         let candidate_id = format!("cand-{}", uuid::Uuid::now_v7());
-        fd::Dir::ensure(root)?.mkdir(&candidate_id)?;
-        let tree = PrivateTree(Some(root.join(&candidate_id)));
+        let tree = PrivateTree::create_owned(root, &candidate_id, Some(&self.gc_owner))?;
         let frozen_dir = tree.path().join("snapshot");
-        let (scanned, total_bytes, _excluded) =
-            scan(&fd::Dir::root(source_working_dir)?, &limits, true)?;
-        copy_scanned_tree(&scanned, &frozen_dir, true)?;
-
-        let files: Vec<SnapshotFileEntry> = scanned.into_iter().map(|s| s.entry).collect();
+        let frozen = fd::Dir::root(tree.path())?.mkdir("snapshot")?;
+        let (files, total_bytes, _excluded) = scan_into(
+            &fd::Dir::root(source_working_dir)?,
+            &limits,
+            true,
+            &[(frozen, true)],
+        )?;
         let candidate_digest = compute_tree_digest(&files);
         let file_count = files.len() as u32;
 
@@ -1346,7 +1617,9 @@ impl WorkspaceBroker {
         tx.execute("UPDATE candidate_snapshots SET status='invalidated', snapshot_json=json_set(snapshot_json,'$.status','invalidated') WHERE workspace_id=?1 AND status='frozen'",[&candidate.workspace_id])?;
         tx.execute("INSERT INTO candidate_snapshots (candidate_id,workspace_id,run_id,candidate_digest,status,snapshot_json,created_at_ms) VALUES (?1,?2,?3,?4,'frozen',?5,?6)",params![candidate.candidate_id,candidate.workspace_id,candidate.run_id,candidate.candidate_digest,crate::private_paths::to_string(candidate)?,candidate.created_at_ms])?;
         tx.commit()?;
-        Ok(pending.keep())
+        let candidate = pending.keep();
+        self.collect_after_commit(Some(&candidate.workspace_id));
+        Ok(candidate)
     }
 
     fn upsert_candidate(
@@ -1387,15 +1660,8 @@ impl WorkspaceBroker {
         &self,
         workspace_id: &str,
     ) -> std::result::Result<Vec<String>, BrokerError> {
-        let existing = self.list_candidates(Some(workspace_id))?;
-        let mut invalidated = Vec::new();
-        for mut cand in existing {
-            if cand.status == CandidateStatus::Frozen {
-                cand.status = CandidateStatus::Invalidated;
-                self.upsert_candidate(&cand)?;
-                invalidated.push(cand.candidate_id);
-            }
-        }
+        let (invalidated, _) = self.invalidate_candidates(workspace_id, false)?;
+        self.collect_after_commit(Some(workspace_id));
         Ok(invalidated)
     }
 
@@ -1403,16 +1669,47 @@ impl WorkspaceBroker {
         &self,
         run_id: &str,
     ) -> std::result::Result<Vec<String>, BrokerError> {
-        let existing = self.list_candidates(None)?;
-        let mut invalidated = Vec::new();
-        for mut cand in existing {
-            if cand.run_id.as_deref() == Some(run_id) && cand.status == CandidateStatus::Frozen {
-                cand.status = CandidateStatus::Invalidated;
-                self.upsert_candidate(&cand)?;
-                invalidated.push(cand.candidate_id);
-            }
+        let (invalidated, workspaces) = self.invalidate_candidates(run_id, true)?;
+        for workspace in workspaces {
+            self.collect_after_commit(Some(&workspace));
         }
         Ok(invalidated)
+    }
+
+    fn invalidate_candidates(
+        &self,
+        id: &str,
+        by_run: bool,
+    ) -> Result<(Vec<String>, BTreeSet<String>), BrokerError> {
+        let conn = SecureSqliteConnection::open(&self.db_path)
+            .map_err(|error| BrokerError::Storage(error.to_string()))?;
+        let sql = if by_run {
+            "UPDATE candidate_snapshots SET status='invalidated', snapshot_json=json_set(snapshot_json,'$.status','invalidated') WHERE run_id=?1 AND status='frozen' RETURNING candidate_id,workspace_id"
+        } else {
+            "UPDATE candidate_snapshots SET status='invalidated', snapshot_json=json_set(snapshot_json,'$.status','invalidated') WHERE workspace_id=?1 AND status='frozen' RETURNING candidate_id,workspace_id"
+        };
+        let mut query = conn
+            .prepare(sql)
+            .map_err(|error| BrokerError::Storage(error.to_string()))?;
+        let mut rows = query
+            .query([id])
+            .map_err(|error| BrokerError::Storage(error.to_string()))?;
+        let mut invalidated = Vec::new();
+        let mut workspaces = BTreeSet::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| BrokerError::Storage(error.to_string()))?
+        {
+            invalidated.push(
+                row.get(0)
+                    .map_err(|error| BrokerError::Storage(error.to_string()))?,
+            );
+            workspaces.insert(
+                row.get(1)
+                    .map_err(|error| BrokerError::Storage(error.to_string()))?,
+            );
+        }
+        Ok((invalidated, workspaces))
     }
 
     pub fn get_candidate(
@@ -1747,6 +2044,7 @@ impl WorkspaceBroker {
         if let Err(err) = visitation {
             inconsistent.push((String::new(), err.to_string()));
         }
+        self.collect_after_commit(None);
         inconsistent
     }
 
@@ -1805,6 +2103,34 @@ impl WorkspaceBroker {
     /// and zero partial writes if any host file changed since import.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_and_export_candidate(
+        &self,
+        approval_id: &str,
+        candidate_id: &str,
+        expected_candidate_digest: &str,
+        expected_baseline_digest: Option<&str>,
+        expected_patch_digest: Option<&str>,
+        target_dir: &Path,
+    ) -> std::result::Result<ExportResult, BrokerError> {
+        let result = {
+            let _candidate_files = self
+                .candidate_files
+                .lock()
+                .expect("candidate files lock poisoned");
+            self.export_candidate_locked(
+                approval_id,
+                candidate_id,
+                expected_candidate_digest,
+                expected_baseline_digest,
+                expected_patch_digest,
+                target_dir,
+            )
+        };
+        self.collect_after_commit(None);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export_candidate_locked(
         &self,
         approval_id: &str,
         candidate_id: &str,
@@ -1887,8 +2213,7 @@ impl WorkspaceBroker {
         };
         let frozen = fd::Dir::root(&frozen_dir)?;
         let (frozen_scanned, _, _) = scan(&frozen, &limits, true)?;
-        let frozen_entries: Vec<SnapshotFileEntry> =
-            frozen_scanned.into_iter().map(|s| s.entry).collect();
+        let frozen_entries: Vec<SnapshotFileEntry> = frozen_scanned;
         let recomputed_candidate_digest = compute_tree_digest(&frozen_entries);
         if recomputed_candidate_digest != candidate.candidate_digest {
             return Err(BrokerError::DigestMismatch(format!(
@@ -1899,8 +2224,7 @@ impl WorkspaceBroker {
 
         // 2. Re-hash current host target directory and enforce exact baseline_digest match.
         let (target_scanned, _, _) = scan(&target, &limits, false)?;
-        let target_entries: Vec<SnapshotFileEntry> =
-            target_scanned.into_iter().map(|s| s.entry).collect();
+        let target_entries: Vec<SnapshotFileEntry> = target_scanned;
         let actual_target_digest = compute_tree_digest(&target_entries);
 
         if actual_target_digest != candidate.baseline_digest {
@@ -2169,6 +2493,17 @@ impl WorkspaceBroker {
     }
 }
 
+fn check_workspace_spelling(conn: &rusqlite::Connection, id: &str) -> Result<(), BrokerError> {
+    let collision = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_snapshots WHERE lower(workspace_id)=lower(?1) AND workspace_id!=?1)",
+        [id], |row| row.get::<_, bool>(0),
+    ).map_err(|e| BrokerError::Storage(e.to_string()))?;
+    if collision {
+        return Err(BrokerError::CaseFoldCollision(id.into()));
+    }
+    Ok(())
+}
+
 fn validate_broker_id(kind: &str, id: &str) -> std::result::Result<(), BrokerError> {
     if id.is_empty()
         || id.len() > 80
@@ -2249,7 +2584,7 @@ mod export_recovery_tests {
 
     fn host_tree_digest(path: &Path) -> String {
         let (scanned, _, _) = scan_directory_tree(path, &WorkspaceImportLimits::default()).unwrap();
-        let entries: Vec<SnapshotFileEntry> = scanned.into_iter().map(|s| s.entry).collect();
+        let entries: Vec<SnapshotFileEntry> = scanned;
         compute_tree_digest(&entries)
     }
 
@@ -2274,6 +2609,11 @@ mod export_recovery_tests {
             .freeze_candidate(&ws.workspace_id, None, None, None)
             .unwrap();
         (broker, ws, candidate, host)
+    }
+
+    mod resources {
+        use super::*;
+        include!("broker/resource_tests.rs");
     }
 
     mod hardening {

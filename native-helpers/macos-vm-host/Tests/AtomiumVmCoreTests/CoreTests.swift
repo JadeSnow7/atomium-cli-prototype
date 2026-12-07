@@ -29,12 +29,29 @@ final class CoreTests: XCTestCase {
         boot.commandLine = "test"
         c.bootLoader = boot
         c.cpuCount = 1
-        c.memorySize = 512 << 20
+        c.memorySize = (mode == .readOnlyExtract ? VmRole.extract : .standard).memorySize
         c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         c.socketDevices = [VZVirtioSocketDeviceConfiguration()]
-        let spec = VmSpec(mode: mode, generation: 1, kernel: .init(path: kernel.path, sha256: ""),
+        let spec = VmSpec(role: mode == .readOnlyExtract ? .extract : .standard, mode: mode, generation: 1, kernel: .init(path: kernel.path, sha256: ""),
                           initrd: .init(path: initrd.path, sha256: ""), disks: [])
         return (.init(configuration: c, kernel: kernel, initrd: initrd, disks: [], commandLine: "test"), spec)
+    }
+    func testMemoryRolesMatchTheExactVZConfiguration() throws {
+        for role in [VmRole.probe, .extract, .standard, .heavy] {
+            let mode: VmMode = role == .extract ? .readOnlyExtract : .run
+            let (bound, original) = try fixture(mode: mode)
+            let spec = VmSpec(role: role, mode: mode, generation: original.generation,
+                              kernel: original.kernel, initrd: original.initrd, disks: original.disks)
+            bound.configuration.memorySize = role.memorySize
+            try VmConfiguration.validate(bound, spec: spec)
+            bound.configuration.memorySize += 4 << 20
+            XCTAssertThrowsError(try VmConfiguration.validate(bound, spec: spec))
+            bound.configuration.memorySize = role.memorySize
+            let wrongMode: VmMode = mode == .run ? .readOnlyExtract : .run
+            let wrong = VmSpec(role: role, mode: wrongMode, generation: spec.generation,
+                               kernel: spec.kernel, initrd: spec.initrd, disks: spec.disks)
+            XCTAssertThrowsError(try VmConfiguration.validate(bound, spec: wrong))
+        }
     }
     func testSignedFixtureBoot() throws {
         try XCTSkipUnless(VZVirtualMachine.isSupported, "Virtualization.framework reports VM support unavailable")
@@ -100,7 +117,7 @@ final class CoreTests: XCTestCase {
         let (base, _) = try fixture(mode: .readOnlyExtract)
         let disk = DiskSpec(role: "workspace", path: path.path, readOnly: true, generation: 1,
                             initialize: false, sha256: nil)
-        let spec = VmSpec(mode: .readOnlyExtract, generation: 1, kernel: .init(path: "", sha256: ""),
+        let spec = VmSpec(role: .extract, mode: .readOnlyExtract, generation: 1, kernel: .init(path: "", sha256: ""),
                           initrd: .init(path: "", sha256: ""), disks: [disk])
         let bound = BoundConfiguration(configuration: base.configuration, kernel: base.kernel,
                                        initrd: base.initrd, disks: [path], commandLine: base.commandLine)
@@ -180,8 +197,12 @@ final class CoreTests: XCTestCase {
             XCTAssertThrowsError(try ControlWire.validateSchema(JSONSerialization.data(withJSONObject: unknown)))
         }
         let artifact: [String: Any] = ["path": "/tmp/fixture", "sha256": "fixture"]
-        var boot: [String: Any] = ["mode": "run", "generation": 1, "kernel": artifact,
+        var boot: [String: Any] = ["role": "standard", "mode": "run", "generation": 1, "kernel": artifact,
                                   "initrd": artifact, "disks": []]
+        var legacyBoot = boot
+        legacyBoot.removeValue(forKey: "role")
+        unknown["message"] = ["type": "boot", "spec": legacyBoot]
+        XCTAssertThrowsError(try ControlWire.validateSchema(JSONSerialization.data(withJSONObject: unknown)))
         boot["networkDevices"] = []
         unknown["message"] = ["type": "boot", "spec": boot]
         XCTAssertThrowsError(try ControlWire.validateSchema(JSONSerialization.data(withJSONObject: unknown)))
@@ -206,7 +227,7 @@ final class CoreTests: XCTestCase {
             disks.append(.init(role: role, path: path.path, readOnly: readOnly, generation: 9,
                                initialize: initialize, sha256: nil))
         }
-        return (store, .init(mode: mode, generation: 10, kernel: kernel, initrd: initrd, disks: disks))
+        return (store, .init(role: mode == .readOnlyExtract ? .extract : .standard, mode: mode, generation: 10, kernel: kernel, initrd: initrd, disks: disks))
     }
     func testModeAndDuplicateDiskPolicies() throws {
         for (mode, roles, readOnly, initialize, allowed) in [
@@ -225,7 +246,7 @@ final class CoreTests: XCTestCase {
         let (store, spec) = try bootFixture(mode: .run, roles: ["workspace"], readOnly: false)
         let alias = DiskSpec(role: "home", path: spec.disks[0].path, readOnly: false,
                              generation: 9, initialize: false, sha256: nil)
-        let duplicate = VmSpec(mode: .run, generation: 10, kernel: spec.kernel,
+        let duplicate = VmSpec(role: .standard, mode: .run, generation: 10, kernel: spec.kernel,
                                initrd: spec.initrd, disks: spec.disks + [alias])
         XCTAssertThrowsError(try VmConfiguration.prepare(duplicate, store: store))
     }
