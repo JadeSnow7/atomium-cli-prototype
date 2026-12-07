@@ -6,7 +6,7 @@ assignee: Codex/browser-m0
 work_state: in_progress
 branch: codex/browser-m0-thin-image
 base_commit: "174c1b6b58b9ff45dd3c0dd267bc152566540cc3"
-source_commit: null
+source_commit: "31a7fe7cab0561b2133cd5f3add01d0b3bd283e9"
 auth:
   impl_level: A1
   approved_decisions: [Q1, Q2, Q3, Q4, Q5, L3-A, L3-B, L3-C, L3-E, L3-F]
@@ -27,7 +27,7 @@ write_scope:
   - native-helpers/macos-vm-host/Tests/AtomiumVmCoreTests/CoreTests.swift
   - docs/plans/l3-headless-browser-sandbox.md
   - docs/collab/tasks/browser-m0-thin-image.md
-updated_at: "2026-12-07T00:14:00+08:00"
+updated_at: "2026-12-07T14:52:55+08:00"
 ---
 
 # BROWSER-M0 · 在 Zero-NIC VM 中启动标准无头 Chromium
@@ -51,31 +51,75 @@ updated_at: "2026-12-07T00:14:00+08:00"
 
 ### 3. 当前事实基线
 
-- `VmSpec` 已有 `DiskRole::Rootfs`。Swift `VmConfiguration.prepare` 对该角色要求摘要和只读，`build/validate` 仍固定 1 vCPU / 512 MiB，仅对 tools 传入盘号。`L3VmConfig::prepare_media` 尚未生成浏览器盘。新盘必须绑定受信清单的同一代际，保留现行 artifact 校验与封存。[私有协议](../../../crates/atomium-vm-proto/src/lib.rs) · [helper](../../../native-helpers/macos-vm-host/Sources/AtomiumVmCore/Configuration.swift) · [宿主介质准备](../../../crates/atomium-runtime/src/l3.rs)
-- `verify.py::make_image` 现为 arm64 L3 夹具；`main_entry` 挂载受信根、tools 与 tmpfs，`execute` 设置独立进程组和降权，结束时清理后代。新增浏览器挂载点与内核模块后重算 initrd 和 guestd 摘要。三维 ResourceLedger 与 APFS CoW 封存均属后续资源治理，M0 基准包括现有封存成本。[镜像夹具](../../../crates/atomium-vm-proto/tests/macos/verify.py) · [PID 1](../../../crates/atomium-guestd/src/linux.rs) · [封存](../../../crates/atomium-vm-proto/src/artifact.rs)
+- 在 `31a7fe7`，签名夹具通过私有 `VmSpec.profile` 选择 `BrowserThin`。Swift 的 `VmConfiguration.prepare/build/validate` 校验 Rootfs 摘要和只读角色、工作盘位置、2 vCPU、2048 MiB 和 Zero-NIC。业务 runtime 的运行与只读提取入口使用缺省档位。[私有协议](../../../crates/atomium-vm-proto/src/lib.rs) · [helper](../../../native-helpers/macos-vm-host/Sources/AtomiumVmCore/Configuration.swift) · [业务入口](../../../crates/atomium-runtime/src/l3.rs)
+- 在私有挂载命名空间中，`browser_m0_mount_namespace` 将整棵 SquashFS 连同子挂载切为 Chromium 的根，并在降权前将进程根对准该挂载。此前仅绑定几个目录时，真实 Chromium 在创建 UserNS 时收到 `EPERM` 并退出。`browser_m0_renderers` 使用 CDP 返回的 renderer PID 独立核对 Linux 进程亲缘、UID 映射和 seccomp。[Guest PID 1](../../../crates/atomium-guestd/src/linux.rs)
+- `build_browser_rootfs.py` 使用带摘要的 OCI 基础镜像、107 个构建工具依赖包及两份运行依赖锁。打包端检查 ELF、证书、字体及资源，分别从空目录构建两次。宿主端用已有的 `verify_opened_artifact`、`VerifiedArtifact::seal` 和 Swift helper 封存制品。这部分耗时计入冷启动。[构建入口](../../../scripts/build_browser_rootfs.py) · [打包检查](../../../scripts/browser_rootfs/build.py) · [制品封存](../../../crates/atomium-vm-proto/src/artifact.rs)
 
 ### 4. 验证证据
 
-以下命令从仓库根目录执行。构建器断言大小和双构建摘要，真机驱动断言用例实际执行数和样本数，任一不满足须非零退出。十轮 RSS 等待合计 300 s，驱动为整套浏览器用例单设有界超时，每轮独立回收测试 VM。镜像可在 Linux 构建后按锁定摘要移交给 Mac，arm64 真机结果只用于该架构。
+**M0 的安全与镜像验收通过，F3 性能验收失败。** 2026-12-07 在 Apple M4（Mac16,12，16 GiB）、macOS 26.7.3（25G342）上，用干净提交 `31a7fe7` 和签名 release helper 串行启动 10 台 2 vCPU / 2048 MiB 的 Zero-NIC VM。Guest 为 Linux 6.12.117 arm64，Chromium Debian 包为 `156.0.8078.129-1~deb13u1`。每轮新建 VM 和易失 Profile，保留宿主文件缓存。所有轮次均在编译、压缩结束后运行。
 
-| 环境 / 项目 | 命令 | 状态 |
-| --- | --- | --- |
-| CI · 现有 Rust/Swift 回归 | `cargo test --locked -p atomium-vm-proto -p atomium-runtime -p atomium-guestd`；macOS 上 `swift test --disable-sandbox --package-path native-helpers/macos-vm-host` | unverified |
-| CI · F1，待本卡新增 | `python3 scripts/build_browser_rootfs.py --arch arm64 --out ./out/browser-m0/arm64`；以 `--arch amd64 --out ./out/browser-m0/amd64` 重跑 | unverified |
-| mac · F2–F4、R1–R2，待本卡扩展 | `python3 crates/atomium-vm-proto/tests/macos/verify.py --browser-m0 --browser-rootfs ./out/browser-m0/arm64/browser-rootfs.img`（从同目录取清单） | unverified |
-| mac · 既有业务准入、双会话与提取 | `python3 crates/atomium-vm-proto/tests/macos/verify.py --admission`，单独记录 P01–P12 回归 | unverified |
-| 集成门禁 | `pnpm run ci:local` | unverified |
+| 验收项 | 环境 | 状态 | 该提交的观测 |
+| --- | --- | --- | --- |
+| F1 双架构打包 | Linux 容器，Apple Silicon 构建机 | pass | arm64 锁定 215 个包、amd64 锁定 217 个包。两个架构各从空目录重建两次，两份制品逐字节摘要一致且均低于 240 MiB。amd64 验证至制品与 ELF。 |
+| F2 引导 | M4 真机 | pass | 10/10 进入 CDP 就绪。浏览器命名空间内的运行根为只读 SquashFS，实测共享内存 268435456 字节、Profile tmpfs 134217728 字节，Guest 无活动 swap。 |
+| F3 冷启动 | M4 真机 | fail | 中位数 2692.03 ms，最近秩 P95（第 7 轮，排序第 10）为 3565.18 ms，门槛 2200 ms。 |
+| F3 空页内存 | M4 真机 | fail | 空页静置 30 s，中位数 811.97 MiB，最大 819.67 MiB（第 5 轮），门槛 450 MiB。按该轮独有工作盘 fd 确认 VZ XPC 身份后读取 RSS，采样前后均核验原页面、浏览器及 renderer 存活。 |
+| F4 字体与回收 | M4 真机 | pass | 空页采样后才加载字体页。每轮 CDP 均返回 Regular/Bold 各 12 个字形、Liberation Sans 27 个、Noto Color Emoji 6 个、Noto Sans CJK SC Regular 6763 个 GB2312 汉字。10 份 PNG 均已生成。5 次正常停机和 5 次上游控制连接断开后，helper 进程组为空、VZ XPC 集合恢复基线。 |
+| R1 制品拒绝 | M4 真机 | pass | 输入端拒绝架构及摘要不符。签名 helper 拒绝错误根盘摘要、根盘可写、盘序错位、重复角色、未知 profile、提取模式选 BrowserThin。六次 helper 测试逐项比对工作盘摘要和 VZ 基线。 |
+| R2 Chromium 内部沙盒 | M4 真机 | pass | 每轮观察 3 个实际 renderer，核实父子链、独立 UserNS、单 UID 映射 `1000 1000 1`、NNP=1、有效 capabilities=0。renderer 有 2 层 seccomp 过滤器，外层对照有 1 层。同一挂载命名空间下的限制进程打开 AF_VSOCK 获 EPERM，写只读 /usr 获 EROFS。10 轮均无 TCP 监听，首轮禁用 UserNS 后 Chromium 自行以状态 1 退出，未到达同一 CDP 就绪点。 |
+| 本地完整门禁 | macOS | pass | `pnpm run ci:local` 退出 0，含 Rust、协议同步、TS/JS、Python、Shell、Seatbelt 和 CLI 端到端。任务卡指定的三个 Rust 包另测 50 项通过、4 项默认忽略。本机专用验收工作树位于 .codex 下，门户二进制构建在私有临时目录，以使用现有 Seatbelt 规则。 |
+| Swift helper | macOS | pass | 16 项通过，1 项依赖外部签名夹具的 XCTest 跳过。浏览器测试另行签名并实际引导了 10 轮。 |
+| 既有 P01–P12 | M4 真机 | pass | 私有测试介质放在 Developer 卷，原有准入条件全部保留。签名夹具启动等待 74611 ms，完整刷新 77476 ms，12/12 通过。P11 正向 8 项、拒绝 4 项。正常 daemon 另行启动，准入状态、本地 HTTPS、日志与临时介质回收均通过。 |
 
-在干净的 `C_code` 上记录 OS build、架构、构建锁与制品摘要、十轮耗时/RSS、渲染器与对照观测、各拒绝用例及双证回收结果。使用内存合成金丝雀，核查实际产生的日志、stdout/stderr、argv、快照和回归涉及的 SQLite/WAL、事件及 RunRecord，只记录扫描计数和摘要。回填证据限一次仅改本卡的 `C_doc`。[双提交规范](../charter.md)
+#### 镜像与十轮样本
+
+| 架构 | SquashFS 压缩 | 字节 | 已核 ELF 数 | 两次重建的 SHA-256 |
+| --- | --- | ---: | ---: | --- |
+| arm64 | zstd，1 MiB，level 19 | 236163072 | 559 | `5731c0bce1eabea2fb8ffdb112fb7bda47f29f25bce7aa54ae2625207b085c88` |
+| amd64 | xz，1 MiB | 223711232 | 562 | `4f5e0c128d36027524d05e9028cf4a62fed5f0a7256ed8a60368c4d2e5cd9283` |
+
+下表三个时间列均为自同一宿主单调时钟起点以来的累计毫秒。起点早于本轮制品校验与封存。最后一列时间要求 CDP `Browser.getVersion` 成功且已有 `about:blank` 目标。
+
+| 轮次 | 宿主完成封存 ms | Guest 就绪 ms | CDP 就绪 ms | 空页 VZ XPC RSS MiB | 结束方式 |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 1626.08 | 2254.03 | 2764.90 | 810.56 | 正常停止 |
+| 2 | 1654.08 | 2202.95 | 2671.67 | 813.33 | 上游断连 |
+| 3 | 1654.15 | 2211.74 | 2690.24 | 810.61 | 正常停止 |
+| 4 | 1679.32 | 2198.25 | 2671.42 | 808.05 | 上游断连 |
+| 5 | 1613.67 | 2190.44 | 2672.05 | 819.67 | 正常停止 |
+| 6 | 1626.17 | 2174.87 | 2643.29 | 807.64 | 上游断连 |
+| 7 | 1852.03 | 3004.43 | 3565.18 | 798.59 | 正常停止 |
+| 8 | 1665.24 | 2214.95 | 2693.81 | 816.70 | 上游断连 |
+| 9 | 1632.68 | 2220.72 | 2701.80 | 817.75 | 正常停止 |
+| 10 | 1651.02 | 2195.60 | 2742.92 | 814.59 | 上游断连 |
+
+十轮分段耗时的中位数为宿主制品准备与封存 1652.55 ms、随后至 Guest 就绪 553.65 ms、Guest 就绪至 CDP 就绪 479.98 ms。第 7 轮三段分别为 1852.03、1152.40、560.75 ms。以上测量口径为整台 VM 对应的 VZ XPC RSS，只做空页、合成字体及拒绝用例，未采集 Guest 各类内存的详细归因。
+
+#### 复验命令与本地产物
+
+使用仓库根目录、Python 3.11+、可用的本机 Docker 与 Apple Virtualization.framework。物理驱动默认下载并校验锁定的 Debian 包，也可在命令末尾指定本地包缓存目录。
+
+```sh
+python3 scripts/build_browser_rootfs.py --arch arm64 --out out/browser-m0/arm64
+python3 scripts/build_browser_rootfs.py --arch amd64 --out out/browser-m0/amd64
+python3 crates/atomium-vm-proto/tests/macos/verify.py --browser-m0 --browser-rootfs out/browser-m0/arm64/browser-rootfs.img
+python3 crates/atomium-vm-proto/tests/macos/verify.py --admission --fixture-parent /Volumes/Developer
+cargo test --locked -p atomium-vm-proto -p atomium-runtime -p atomium-guestd
+swift test --disable-sandbox --package-path native-helpers/macos-vm-host
+TMPDIR=/tmp pnpm run ci:local
+```
+
+`out/browser-m0/f1-31a7fe7.json` 记录两项打包命令及其输入。各架构目录含 `manifest.json` 与镜像。十轮原始记录在 `out/browser-m0/arm64/runtime-report.json`，包含代码、镜像、内核、initrd、helper 摘要以及逐轮的进程、挂载、字体和回收证据。`font-round-0.png` 至 `font-round-9.png` 是对应样张。性能驱动跑完十轮后因两条阈值失败退出 1。P01–P12 与正常 daemon 的完整输出在 `out/browser-m0/admission-developer-31a7fe7.log`。第一次在系统盘运行时，可用约 14 GiB，低于八 VM 工作卷预留的 16 GiB。独立诊断有 11/12 项通过，P11 拒绝预留。改用有约 90 GiB 空间的开发卷，仍检查系统盘预留与宿主内存压力。实机准入的合成凭据检查覆盖 SQLite/WAL、RunRecord、事件、加密快照和夹具输出，正常 daemon 另检查日志。浏览器十轮使用无凭据的本地页面。此前的 XZ 字体页烟测和 zstd 单轮诊断保存在 `out/browser-m0/experiments/`，独立于十轮统计。
 
 ### 5. 评审记录
 
-待有 `C_code` 后登记作者自检、Claude 设计一致性评审、Gemini 独立核查及目标环境证据。目前无受测提交。
+Codex 完成作者自检与独立只读复核。对 `4b5edb6` 的复核覆盖完整根挂载、renderer 身份、UserNS 负对照、空页采样时序、上游断连与 helper 进程组回收。最终代码 `31a7fe7` 仅在此基础上调整了打包压缩参数。正式 Claude/Gemini R2 签核待完成。
 
 ### 6. 交接
 
-1. BROWSER-M0，R2，实施分支为本地 `codex/browser-m0-thin-image`。
-2. 代码基线 `174c1b6`，设计与任务卡基线 `1552817`。目标环境证据绑定的提交见 `source_commit`。
-3. 从 INDEX 进入 ADR_0002、BROWSER_SPEC §3/§7 和本卡。Q1、Q4 是本轮实际测量的决策。
-4. L3-5 已合入。接入浏览器业务前仍须在后续卡完成浏览器专项准入。
-5. 先核对 `VmConfiguration.prepare/build/validate`、`BootConfig::parse` 和 `verify.py::make_image`，以可复现镜像与单个离线 CDP 目标开始。
+1. 本地分支为 `codex/browser-m0-thin-image`。基线为 `174c1b6`，受测代码为 `31a7fe7`。
+2. arm64 镜像、真实渲染器沙盒、字体、VM 回收均可复验。amd64 提供已核对摘要的镜像，未作硬件运行声明。
+3. F3 两个指标未达标，M0 维持进行中。冷启动已有分段数据。空闲内存目前只有 VM 级 RSS。
+4. 后续性能变更须保留同一启动起点、真实只读制品封存、空页 30 s 活性检查和独立 XPC 身份关联，再以 10 台新 VM 复测。
+5. M1 的常驻 `browserd`、宿主交互与业务准入按后续任务卡实施。
