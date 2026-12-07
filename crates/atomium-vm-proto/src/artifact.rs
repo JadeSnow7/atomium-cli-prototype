@@ -1,6 +1,10 @@
 //! Stage trusted boot artifacts from one verified open file description.
 //! The staging parent belongs exclusively to the daemon for the entire VM lease.
 use crate::invalid;
+// This version selects ARM SHA instructions at runtime on Apple Silicon.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use artifact_sha2::{Digest, Sha256};
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CString, OsStr},
