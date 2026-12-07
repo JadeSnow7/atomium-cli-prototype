@@ -5,7 +5,7 @@ use crate::{
 use atomium_runtime::L3VmConfig;
 use std::{fs, path::PathBuf, sync::Arc};
 
-fn private_root() -> PathBuf {
+pub(super) fn private_root() -> PathBuf {
     let root = std::env::temp_dir().join(format!("l3-{}", uuid::Uuid::now_v7()));
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
@@ -521,13 +521,15 @@ fn physical_root() -> PathBuf {
 async fn physical_state(root: &std::path::Path) -> Arc<DaemonState> {
     let manifest = PathBuf::from(std::env::var_os("L3_MANIFEST").expect("pinned fixture manifest"));
     let state = fixture_state(root, manifest);
+    *state.l3.resource_sample.lock().unwrap() = None;
     crate::isolation::refresh(&state, None).await.unwrap();
     state
 }
 
-fn fixture_state(root: &std::path::Path, manifest: PathBuf) -> Arc<DaemonState> {
+pub(super) fn fixture_state(root: &std::path::Path, manifest: PathBuf) -> Arc<DaemonState> {
     let state = configured_state(root, manifest);
     *state.probe_outcome_injector.lock().unwrap() = Some(Default::default());
+    *state.l3.resource_sample.lock().unwrap() = Some(crate::l3::resources::HostSample::healthy());
     state
 }
 fn configured_state(root: &std::path::Path, manifest: PathBuf) -> Arc<DaemonState> {
@@ -1214,11 +1216,29 @@ fn extraction_reuses_one_of_eight_slots_and_rejects_a_second_owner() {
         slots.phase(&vm, VmPhase::Retained).unwrap();
     }
     let old = slots.get("0").unwrap();
-    let new = slots.claim_retained(&old, VmPhase::Extracting).unwrap();
+    let new = slots
+        .claim_retained(
+            &old,
+            VmPhase::Extracting,
+            Some(crate::l3::resources::HostSample::healthy()),
+        )
+        .unwrap();
     assert!(!Arc::ptr_eq(&new, &old));
     assert!(slots.full());
-    assert!(slots.claim_retained(&old, VmPhase::Extracting).is_err());
-    assert!(slots.claim_retained(&new, VmPhase::Extracting).is_err());
+    assert!(slots
+        .claim_retained(
+            &old,
+            VmPhase::Extracting,
+            Some(crate::l3::resources::HostSample::healthy())
+        )
+        .is_err());
+    assert!(slots
+        .claim_retained(
+            &new,
+            VmPhase::Extracting,
+            Some(crate::l3::resources::HostSample::healthy())
+        )
+        .is_err());
     assert!(slots.reserve("ninth".into()).is_err());
 }
 
@@ -2261,4 +2281,166 @@ async fn p0_rejects_unsupported_credentials_and_unsafe_locale_before_boot() {
     }
     drop(state);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn resource_refusals_use_the_real_run_start_entry_without_side_effects() {
+    use crate::l3::resources::HostSample;
+    let root = private_root();
+    let state = fixture_state(&root, synthetic_manifest(&root));
+    let healthy = HostSample::healthy();
+    let request = || {
+        serde_json::from_value(serde_json::json!({"profile_id":"test","program":"/bin/true"}))
+            .unwrap()
+    };
+    for (host, kind) in [
+        (
+            HostSample {
+                runs_available: (8 << 30) - 1,
+                ..healthy
+            },
+            "host_disk_capacity",
+        ),
+        (
+            HostSample {
+                broker_available: (12 << 30) - 1,
+                ..healthy
+            },
+            "host_resource_orange",
+        ),
+        (
+            HostSample {
+                pressure: 2,
+                ..healthy
+            },
+            "host_memory_pressure",
+        ),
+        (
+            HostSample {
+                pressure: 4,
+                ..healthy
+            },
+            "host_memory_pressure",
+        ),
+        (
+            HostSample {
+                pressure: 0,
+                ..healthy
+            },
+            "host_resource_unverified",
+        ),
+        (
+            HostSample {
+                total_ram_mib: 6144,
+                ..healthy
+            },
+            "vm_memory_budget",
+        ),
+        (
+            HostSample {
+                swap_used: 8 << 30,
+                ..healthy
+            },
+            "host_resource_orange",
+        ),
+    ] {
+        *state.l3.resource_sample.lock().unwrap() = Some(host);
+        let error = crate::session_engine::handle_runs_start(&state, request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, -32016);
+        assert_eq!(error.2.unwrap()["kind"], kind);
+        assert_ra1(&state);
+        assert_eq!(fs::read_dir(&state.runs_dir).unwrap().count(), 0);
+    }
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn verified_retained_disposal_works_when_host_observations_are_unavailable() {
+    let root = private_root();
+    let mut state = DaemonState::open(&root.join("state.sqlite")).unwrap();
+    let (id, dir, mut journal) = retention_journal(&state);
+    let now = crate::state::now_ms();
+    journal["phase"] = "Retained".into();
+    journal["proof"] = serde_json::json!({"generation":1,"group_empty":true,"vz_stopped":true});
+    journal["retained_at_ms"] = now.into();
+    journal["created_at_ms"] = now.into();
+    journal["credential_guard_committed"] = true.into();
+    fs::write(
+        dir.join("lease.json"),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    state.l3 =
+        crate::l3::recover_at(&state.runs_dir, &state.runs, &state.broker, false, now).unwrap();
+    assert!(state.l3.get(&id).is_some());
+    *state.l3.resource_sample.lock().unwrap() = Some(crate::l3::resources::HostSample {
+        pressure: 0,
+        total_ram_mib: 0,
+        runs_available: 0,
+        broker_available: 0,
+        swap_used: u64::MAX,
+    });
+    let state = Arc::new(state);
+    let result = crate::l3::retained_rpc(
+        &state,
+        "workspaces.retained_discard",
+        serde_json::json!({"retained_disk_id":id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["discarded"], true);
+    assert!(state.l3.get(&id).is_none());
+    assert!(!dir.exists());
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn startup_wait_reloads_profile_state_and_memory_role_before_reserving() {
+    use crate::l3::resources::HostSample;
+    for inactive in [false, true] {
+        let root = private_root();
+        let state = fixture_state(&root, synthetic_manifest(&root));
+        *state.l3.resource_sample.lock().unwrap() = Some(HostSample {
+            total_ram_mib: 7168,
+            ..HostSample::healthy()
+        });
+        let (done, waiting) = tokio::sync::watch::channel(false);
+        state.l3.startup.set(waiting).unwrap();
+        let daemon = state.clone();
+        let task = tokio::spawn(async move {
+            crate::session_engine::handle_runs_start(&daemon, synthetic_request()).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.l3.panic_notice.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!task.is_finished());
+        let mut profile = state.profiles.get("test").unwrap().unwrap();
+        if inactive {
+            profile.state = atomium_protocol::ProfileState::Disabled;
+        } else {
+            profile.agent_kind = "claude-code".into();
+        }
+        state.profiles.upsert(&profile).unwrap();
+        crate::isolation::refresh(&state, None).await.unwrap();
+        done.send_replace(true);
+        let error = task.await.unwrap().unwrap_err();
+        if inactive {
+            assert_eq!(error.0, -32002);
+        } else {
+            assert_eq!(error.0, -32016);
+            assert_eq!(error.2.unwrap()["kind"], "vm_memory_budget");
+        }
+        assert_ra1(&state);
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

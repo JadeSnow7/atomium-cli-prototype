@@ -172,7 +172,11 @@ pub(crate) async fn handle_runs_start(
             return Err(crate::isolation::panic_error());
         }
         if state.l3.full() {
-            return Err((-32016, "L3 VM or disk quota reached".into(), None));
+            return Err((
+                -32016,
+                "L3 VM or disk quota reached".into(),
+                Some(serde_json::json!({"kind":"vm_slots"})),
+            ));
         }
     }
     if let Some(cfg) = state.l3_config() {
@@ -246,6 +250,38 @@ impl From<crate::rpc::RpcErr> for StartError {
     }
 }
 
+async fn acquire_start_leases(
+    state: &DaemonState,
+    run_id: &str,
+    lease_reqs: Vec<LeaseRequest>,
+    selected_workspace: Option<&atomium_protocol::WorkspaceSnapshot>,
+) -> std::result::Result<(), crate::rpc::RpcErr> {
+    // Import and freeze use the same lock. The preflight policy must match the generation we own.
+    let _broker_guard = state.broker_lock.lock().await;
+    if let Some(selected) = selected_workspace {
+        let current = state
+            .broker
+            .get_workspace(&selected.workspace_id)
+            .map_err(|error| (error.rpc_code(), error.to_string(), None))?;
+        if current.is_none_or(|current| {
+            current.working_dir != selected.working_dir
+                || current.baseline_dir != selected.baseline_dir
+                || current.baseline_digest != selected.baseline_digest
+        }) {
+            return Err((
+                -32009,
+                "workspace changed during run preparation; retry".into(),
+                Some(serde_json::json!({"kind":"workspace_generation_changed"})),
+            ));
+        }
+    }
+    state
+        .leases
+        .acquire_all(run_id, lease_reqs, DEFAULT_LEASE_TTL_SECS)
+        .map_err(|error| (-32009, error.to_string(), None))?;
+    Ok(())
+}
+
 async fn start_after_probes(
     state: &Arc<DaemonState>,
     req: RunStartRequest,
@@ -301,17 +337,26 @@ async fn start_after_probes(
         })?;
 
     // Only Broker-imported workspaces may be mounted into a run; arbitrary host paths are rejected.
-    let brokered_workspace_dir = match &req.workspace_id {
+    let selected_workspace = match &req.workspace_id {
         Some(ws_id) => {
-            let ws = state
+            let _broker_guard = state.broker_lock.lock().await;
+            let snapshot = state
                 .broker
                 .get_workspace(ws_id)
-                .map_err(|e| (e.rpc_code(), e.to_string()))?
+                .map_err(|error| (error.rpc_code(), error.to_string()))?
                 .ok_or_else(|| (-32004, format!("workspace_id not found: {ws_id}")))?;
-            Some(PathBuf::from(ws.working_dir))
+            // Keep the selected generation available while policy preflight runs without a writer lease.
+            let generation_lease = state
+                .broker
+                .lease_workspace(&snapshot)
+                .map_err(|error| (error.rpc_code(), error.to_string()))?;
+            Some((snapshot, generation_lease))
         }
         None => None,
     };
+    let brokered_workspace_dir = selected_workspace
+        .as_ref()
+        .map(|(snapshot, _lease)| PathBuf::from(&snapshot.working_dir));
 
     let run_id = run_id.to_owned();
     let mut pending_cancel = control.cancel.subscribe();
@@ -462,14 +507,15 @@ async fn start_after_probes(
         });
     }
 
-    {
-        // Serialize acquiring writer ownership with freeze's ownership check and snapshot.
-        let _broker_guard = state.broker_lock.lock().await;
-        state
-            .leases
-            .acquire_all(&run_id, lease_reqs, DEFAULT_LEASE_TTL_SECS)
-            .map_err(|e| (-32009, e.to_string()))?;
-    }
+    acquire_start_leases(
+        state,
+        &run_id,
+        lease_reqs,
+        selected_workspace
+            .as_ref()
+            .map(|(snapshot, _lease)| snapshot),
+    )
+    .await?;
 
     if *pending_cancel.borrow() {
         let _ = state.leases.release_all(&run_id);
@@ -828,9 +874,12 @@ async fn start_after_probes(
     let sup_profile_id = profile.id.clone();
     let mut sup_record = record.clone();
     let timeout_ms = req.timeout_ms;
+    let generation_lease = selected_workspace.map(|(_snapshot, lease)| lease);
 
     tokio::spawn(async move {
         let _run_slot_permit = run_slot_permit;
+        // A system sleep can outlive the SQLite heartbeat TTL. Keep the actual generation pinned through cleanup.
+        let _workspace_generation_lease = generation_lease;
         let stdout_task = spawned.child.stdout.take().map(|out| {
             let st = sup_state.clone();
             let rid = sup_run_id.clone();
@@ -1446,6 +1495,154 @@ mod registration_tests {
         .unwrap();
         assert!(state.preflight_runs.lock().await.is_empty());
         assert!(state.pending_runs.lock().await.is_empty());
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod workspace_generation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reimport_between_preflight_selection_and_writer_lease_requires_a_clean_retry() {
+        let root = crate::state::test_socket_temp_dir("generation");
+        std::fs::create_dir_all(root.join("source")).unwrap();
+        std::fs::write(root.join("source/file"), b"first").unwrap();
+        let state = DaemonState::open(&root.join("state.sqlite")).unwrap();
+        let selected = state
+            .broker
+            .import_and_record(&root.join("source"), None, None)
+            .unwrap();
+        let generation_lease = {
+            let _broker_guard = state.broker_lock.lock().await;
+            state.broker.lease_workspace(&selected).unwrap()
+        };
+        std::fs::write(root.join("source/file"), b"replacement").unwrap();
+        let import = || {
+            serde_json::from_value(serde_json::json!({
+                "source_dir":root.join("source"), "workspace_id":selected.workspace_id,
+            }))
+            .unwrap()
+        };
+        let replacement = crate::rpc::workspaces::handle_workspaces_import(&state, import())
+            .await
+            .unwrap();
+        assert_ne!(selected.working_dir, replacement.working_dir);
+        assert!(std::path::Path::new(&selected.working_dir).is_dir());
+        let leases = || {
+            vec![
+                LeaseRequest {
+                    resource_key: "profile:generation-test:cred".into(),
+                    mode: LeaseMode::Shared,
+                },
+                LeaseRequest {
+                    resource_key: format!("workspace:{}", selected.workspace_id),
+                    mode: LeaseMode::Exclusive,
+                },
+            ]
+        };
+        let error = acquire_start_leases(&state, "stale-run", leases(), Some(&selected))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, -32009);
+        assert_eq!(error.2.unwrap()["kind"], "workspace_generation_changed");
+        assert!(state.leases.list_active_leases().unwrap().is_empty());
+        assert!(state.runs.list().unwrap().is_empty());
+        assert!(state.preflight_runs.lock().await.is_empty());
+        assert!(state.pending_runs.lock().await.is_empty());
+        assert_eq!(std::fs::read_dir(&state.runs_dir).unwrap().count(), 0);
+
+        acquire_start_leases(&state, "current-run", leases(), Some(&replacement))
+            .await
+            .unwrap();
+        assert_eq!(state.leases.list_active_leases().unwrap().len(), 2);
+        assert_eq!(
+            crate::rpc::workspaces::handle_workspaces_import(&state, import())
+                .await
+                .unwrap_err()
+                .0,
+            -32009
+        );
+        state.leases.release_all("current-run").unwrap();
+        drop(generation_lease);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod active_generation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn running_supervisor_pins_its_generation_after_sqlite_lease_expiry() {
+        let root = crate::state::test_socket_temp_dir("active-generation");
+        std::fs::create_dir(&root).unwrap();
+        let fixture =
+            crate::l3_tests::fixture_state(&root, crate::l3_tests::synthetic_manifest(&root));
+        let state = Arc::new(
+            Arc::try_unwrap(fixture)
+                .ok()
+                .unwrap()
+                .with_unsandboxed_dev_mode(true),
+        );
+        let source = root.join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("file"), b"first").unwrap();
+        let workspace = state.broker.import_and_record(&source, None, None).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "profile_id":"test", "program":"/bin/sleep", "args":["30"],
+            "workspace_id":workspace.workspace_id, "timeout_ms":10000,
+        }))
+        .unwrap();
+        let run = handle_runs_start(&state, request).await.unwrap();
+        assert!(state.active_runs.lock().await.contains_key(&run.run_id));
+        let connection =
+            atomium_core::sqlite_security::SecureSqliteConnection::open(root.join("state.sqlite"))
+                .unwrap();
+        connection
+            .execute(
+                "UPDATE resource_leases SET expires_at = 0 WHERE run_id = ?1",
+                [&run.run_id],
+            )
+            .unwrap();
+        drop(connection);
+        std::fs::write(source.join("file"), b"replacement").unwrap();
+        let replacement = crate::rpc::workspaces::handle_workspaces_import(
+            &state,
+            serde_json::from_value(serde_json::json!({
+                "source_dir":source, "workspace_id":workspace.workspace_id,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        state.broker.collect_storage().unwrap();
+        assert_ne!(workspace.working_dir, replacement.working_dir);
+        assert_eq!(
+            std::fs::read(std::path::Path::new(&workspace.working_dir).join("file")).unwrap(),
+            b"first"
+        );
+        let terminal = handle_runs_cancel(
+            &state,
+            RunCancelRequest {
+                run_id: run.run_id,
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(terminal.cleanup_verified);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while std::path::Path::new(&workspace.working_dir).exists() {
+                state.broker.collect_storage().unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(std::path::Path::new(&replacement.working_dir).is_dir());
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
     }

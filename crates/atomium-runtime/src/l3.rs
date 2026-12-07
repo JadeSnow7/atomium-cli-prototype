@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use atomium_vm_proto::{
     artifact::{verify_opened_artifact, verify_while_active, SealedArtifact},
-    DiskAttachmentSpec, DiskRole, ImageSpec, VmMode, VmSpec,
+    DiskAttachmentSpec, DiskRole, ImageSpec, VmMode, VmRole, VmSpec,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -115,14 +115,40 @@ impl L3VmConfig {
         }
     }
 
+    pub fn artifact_disk_budget(&self) -> Result<u64> {
+        let (manifest, _) = self.read()?;
+        let root = self.manifest.parent().expect("validated manifest parent");
+        let mut bytes = 0u64;
+        for name in ["atomium-vm-host", "Image", "initrd.gz"]
+            .into_iter()
+            .chain(manifest.tools.as_ref().map(|_| "tools.img"))
+        {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(root.join(name))?;
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file() && meta.nlink() == 1 && meta.len() <= 1 << 30,
+                "invalid artifact size"
+            );
+            bytes = bytes
+                .checked_add(meta.len())
+                .context("artifact size overflow")?;
+        }
+        // The helper seals kernel/initrd/tools into its own immutable cache too.
+        Ok(bytes.saturating_mul(2))
+    }
+
     pub fn prepare(
         &self,
         private: &Path,
         generation: u64,
         expected_manifest: &str,
+        role: VmRole,
         active: impl Fn() -> io::Result<()>,
     ) -> Result<L3Media> {
-        self.prepare_media(private, generation, expected_manifest, None, active)
+        self.prepare_media(private, generation, expected_manifest, role, None, active)
     }
 
     pub fn prepare_extract(
@@ -137,6 +163,7 @@ impl L3VmConfig {
             private,
             generation,
             expected_manifest,
+            VmRole::Extract,
             Some(original_disk_generation),
             active,
         )
@@ -147,6 +174,7 @@ impl L3VmConfig {
         private: &Path,
         generation: u64,
         expected_manifest: &str,
+        role: VmRole,
         retained: Option<u64>,
         active: impl Fn() -> io::Result<()>,
     ) -> Result<L3Media> {
@@ -154,6 +182,21 @@ impl L3VmConfig {
         let (manifest, identity) = self.read()?;
         ensure!(identity == expected_manifest, "manifest changed");
         let parent = self.manifest.parent().expect("validated manifest parent");
+        ensure!(
+            (role == VmRole::Extract) == retained.is_some(),
+            "invalid VM role"
+        );
+        // Reserve the full copy cost even when APFS can clone: cross-volume sealing remains supported.
+        check_workspace_capacity(
+            private,
+            (8 << 30)
+                + self.artifact_disk_budget()?
+                + if retained.is_some() {
+                    0
+                } else {
+                    (1 << 30) + (32 << 20)
+                },
+        )?;
         let mut pins = Vec::new();
         let mut seal = |name: &str, hash: &str| -> Result<ImageSpec> {
             let mut image =
@@ -236,6 +279,7 @@ impl L3VmConfig {
                 helper,
                 pins,
                 spec: VmSpec {
+                    role,
                     mode: VmMode::ReadOnlyExtract,
                     generation,
                     kernel,
@@ -291,6 +335,7 @@ impl L3VmConfig {
         Ok(L3Media {
             helper,
             spec: VmSpec {
+                role,
                 mode: VmMode::Run,
                 generation,
                 kernel,
@@ -302,6 +347,15 @@ impl L3VmConfig {
     }
 }
 
+#[derive(Debug)]
+pub struct InsufficientWorkspaceCapacity;
+impl std::fmt::Display for InsufficientWorkspaceCapacity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("insufficient workspace disk capacity")
+    }
+}
+impl std::error::Error for InsufficientWorkspaceCapacity {}
+
 pub fn check_workspace_capacity(root: &Path, required: u64) -> Result<()> {
     let mut usage = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     use std::os::fd::AsRawFd;
@@ -310,10 +364,9 @@ pub fn check_workspace_capacity(root: &Path, required: u64) -> Result<()> {
         return Err(io::Error::last_os_error().into());
     }
     let usage = unsafe { usage.assume_init() };
-    ensure!(
-        u128::from(usage.f_bavail) * u128::from(usage.f_frsize) >= u128::from(required),
-        "insufficient workspace disk capacity"
-    );
+    if u128::from(usage.f_bavail) * u128::from(usage.f_frsize) < u128::from(required) {
+        return Err(InsufficientWorkspaceCapacity.into());
+    }
     Ok(())
 }
 

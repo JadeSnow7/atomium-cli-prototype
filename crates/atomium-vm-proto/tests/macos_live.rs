@@ -270,6 +270,7 @@ fn production_boot_handoff_freeze_and_rescue() -> io::Result<()> {
         .open(&disk)?
         .set_len(64 << 20)?;
     let mut spec = VmSpec {
+        role: atomium_vm_proto::VmRole::Probe,
         mode: VmMode::Run,
         generation: DISK_GEN,
         kernel,
@@ -418,6 +419,7 @@ fn production_boot_handoff_freeze_and_rescue() -> io::Result<()> {
     assert_eq!(prior, digest(&disk)?);
     spec.generation += 1;
     spec.mode = VmMode::ReadOnlyExtract;
+    spec.role = atomium_vm_proto::VmRole::Extract;
     spec.disks[0].read_only = true;
     spec.disks[0].initialize = false;
     let mut host = Host::spawn(spec.generation)?;

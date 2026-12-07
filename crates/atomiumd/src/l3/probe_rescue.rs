@@ -56,10 +56,19 @@ impl Fixture {
         fs::create_dir(&source)?;
         fs::write(source.join("marker"), b"baseline")?;
         let ws = state.broker.import_and_record(&source, None, None)?;
+        let host = resources::sample(owner)?;
+        let reservation = resources::Reservation::new(
+            atomium_vm_proto::VmRole::Probe,
+            cfg.artifact_disk_budget()?,
+        );
         let mut vm = {
             let _gate = owner.spawn_gate.blocking_lock();
             ensure!(!owner.panic_latched.load(Ordering::SeqCst), "owner latched");
-            let vm = owner.l3.reserve(format!("l3-{}", uuid::Uuid::now_v7()))?;
+            let vm = owner.l3.reserve_resources(
+                format!("l3-{}", uuid::Uuid::now_v7()),
+                reservation,
+                host,
+            )?;
             vm.inner.lock().unwrap().probe_media = true;
             owner.l3.phase(&vm, VmPhase::Probing)?;
             state
@@ -102,12 +111,15 @@ impl Fixture {
             state.runs.upsert(&record)?;
             *stage = "retained lease and read-only extraction";
             {
+                let host = resources::sample(owner)?;
                 let _gate = owner.spawn_gate.blocking_lock();
                 ensure!(
                     !owner.panic_latched.load(Ordering::SeqCst) && !panic.has_changed()?,
                     "probe cancelled"
                 );
-                let next = owner.l3.claim_retained(&vm, VmPhase::Extracting)?;
+                let next = owner
+                    .l3
+                    .claim_retained(&vm, VmPhase::Extracting, Some(host))?;
                 next.inner.lock().unwrap().probe_media = true;
                 state
                     .l3
@@ -118,7 +130,10 @@ impl Fixture {
                 vm = next;
             }
             ensure!(
-                state.l3.claim_retained(&vm, VmPhase::Extracting).is_err(),
+                state
+                    .l3
+                    .claim_retained(&vm, VmPhase::Extracting, Some(host))
+                    .is_err(),
                 "second lease accepted"
             );
             let disk = dir.join("workspace.ext4");

@@ -10,6 +10,7 @@ pub(crate) use probe_lifecycle::{measure_lifecycle, measure_pair};
 pub(crate) use probe_rescue::measure_rescue;
 mod probe_services;
 mod probes;
+pub(crate) mod resources;
 mod retained;
 mod workspace;
 #[cfg(all(test, target_os = "macos"))]
@@ -73,6 +74,8 @@ impl Termination {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Journal {
+    #[serde(default)]
+    reservation: Option<resources::Reservation>,
     #[serde(default)]
     probe_media: bool,
     #[serde(default)]
@@ -153,6 +156,7 @@ struct Inner {
     )>,
 }
 pub(crate) struct SandboxInstance {
+    reservation: resources::Reservation,
     id: String,
     generation: u64,
     inner: Mutex<Inner>,
@@ -162,8 +166,14 @@ pub(crate) struct SandboxInstance {
     pub(super) done: watch::Sender<Option<bool>>,
 }
 impl SandboxInstance {
-    fn new(id: String, generation: u64, phase: VmPhase) -> Self {
+    fn new(
+        id: String,
+        generation: u64,
+        phase: VmPhase,
+        reservation: resources::Reservation,
+    ) -> Self {
         Self {
+            reservation,
             id,
             generation,
             inner: Mutex::new(Inner {
@@ -331,6 +341,9 @@ pub(crate) struct Lifecycle {
     #[cfg(all(test, target_os = "macos"))]
     pub(super) hooks: Hooks,
     entries: Mutex<HashMap<String, Arc<SandboxInstance>>>,
+    #[cfg(test)]
+    pub(crate) resource_sample: Mutex<Option<resources::HostSample>>,
+    resource_gc_running: std::sync::atomic::AtomicBool,
 }
 impl Lifecycle {
     fn retention_now(&self) -> i64 {
@@ -353,17 +366,45 @@ impl Lifecycle {
                     .values()
                     .any(|vm| vm.inner.lock().unwrap().phase == VmPhase::Probing))
     }
+    #[cfg(test)]
     pub(crate) fn reserve(&self, id: String) -> Result<Arc<SandboxInstance>> {
+        self.reserve_resources(
+            id,
+            resources::Reservation::new(atomium_vm_proto::VmRole::Standard, 0),
+            resources::HostSample::healthy(),
+        )
+        .map_err(Into::into)
+    }
+    fn check_resources(
+        &self,
+        host: resources::HostSample,
+        reservation: resources::Reservation,
+        count: usize,
+    ) -> Result<(), resources::Refusal> {
+        let entries = self.entries.lock().unwrap();
+        let waiting_for_startup = reservation.role.is_business()
+            && self.startup.get().is_some_and(|round| !*round.borrow());
+        let mut ledger = resources::ResourceLedger::observe(&entries, waiting_for_startup);
+        for _ in 0..count {
+            ledger.admit(host, reservation, false)?;
+            ledger.add(reservation);
+        }
+        Ok(())
+    }
+    fn reserve_resources(
+        &self,
+        id: String,
+        reservation: resources::Reservation,
+        host: resources::HostSample,
+    ) -> Result<Arc<SandboxInstance>, resources::Refusal> {
         let mut entries = self.entries.lock().unwrap();
-        ensure!(
-            entries.len() < MAX_L3_VMS,
-            "VM or retained disk limit reached"
-        );
-        ensure!(!entries.contains_key(&id), "duplicate VM identity");
+        resources::ResourceLedger::observe(&entries, false).admit(host, reservation, false)?;
+        assert!(!entries.contains_key(&id), "duplicate VM identity");
         let vm = Arc::new(SandboxInstance::new(
             id.clone(),
             rand::random::<u64>() % i64::MAX as u64 + 1,
             VmPhase::Preparing,
+            reservation,
         ));
         entries.insert(id, vm.clone());
         Ok(vm)
@@ -372,6 +413,7 @@ impl Lifecycle {
         &self,
         old: &Arc<SandboxInstance>,
         phase: VmPhase,
+        host: Option<resources::HostSample>,
     ) -> Result<Arc<SandboxInstance>> {
         let mut entries = self.entries.lock().unwrap();
         ensure!(
@@ -383,7 +425,26 @@ impl Lifecycle {
             .generation
             .checked_add(1)
             .context("generation exhausted")?;
-        let vm = Arc::new(SandboxInstance::new(old.id.clone(), generation, phase));
+        let reservation = if phase == VmPhase::Extracting {
+            let reservation = resources::Reservation {
+                role: atomium_vm_proto::VmRole::Extract,
+                ..old.reservation
+            };
+            resources::ResourceLedger::observe(&entries, false).admit(
+                host.context("missing extraction resource observation")?,
+                reservation,
+                true,
+            )?;
+            reservation
+        } else {
+            old.reservation
+        };
+        let vm = Arc::new(SandboxInstance::new(
+            old.id.clone(),
+            generation,
+            phase,
+            reservation,
+        ));
         entries.insert(old.id.clone(), vm.clone());
         Ok(vm)
     }
@@ -662,6 +723,7 @@ pub(crate) fn recover_at(
                 id.clone(),
                 j.last_generation.unwrap_or(j.generation),
                 j.phase,
+                j.reservation.unwrap_or_else(resources::Reservation::legacy),
             ));
             vm.inner.lock().unwrap().probe_media = j.probe_media;
             vm.done.send_replace(Some(verified));
@@ -691,6 +753,7 @@ pub(crate) fn recover_at(
                 id.clone(),
                 0,
                 VmPhase::CleanupUnverified,
+                resources::Reservation::legacy(),
             ));
             vm.done.send_replace(Some(false));
             registry.entries.lock().unwrap().insert(id, vm);
@@ -731,6 +794,28 @@ pub(crate) async fn launch(
             None,
         )
     })?;
+    let early_profile = state
+        .profiles
+        .get(&req.profile_id)
+        .map_err(|_| unavailable())?;
+    if let Some(profile) = early_profile
+        .as_ref()
+        .filter(|profile| profile.state == atomium_protocol::ProfileState::Active)
+    {
+        let reservation = resources::Reservation::new(
+            resources::business_role(profile),
+            cfg.artifact_disk_budget().map_err(|_| unavailable())?,
+        );
+        let host = resources::sample_async(state).await?;
+        if host.yellow() {
+            resources::start_yellow_gc(state);
+        }
+        let _gate = state.spawn_gate.lock().await;
+        state
+            .l3
+            .check_resources(host, reservation, 1)
+            .map_err(resources::Refusal::rpc)?;
+    }
     // Wait outside the registry so startup measurements can reserve their own slots.
     let mut panic = state.l3.panic_notice.subscribe();
     let manifest = tokio::select! {
@@ -738,6 +823,20 @@ pub(crate) async fn launch(
         _ = panic.changed() => return Err(crate::isolation::panic_error()),
         result = crate::isolation::admitted_manifest(state) => result?,
     };
+    // Startup probes may outlive a profile recapture or edit. Reserve against the current identity.
+    let profile = state
+        .profiles
+        .get(&req.profile_id)
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| (-32004, "profile not found".into(), None))?;
+    if profile.state != atomium_protocol::ProfileState::Active {
+        return Err((-32002, "inactive profile".into(), None));
+    }
+    let host = resources::sample_async(state).await?;
+    let reservation = resources::Reservation::new(
+        resources::business_role(&profile),
+        cfg.artifact_disk_budget().map_err(|_| unavailable())?,
+    );
     let vm = {
         let _gate = state.spawn_gate.lock().await;
         if state.panic_latched.load(Ordering::SeqCst)
@@ -747,22 +846,14 @@ pub(crate) async fn launch(
         }
         state
             .l3
-            .reserve(format!("l3-{}", uuid::Uuid::now_v7()))
-            .map_err(|_| (-32016, "L3 VM or disk quota reached".into(), None))?
+            .reserve_resources(format!("l3-{}", uuid::Uuid::now_v7()), reservation, host)
+            .map_err(resources::Refusal::rpc)?
     };
     let mut preparing = PreparationSlot {
         state,
         vm: &vm,
         handed_off: false,
     };
-    let profile = state
-        .profiles
-        .get(&req.profile_id)
-        .map_err(|_| unavailable())?
-        .ok_or_else(|| (-32004, "profile not found".into(), None))?;
-    if profile.state != atomium_protocol::ProfileState::Active {
-        return Err((-32002, "inactive profile".into(), None));
-    }
     let session = format!("ses-{}", uuid::Uuid::now_v7());
     let credentials = Credentials::prepare(state, &vm, session.clone(), &profile, &mut req)?;
     atomium_vm_proto::validate_exec_parts(&req.program, &req.args, &req.env).map_err(|_| {
@@ -773,7 +864,7 @@ pub(crate) async fn launch(
         )
     })?;
     let workspace = match &req.workspace_id {
-        Some(id) => Some(workspace::Writer::acquire(state, &vm, id).await?),
+        Some(id) => Some(workspace::Writer::reserve(state, &vm, id).await?),
         None => None,
     };
     let at = now_ms();
@@ -825,6 +916,7 @@ pub(crate) async fn launch(
     match rx.await {
         Ok(Ok(record)) => Ok(record),
         _ if state.panic_latched.load(Ordering::SeqCst) => Err(crate::isolation::panic_error()),
+        Ok(Err(error)) => Err(error),
         _ => Err(unavailable()),
     }
 }
@@ -835,7 +927,7 @@ struct Run {
     workspace: Option<workspace::Writer>,
     request: RunStartRequest,
     record: RunRecord,
-    started: Option<oneshot::Sender<Result<RunRecord>>>,
+    started: Option<oneshot::Sender<Result<RunRecord, RpcErr>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -857,12 +949,24 @@ pub(crate) async fn measure(
     manifest: String,
     kind: ProbeKind,
 ) -> Result<(), &'static str> {
+    let host = resources::sample_async(state)
+        .await
+        .map_err(|_| "probe host resources unavailable")?;
+    let reservation = resources::Reservation::new(
+        atomium_vm_proto::VmRole::Probe,
+        cfg.artifact_disk_budget()
+            .map_err(|_| "probe artifacts unavailable")?,
+    );
     let vm = {
         let _gate = state.spawn_gate.lock().await;
         if state.panic_latched.load(Ordering::SeqCst) {
             return Err("probe reservation refused");
         }
-        let Ok(vm) = state.l3.reserve(format!("l3-{}", uuid::Uuid::now_v7())) else {
+        let Ok(vm) =
+            state
+                .l3
+                .reserve_resources(format!("l3-{}", uuid::Uuid::now_v7()), reservation, host)
+        else {
             return Err("probe reservation refused");
         };
         state.l3.phase(&vm, VmPhase::Probing).expect("new probe");
@@ -984,6 +1088,7 @@ fn supervise(
             .map(|w| w.snapshot.clone())
     });
     let mut journal = Journal {
+        reservation: Some(vm.reservation),
         probe_media: run.is_none(),
         created_at_ms: Some(now_ms()),
         credential_guard_committed: Some(false),
@@ -1012,22 +1117,12 @@ fn supervise(
     let mut stage = "media preparation";
     let work = (|| -> Result<i32> {
         vm.admit(|| ())?;
+        resources::recheck(&state, &vm)?;
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         owned = true;
         journal.write(&dir)?;
-        let ids: Vec<_> = state.l3.entries.lock().unwrap().keys().cloned().collect();
-        let mut required = 0;
-        for id in ids {
-            let disk = state.runs_dir.join(id).join("workspace.ext4");
-            let used = match fs::symlink_metadata(disk) {
-                Ok(m) if m.is_file() => m.blocks().saturating_mul(512),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-                _ => anyhow::bail!("disk quota unverifiable"),
-            };
-            required += (1u64 << 30).saturating_sub(used);
-        }
-        atomium_runtime::l3::check_workspace_capacity(&dir, required)?;
-        let media = cfg.prepare(&dir, vm.generation, &manifest, || {
+        resources::recheck(&state, &vm)?;
+        let media = cfg.prepare(&dir, vm.generation, &manifest, vm.reservation.role, || {
             if vm.revoked() {
                 return Err(std::io::Error::other("VM generation revoked"));
             }
@@ -1045,6 +1140,14 @@ fn supervise(
         let disk = fs::symlink_metadata(dir.join("workspace.ext4"))?;
         journal.disk = Some((disk.dev(), disk.ino(), disk.len()));
         journal.write(&dir)?;
+        if let Some(writer) = run.as_ref().and_then(|run| run.workspace.as_ref()) {
+            state.broker.bind_vm_workspace(
+                &writer.snapshot,
+                &vm.id,
+                &workspace::fingerprints(&state, &vm.id),
+            )?;
+            vm.inner.lock().unwrap().workspace_id = Some(writer.snapshot.workspace_id.clone());
+        }
         let (helper, mut spec) = media.transfer_to_lease();
         if probe == Some(ProbeKind::Files) {
             probes::prepare_tools(&mut spec, &dir)?;
@@ -1130,7 +1233,10 @@ fn supervise(
         if rescue_source {
             stage = "live synthetic workspace write before stop";
             ensure!(
-                state.l3.claim_retained(&vm, VmPhase::Extracting).is_err(),
+                state
+                    .l3
+                    .claim_retained(&vm, VmPhase::Extracting, Some(resources::sample(&state)?))
+                    .is_err(),
                 "running disk claim accepted"
             );
             let receipt = host.guest(
@@ -1346,6 +1452,19 @@ fn supervise(
         proof.group_empty && !state.l3.hooks.missing_group.load(Ordering::SeqCst),
         proof.vz_stopped && !state.l3.hooks.missing_vz.load(Ordering::SeqCst),
     );
+    let resource_refusal = work
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<resources::Refusal>())
+        .map(|error| error.0)
+        .or_else(|| {
+            work.as_ref()
+                .err()
+                .and_then(|error| {
+                    error.downcast_ref::<atomium_runtime::l3::InsufficientWorkspaceCapacity>()
+                })
+                .map(|_| "host_disk_capacity")
+        });
     let mut work = work;
     if let Some(prepared) = candidate.filter(|_| proof.verified(vm.generation)) {
         if workspace::publish(&state, &vm, prepared, false).is_err() {
@@ -1450,7 +1569,10 @@ fn supervise(
     let starter = run.and_then(|r| r.started);
     vm.done.send_replace(Some(verified && terminal_ok));
     if let Some(tx) = starter {
-        let _ = tx.send(Err(anyhow::anyhow!("VM preparation refused")));
+        let _ =
+            tx.send(Err(resource_refusal.map_or_else(unavailable, |kind| {
+                resources::Refusal(kind).rpc()
+            })));
     }
     if passed {
         Ok(())

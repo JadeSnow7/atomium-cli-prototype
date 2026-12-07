@@ -60,6 +60,30 @@ impl Dir {
         Self::open_root(path, false)
     }
 
+    /// Walk physical parents from the pinned directory, including the starting inode.
+    pub fn has_ancestor(&self, ancestor: Id) -> R<bool> {
+        let mut dir = self.0.try_clone()?;
+        let mut current = id(&dir)?;
+        loop {
+            if current == ancestor {
+                return Ok(true);
+            }
+            let raw = cvt(unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    c"..".as_ptr(),
+                    FLAGS | libc::O_RDONLY | libc::O_DIRECTORY,
+                )
+            })?;
+            dir = unsafe { File::from_raw_fd(raw) };
+            let parent = id(&dir)?;
+            if parent == current {
+                return Ok(false);
+            }
+            current = parent;
+        }
+    }
+
     pub fn workspace(path: &Path) -> R<Self> {
         Self::root(path).map_err(|error| match error {
             BrokerError::Io(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -362,6 +386,14 @@ pub(super) fn bounded_read(mut reader: impl Read, limit: u64) -> R<Vec<u8>> {
         }
         data.extend_from_slice(&buffer[..n]);
     }
+}
+
+pub(super) fn stat_id(stat: &libc::stat) -> Id {
+    #[cfg(target_os = "macos")]
+    let dev = stat.st_dev as u64;
+    #[cfg(target_os = "linux")]
+    let dev = stat.st_dev;
+    Id(dev, stat.st_ino)
 }
 
 pub(super) fn same_stat(stat: &libc::stat, f: &File) -> R<bool> {
