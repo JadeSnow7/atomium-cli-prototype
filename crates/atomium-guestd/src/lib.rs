@@ -15,6 +15,7 @@ pub struct BootConfig {
     pub generation: u64,
     pub disk_generation: u64,
     pub initialize: bool,
+    pub browser_m0: Option<u8>,
 }
 impl BootConfig {
     pub fn parse(command_line: &str) -> io::Result<Self> {
@@ -30,7 +31,21 @@ impl BootConfig {
             }
             Ok(result)
         };
+        let browser_m0 = command_line
+            .split_whitespace()
+            .filter_map(|s| s.strip_prefix("atomium.browser_m0="))
+            .collect::<Vec<_>>();
+        let browser_m0 = match browser_m0.as_slice() {
+            [] => None,
+            [index]
+                if matches!(*index, "1" | "2" | "3" | "4") && value("atomium.mode=")? == "run" =>
+            {
+                Some(index.parse().map_err(io::Error::other)?)
+            }
+            _ => return Err(io::Error::other("invalid browser fixture attachment")),
+        };
         Ok(Self {
+            browser_m0,
             mode: match value("atomium.mode=")? {
                 "run" => VmMode::Run,
                 "read_only_extract" => VmMode::ReadOnlyExtract,
@@ -176,6 +191,30 @@ mod tests {
         assert!(!device_is_zero(&mut Cursor::new(vec![0, 1])).unwrap());
         assert!(!device_is_zero(&mut Cursor::new(vec![])).unwrap());
     }
+    #[test]
+    fn browser_fixture_rejects_extract_and_ambiguous_attachments() {
+        let base =
+            "atomium.mode=run atomium.generation=7 atomium.disk_generation=7 atomium.initialize=0";
+        assert_eq!(
+            BootConfig::parse(&format!("{base} atomium.browser_m0=1"))
+                .unwrap()
+                .browser_m0,
+            Some(1)
+        );
+        for suffix in [
+            "atomium.browser_m0=0",
+            "atomium.browser_m0=5",
+            "atomium.browser_m0=1 atomium.browser_m0=2",
+        ] {
+            assert!(BootConfig::parse(&format!("{base} {suffix}")).is_err());
+        }
+        assert!(BootConfig::parse(&format!(
+            "{} atomium.browser_m0=1",
+            base.replace("mode=run", "mode=read_only_extract")
+        ))
+        .is_err());
+    }
+
     #[test]
     fn rejects_ambiguous_boot_fields() {
         assert!(BootConfig::parse("atomium.mode=run atomium.mode=run").is_err());

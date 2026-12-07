@@ -5,6 +5,7 @@ use atomium_vm_proto::VmRole;
 use std::os::fd::AsRawFd;
 pub(super) const GIB: u64 = 1 << 30;
 const SAFETY_BYTES: u64 = 8 * GIB;
+const MAX_BROWSER_VMS: usize = 2;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(super) struct Reservation {
     pub role: VmRole,
@@ -78,6 +79,7 @@ pub(super) struct ResourceLedger {
     disk_bytes: u64,
     extracting: bool,
     heavy_active: bool,
+    browser_active: usize,
 }
 impl ResourceLedger {
     pub fn add(&mut self, reservation: Reservation) {
@@ -88,6 +90,9 @@ impl ResourceLedger {
             self.business_mib += reservation.role.memory_mib();
         }
         self.heavy_active |= reservation.role == VmRole::Heavy;
+        if reservation.role.is_browser() {
+            self.browser_active += 1;
+        }
         self.extracting |= reservation.role == VmRole::Extract;
     }
     pub fn observe(
@@ -111,6 +116,9 @@ impl ResourceLedger {
                 if vm.reservation.role.is_business() {
                     ledger.business_mib += memory;
                     ledger.heavy_active |= vm.reservation.role == VmRole::Heavy;
+                    if vm.reservation.role.is_browser() {
+                        ledger.browser_active += 1;
+                    }
                 }
             }
             ledger.extracting |= phase == VmPhase::Extracting;
@@ -153,6 +161,15 @@ impl ResourceLedger {
             && (host.available() < 20 * GIB || host.swap_used >= 6 * GIB)
         {
             return Err(Refusal("heavy_session_yellow"));
+        }
+        if role.is_browser() && self.browser_active >= MAX_BROWSER_VMS {
+            return Err(Refusal("browser_vm_slots"));
+        }
+        if role.is_browser()
+            && self.browser_active >= 1
+            && (host.available() < 20 * GIB || host.swap_used >= 6 * GIB)
+        {
+            return Err(Refusal("browser_session_yellow"));
         }
         let cap = host.memory_cap();
         let role_cap = if extraction {
@@ -391,7 +408,12 @@ mod tests {
                 ..healthy
             },
         ] {
-            for role in [VmRole::Standard, VmRole::Heavy, VmRole::Probe] {
+            for role in [
+                VmRole::Standard,
+                VmRole::Heavy,
+                VmRole::BrowserThin,
+                VmRole::Probe,
+            ] {
                 assert!(ledger
                     .admit(host, Reservation::new(role, 0), false)
                     .is_err());
@@ -529,6 +551,102 @@ mod tests {
         let quarantined = ResourceLedger::observe(&lifecycle.entries.lock().unwrap(), false);
         assert_eq!(quarantined.memory_mib, 256);
         assert_eq!(quarantined.disk_bytes, reservation.disk_bytes);
+    }
+
+    #[test]
+    fn browser_thin_ledger_enforces_soft_cap_yellow_throttle_shared_slots_and_rescue_reserve() {
+        let healthy = HostSample::healthy();
+        let browser = Reservation::new(VmRole::BrowserThin, 256 << 20);
+        let heavy = Reservation::new(VmRole::Heavy, 0);
+        let standard = Reservation::new(VmRole::Standard, 0);
+
+        // Two BrowserThin VMs (4096 MiB) fit with one Heavy (1536 MiB) and one Standard (512 MiB) = 6144 MiB.
+        let mut ledger = ResourceLedger::default();
+        ledger.admit(healthy, browser, false).unwrap();
+        ledger.add(browser);
+        ledger.admit(healthy, browser, false).unwrap();
+        ledger.add(browser);
+        // Third BrowserThin hits the default 2-browser soft cap even while business memory would allow 6144 MiB.
+        assert_eq!(
+            ledger.admit(healthy, browser, false).unwrap_err().0,
+            "browser_vm_slots"
+        );
+        ledger.admit(healthy, heavy, false).unwrap();
+        ledger.add(heavy);
+        ledger.admit(healthy, standard, false).unwrap();
+        ledger.add(standard);
+        assert_eq!(ledger.business_mib, 6144);
+        assert_eq!(
+            ledger.admit(healthy, standard, false).unwrap_err().0,
+            "vm_memory_budget"
+        );
+        // Extraction remains admissible using the reserved 256 MiB rescue budget even under critical pressure.
+        ledger
+            .admit(
+                HostSample {
+                    pressure: 4,
+                    ..healthy
+                },
+                Reservation::new(VmRole::Extract, 0),
+                true,
+            )
+            .unwrap();
+
+        // Yellow watermark caps BrowserThin to one active VM.
+        let mut yellow_ledger = ResourceLedger::default();
+        let yellow = HostSample {
+            swap_used: 6 * GIB,
+            ..healthy
+        };
+        yellow_ledger.admit(yellow, browser, false).unwrap();
+        yellow_ledger.add(browser);
+        assert_eq!(
+            yellow_ledger.admit(yellow, browser, false).unwrap_err().0,
+            "browser_session_yellow"
+        );
+
+        // BrowserThin shares the global 8-slot hard limit and releases memory + browser cap when Retained.
+        let lifecycle = Lifecycle::default();
+        let mut active = Vec::new();
+        for i in 0..2 {
+            active.push(
+                lifecycle
+                    .reserve_resources(format!("browser-{i}"), browser, healthy)
+                    .unwrap(),
+            );
+        }
+        for i in 0..4 {
+            active.push(
+                lifecycle
+                    .reserve_resources(format!("std-{i}"), standard, healthy)
+                    .unwrap(),
+            );
+        }
+        for i in 0..2 {
+            let vm = lifecycle
+                .reserve_resources(
+                    format!("retained-{i}"),
+                    Reservation::new(VmRole::Probe, 0),
+                    healthy,
+                )
+                .unwrap();
+            vm.inner.lock().unwrap().phase = VmPhase::Retained;
+            active.push(vm);
+        }
+        assert_eq!(
+            lifecycle
+                .reserve_resources("ninth".into(), Reservation::new(VmRole::Probe, 0), healthy)
+                .err()
+                .unwrap()
+                .0,
+            "vm_slots"
+        );
+        // Marking one BrowserThin Retained frees its 2048 MiB and browser_active slot, keeping its disk & VM slot.
+        active[0].inner.lock().unwrap().phase = VmPhase::Retained;
+        let observed = ResourceLedger::observe(&lifecycle.entries.lock().unwrap(), false);
+        assert_eq!(observed.slots, 8);
+        assert_eq!(observed.browser_active, 1);
+        assert_eq!(observed.memory_mib, 2048 + 4 * 512);
     }
 }
 
