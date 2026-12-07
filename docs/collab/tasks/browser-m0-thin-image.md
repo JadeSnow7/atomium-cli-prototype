@@ -3,7 +3,7 @@ schema_version: "0.2.1"
 id: BROWSER-M0
 risk: R2
 assignee: Codex/browser-m0
-work_state: ready
+work_state: in_progress
 branch: codex/browser-m0-thin-image
 base_commit: "174c1b6b58b9ff45dd3c0dd267bc152566540cc3"
 source_commit: null
@@ -74,8 +74,8 @@ updated_at: "2026-12-07T00:14:00+08:00"
 
 ### 6. 交接
 
-1. BROWSER-M0，R2，ready。计划分支 `codex/browser-m0-thin-image`，签发时尚未创建。
-2. 代码基线 `174c1b6`，`source_commit: null`。签发的设计文件在当前工作树，切换工作树前确认可读。
+1. BROWSER-M0，R2，实施分支为本地 `codex/browser-m0-thin-image`。
+2. 代码基线 `174c1b6`，设计与任务卡基线 `1552817`。目标环境证据绑定的提交见 `source_commit`。
 3. 从 INDEX 进入 ADR_0002、BROWSER_SPEC §3/§7 和本卡。Q1、Q4 是本轮实际测量的决策。
 4. L3-5 已合入。接入浏览器业务前仍须在后续卡完成浏览器专项准入。
 5. 先核对 `VmConfiguration.prepare/build/validate`、`BootConfig::parse` 和 `verify.py::make_image`，以可复现镜像与单个离线 CDP 目标开始。

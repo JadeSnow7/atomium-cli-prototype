@@ -358,4 +358,27 @@ final class CoreTests: XCTestCase {
         config.networkDevices = [VZVirtioNetworkDeviceConfiguration()]
         XCTAssertTrue(VmConfiguration.hasNonEmptyDeviceList(config, key: "networkDevices"))
     }
+    func testBrowserProfileRequiresReadOnlyRootfsAndRunMode() throws {
+        let (store, base) = try bootFixture(mode: .run, roles: ["workspace"], readOnly: false)
+        let missing = VmSpec(mode: .run, generation: base.generation, kernel: base.kernel,
+                             initrd: base.initrd, disks: base.disks, profile: .browserThin)
+        XCTAssertThrowsError(try VmConfiguration.prepare(missing, store: store))
+        let extraction = VmSpec(mode: .readOnlyExtract, generation: base.generation, kernel: base.kernel,
+                                initrd: base.initrd, disks: base.disks, profile: .browserThin)
+        XCTAssertThrowsError(try VmConfiguration.prepare(extraction, store: store))
+        var value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(missing)) as! [String: Any]
+        value["profile"] = "unknown"
+        XCTAssertThrowsError(try JSONDecoder().decode(VmSpec.self, from: JSONSerialization.data(withJSONObject: value)))
+        let rootPath = store.directory.appendingPathComponent("rootfs")
+        let bytes = Data("rootfs".utf8)
+        try bytes.write(to: rootPath)
+        XCTAssertEqual(chmod(rootPath.path, 0o400), 0)
+        let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let disk = DiskSpec(role: "rootfs", path: rootPath.path, readOnly: false,
+                            generation: base.generation, initialize: false, sha256: hash)
+        let writable = VmSpec(mode: .run, generation: base.generation, kernel: base.kernel,
+                              initrd: base.initrd, disks: base.disks + [disk], profile: .browserThin)
+        XCTAssertThrowsError(try VmConfiguration.prepare(writable, store: store))
+    }
+
 }

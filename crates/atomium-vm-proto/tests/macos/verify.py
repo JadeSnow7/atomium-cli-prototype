@@ -5,6 +5,7 @@ Run from the checkout root. An optional directory holds already downloaded .debs
 named by their Debian basename. All generated media live in a private temporary root.
 """
 import argparse
+import base64
 import gzip
 import hashlib
 import json
@@ -61,7 +62,7 @@ def extract(root, cache):
     return fixture
 
 
-def make_image(root, fixture, guestd):
+def make_image(root, fixture, guestd, browser=False):
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(REPO / "docs/prototypes/l3-0/src"))
     import image
@@ -77,6 +78,10 @@ def make_image(root, fixture, guestd):
                 next(package.rglob("modules.builtin")).read_text().splitlines()}
     files = {dirname: (0o40755, b"") for dirname in
              ["proc", "sys", "dev", "run", "tmp", "home", "workspace", "etc", "bin", "modules", "lib"]}
+    if browser:
+        files["usr"] = (0o40755,b"")
+        files["opt"] = (0o40755,b"")
+        files["opt/browser"] = (0o40755,b"")
     order = []
 
     def module(name):
@@ -94,6 +99,8 @@ def make_image(root, fixture, guestd):
     for name in ["virtio_pci", "virtio_mmio", "virtio_console", "vmw_vsock_virtio_transport",
                  "virtio_blk", "virtio_rng", "crc32c_generic", "ext4"]:
         module(name)
+    if browser:
+        module("squashfs")
     files["modules/order"] = (0o100644, ("\n".join(order) + "\n").encode())
     files["dev/console"] = (0o20600, b"")
     files["etc/hostname"] = (0o100644, b"atomium-guest\n")
@@ -256,6 +263,8 @@ def verify_daemon_admission(env, manifest, canary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--browser-m0", action="store_true", help="run ten real Chromium sandbox and memory measurements")
+    parser.add_argument("--browser-rootfs", type=Path)
     mode.add_argument("--lifecycle", action="store_true", help="run the daemon lifecycle acceptance suite")
     mode.add_argument("--admission", action="store_true", help="require twelve live passes before the multi-session RPC acceptance")
     mode.add_argument("--live-probes", action="store_true", help="measure daemon probes with the signed isolated fixture")
@@ -264,7 +273,17 @@ def main():
     parser.add_argument("cache", type=Path, nargs="?")
     args = parser.parse_args()
     cache = args.cache.resolve() if args.cache else None
+    browser_manifest = None
+    if args.browser_m0:
+        if not args.browser_rootfs:
+            parser.error("--browser-m0 requires --browser-rootfs")
+        args.browser_rootfs = args.browser_rootfs.resolve()
+        browser_manifest = json.loads(args.browser_rootfs.with_name("manifest.json").read_text())
+        if browser_manifest["arch"] != "arm64" or browser_manifest["sha256"] != sha(args.browser_rootfs):
+            raise ValueError("browser image architecture or digest mismatch")
     env = dict(os.environ, TMPDIR="/tmp")
+    env.setdefault("CARGO_BUILD_JOBS", "2")
+    env.setdefault("RUST_TEST_THREADS", "1")
     env.pop("ATOMIUM_BROKER_DIR", None)
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], env=env, text=True).strip())
     env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER",
@@ -274,12 +293,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix="l3-1-verify-", dir=args.fixture_parent) as tmp:
         root = Path(tmp).resolve()
         guestd = build_linux(env, root)
-        initrd = make_image(root, extract(root, cache), guestd)
+        initrd = make_image(root, extract(root, cache), guestd, browser=args.browser_m0)
         helper_dir = REPO / "native-helpers/macos-vm-host"
-        if args.lifecycle or args.live_probes or args.admission:
-            subprocess.run(["swift", "build", "--disable-sandbox", "--package-path", helper_dir],
+        if args.lifecycle or args.live_probes or args.admission or args.browser_m0:
+            configuration = ["--configuration", "release"] if args.browser_m0 else []
+            subprocess.run(["swift", "build", *configuration, "--disable-sandbox", "--package-path", helper_dir],
                            env=env, check=True)
-        bin_dir = subprocess.check_output(["swift", "build", "--disable-sandbox", "--package-path",
+        configuration = ["--configuration", "release"] if args.browser_m0 else []
+        bin_dir = subprocess.check_output(["swift", "build", *configuration, "--disable-sandbox", "--package-path",
                                            helper_dir, "--show-bin-path"], env=env, text=True).strip()
         helper = root / "atomium-vm-host"
         shutil.copyfile(Path(bin_dir) / helper.name, helper)
@@ -289,6 +310,30 @@ def main():
         subprocess.run(["codesign", "--verify", "--strict", helper], check=True)
         subprocess.run(["codesign", "-d", "--entitlements", "-", helper], check=True)
         print("kernel", KERNEL, "initrd", initrd, "guestd", sha(guestd), "helper", sha(helper), flush=True)
+        if args.browser_m0:
+            report = root / "runtime-report.json"
+            env.update(L3_FIXTURE=str(root), L3_HELPER=str(helper), L3_KERNEL_SHA256=KERNEL, L3_INITRD_SHA256=initrd,
+                       L3_BROWSER_ROOTFS=str(args.browser_rootfs), L3_BROWSER_SHA256=browser_manifest["sha256"],
+                       L3_BROWSER_REPORT=str(report), L3_HELPER_SHA256=sha(helper),
+                       L3_OS_BUILD=subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip(),
+                       L3_SOURCE_COMMIT=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip(),
+                       L3_SOURCE_DIRTY=str(bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=REPO))).lower())
+            result = subprocess.run(["cargo", "test", "--release", "--locked", "-p", "atomium-vm-proto", "--test", "macos_live",
+                                     "browser_m0_cold_start_and_sandbox", "--", "--exact", "--ignored", "--nocapture"],
+                                    cwd=REPO, env=env, timeout=1200)
+            if not report.exists():
+                raise RuntimeError("fresh browser runtime report missing")
+            measurements = json.loads(report.read_text())
+            destination = args.browser_rootfs.with_name("runtime-report.json")
+            temporary = destination.with_suffix(".json.tmp")
+            temporary.write_bytes(report.read_bytes())
+            temporary.replace(destination)
+            for encoded in report.parent.glob("font-round-*.png.base64"):
+                png = args.browser_rootfs.parent / encoded.with_suffix("").name
+                png.write_bytes(base64.b64decode(encoded.read_bytes(), validate=True))
+            if result.returncode or measurements["sample_count"] != 10 or not measurements["pass"]:
+                raise RuntimeError("browser M0 measured acceptance failed; see runtime-report.json")
+            return
         if args.lifecycle or args.live_probes or args.admission:
             shutil.copyfile(guestd, root / "guestd")
             manifest = root / "manifest.json"

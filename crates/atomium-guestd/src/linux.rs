@@ -582,6 +582,450 @@ struct WorkspaceState {
     imported: bool,
     frozen: bool,
 }
+fn browser_m0_denial_canary() -> io::Result<()> {
+    let raw = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if raw >= 0 {
+        unsafe {
+            libc::close(raw);
+        }
+        return Err(io::Error::other("vsock unexpectedly allowed"));
+    }
+    let vsock_errno = io::Error::last_os_error().raw_os_error();
+    let write = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open("/opt/browser/atomium-denial-canary");
+    let write_errno = write.as_ref().err().and_then(io::Error::raw_os_error);
+    if vsock_errno != Some(libc::EPERM) || write_errno != Some(libc::EROFS) {
+        return Err(io::Error::other("active browser boundary denial missing"));
+    }
+    println!(
+        "{}",
+        serde_json::json!({"vsock_errno":vsock_errno,"write_errno":write_errno})
+    );
+    Ok(())
+}
+
+// The fixture runs only in the dedicated image/profile selected by the trusted helper.
+fn browser_m0(socket: &fs::File, generation: u64, deny_userns: bool) -> io::Result<()> {
+    use serde_json::{json, Value};
+    use std::io::{BufReader, Read, Write};
+    use std::os::unix::fs::MetadataExt;
+    fs::write(
+        "/proc/sys/user/max_user_namespaces",
+        if deny_userns { "0" } else { "64" },
+    )?;
+    let cap_last_cap: u32 = fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
+        .trim()
+        .parse()
+        .map_err(io::Error::other)?;
+    let (mut commands, command_child) = UnixStream::pair()?;
+    let (mut responses, response_child) = UnixStream::pair()?;
+    responses.set_read_timeout(Some(Duration::from_secs(15)))?;
+    commands.set_write_timeout(Some(Duration::from_secs(5)))?;
+    // Move sources away from fd 3/4 before mapping either destination.
+    let read_fd = unsafe {
+        checked(libc::fcntl(
+            command_child.as_raw_fd(),
+            libc::F_DUPFD_CLOEXEC,
+            10,
+        ))?
+    };
+    let write_fd = unsafe {
+        checked(libc::fcntl(
+            response_child.as_raw_fd(),
+            libc::F_DUPFD_CLOEXEC,
+            10,
+        ))?
+    };
+    let log = fs::File::create("/run/browser-stderr")?;
+    let profile = if deny_userns { "negative" } else { "active" };
+    let profile_arg = format!("--user-data-dir=/run/browser-profile/{profile}");
+    let mut command = Command::new("/usr/lib/chromium/chromium");
+    command
+        .args([
+            "--headless=new",
+            "--ozone-platform=headless",
+            "--remote-debugging-pipe",
+            &profile_arg,
+            "--disable-gpu",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-default-apps",
+            "--disable-extensions",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--window-size=1280,800",
+            "about:blank",
+        ])
+        .env_clear()
+        .env("HOME", "/home/agent")
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C.UTF-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    unsafe {
+        command.pre_exec(move || {
+            checked(libc::unshare(libc::CLONE_NEWNS))?;
+            checked(libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            ))?;
+            // Keep the mount-namespace root so Chromium can create a UserNS.
+            // chroot beneath that root would make CLONE_NEWUSER fail with EPERM.
+            for (source, target) in [
+                (c"/opt/browser/usr", c"/usr"),
+                (c"/opt/browser/usr/lib", c"/lib"),
+                (c"/opt/browser/etc", c"/etc"),
+                (c"/opt/browser/dev", c"/dev"),
+                (c"/opt/browser/run", c"/run"),
+                (c"/opt/browser/home", c"/home"),
+                (c"/opt/browser/tmp", c"/tmp"),
+                (c"/opt/browser/opt", c"/opt"),
+            ] {
+                checked(libc::mount(
+                    source.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REC,
+                    std::ptr::null(),
+                ))?;
+            }
+            checked(libc::chdir(c"/".as_ptr()))?;
+            checked(libc::setpgid(0, 0))?;
+            checked(libc::dup2(read_fd, 3))?;
+            checked(libc::dup2(write_fd, 4))?;
+            checked(libc::fcntl(3, libc::F_SETFD, 0))?;
+            checked(libc::fcntl(4, libc::F_SETFD, 0))?;
+            checked(libc::syscall(
+                libc::SYS_close_range,
+                5u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) as _)?;
+            checked(libc::setrlimit(
+                libc::RLIMIT_CORE,
+                &libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                },
+            ))?;
+            restrict_agent(cap_last_cap)
+        });
+    }
+    let spawned = command.spawn();
+    unsafe {
+        libc::close(read_fd);
+        libc::close(write_fd);
+    }
+    let mut child = spawned?;
+    drop(command_child);
+    drop(response_child);
+    CHILD.store(child.id() as _, Ordering::SeqCst);
+    let mut responses = BufReader::new(&mut responses);
+    let mut next_id = 0u64;
+    let mut cdp = |method: &str, params: Value, session: Option<&str>| -> io::Result<Value> {
+        next_id += 1;
+        let mut request = json!({"id":next_id,"method":method,"params":params});
+        if let Some(session) = session {
+            request["sessionId"] = json!(session);
+        }
+        let bytes = serde_json::to_vec(&request).map_err(io::Error::other)?;
+        commands.write_all(&bytes)?;
+        commands.write_all(&[0])?;
+        loop {
+            let mut bytes = Vec::new();
+            loop {
+                let mut byte = [0];
+                responses.read_exact(&mut byte)?;
+                if byte[0] == 0 {
+                    break;
+                }
+                if bytes.len() >= 8 << 20 {
+                    return Err(io::Error::other("CDP fixture frame limit"));
+                }
+                bytes.push(byte[0]);
+            }
+            let response: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if response["id"] == next_id {
+                if response.get("error").is_some() {
+                    return Err(io::Error::other(format!("CDP method failed: {method}")));
+                }
+                return Ok(response["result"].clone());
+            }
+        }
+    };
+    let measured = (|| -> io::Result<Value> {
+        let version = cdp("Browser.getVersion", json!({}), None)?;
+        let targets = cdp("Target.getTargets", json!({}), None)?;
+        let target = targets["targetInfos"]
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .find(|t| t["url"] == "about:blank" && t["type"] == "page")
+            })
+            .and_then(|t| t["targetId"].as_str())
+            .ok_or_else(|| io::Error::other("about:blank target missing"))?;
+        if !deny_userns {
+            write_frame(
+                &mut TimedSocket::new(socket, Duration::from_secs(5)),
+                generation,
+                &GuestToHost::BrowserM0Ready,
+            )?;
+        }
+        let attached = cdp(
+            "Target.attachToTarget",
+            json!({"targetId":target,"flatten":true}),
+            None,
+        )?;
+        let session = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("CDP session missing"))?;
+        cdp("Page.enable", json!({}), Some(session))?;
+        cdp(
+            "Page.navigate",
+            json!({"url":"file:///opt/atomium/font-sample.html"}),
+            Some(session),
+        )?;
+        let mut text_length = 0;
+        for _ in 0..100 {
+            let evaluated = cdp(
+                "Runtime.evaluate",
+                json!({"expression":"document.readyState === 'complete' && location.pathname === '/opt/atomium/font-sample.html' ? document.body.innerText.length : 0", "returnByValue":true}),
+                Some(session),
+            )?;
+            text_length = evaluated["result"]["value"].as_u64().unwrap_or(0);
+            if text_length > 6763 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if text_length <= 6763 {
+            return Err(io::Error::other("font sample did not load"));
+        }
+        cdp("DOM.enable", json!({}), Some(session))?;
+        cdp("CSS.enable", json!({}), Some(session))?;
+        let document = cdp("DOM.getDocument", json!({}), Some(session))?;
+        let mut fonts = Vec::new();
+        for (id, expected) in [
+            ("regular", "Noto Sans CJK SC"),
+            ("bold", "Noto Sans CJK SC"),
+            ("latin", "Liberation Sans"),
+            ("emoji", "Noto Color Emoji"),
+            ("gb2312", "Noto Sans CJK SC"),
+        ] {
+            let node = cdp(
+                "DOM.querySelector",
+                json!({"nodeId":document["root"]["nodeId"],"selector":format!("#{id}")}),
+                Some(session),
+            )?;
+            let used = cdp(
+                "CSS.getPlatformFontsForNode",
+                json!({"nodeId":node["nodeId"]}),
+                Some(session),
+            )?;
+            let matching = used["fonts"].as_array().is_some_and(|fonts| {
+                !fonts.is_empty()
+                    && fonts.iter().all(|f| {
+                        f["familyName"]
+                            .as_str()
+                            .is_some_and(|name| name.contains(expected))
+                            && f["glyphCount"].as_u64().unwrap_or(0) > 0
+                    })
+            });
+            if !matching {
+                return Err(io::Error::other(format!(
+                    "font selection failed for {id}: {used}"
+                )));
+            }
+            fonts.push(json!({"id":id,"selected":used["fonts"]}));
+        }
+        let mut renderer_evidence = Vec::new();
+        let browser_userns = fs::metadata(format!("/proc/{}/ns/user", child.id()))?.ino();
+        let browser_status = fs::read_to_string(format!("/proc/{}/status", child.id()))?;
+        let field = |status: &str, key: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .map(str::trim)
+                .map(str::to_owned)
+        };
+        let baseline_filters: u64 = field(&browser_status, "Seccomp_filters:")
+            .ok_or_else(|| io::Error::other("browser filter count missing"))?
+            .parse()
+            .map_err(io::Error::other)?;
+        for entry in fs::read_dir("/proc")? {
+            let entry = entry?;
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            if !cmdline
+                .split(|b| *b == 0)
+                .any(|arg| arg == b"--type=renderer")
+            {
+                continue;
+            }
+            let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+            let filters: u64 = field(&status, "Seccomp_filters:")
+                .ok_or_else(|| io::Error::other("renderer filter count missing"))?
+                .parse()
+                .map_err(io::Error::other)?;
+            let different_userns =
+                fs::metadata(format!("/proc/{pid}/ns/user"))?.ino() != browser_userns;
+            let uid_map = fs::read_to_string(format!("/proc/{pid}/uid_map"))?;
+            renderer_evidence.push(json!({"different_userns":different_userns,"uid_map":uid_map.trim(),"seccomp_filters":filters,"outer_filters":baseline_filters,"nnp":field(&status,"NoNewPrivs:")==Some("1".into()),"zero_caps":field(&status,"CapEff:")==Some("0000000000000000".into()),"seccomp":field(&status,"Seccomp:")==Some("2".into())}));
+        }
+        if renderer_evidence.is_empty()
+            || renderer_evidence.iter().any(|e| {
+                e["different_userns"] != true
+                    || e["nnp"] != true
+                    || e["zero_caps"] != true
+                    || e["seccomp"] != true
+                    || e["seccomp_filters"].as_u64().unwrap() <= baseline_filters
+            })
+        {
+            return Err(io::Error::other(
+                "Chromium renderer sandbox evidence failed",
+            ));
+        }
+        let screenshot = cdp(
+            "Page.captureScreenshot",
+            json!({"format":"png"}),
+            Some(session),
+        )?;
+        let png = screenshot["data"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("font screenshot missing"))?;
+        for chunk in png.as_bytes().chunks(24000) {
+            write_frame(
+                &mut TimedSocket::new(socket, Duration::from_secs(5)),
+                generation,
+                &GuestToHost::Output {
+                    stderr: false,
+                    truncated: false,
+                    line: format!(
+                        "png:{}",
+                        std::str::from_utf8(chunk).map_err(io::Error::other)?
+                    ),
+                },
+            )?;
+        }
+        let mounts = fs::read_to_string("/proc/mounts")?;
+        let has_mount = |path: &str, fs: &str, size: &str| {
+            mounts.lines().any(|line| {
+                let fields = line.split_whitespace().collect::<Vec<_>>();
+                fields.len() >= 4
+                    && fields[1] == path
+                    && fields[2] == fs
+                    && fields[3].split(',').any(|option| option == size)
+            })
+        };
+        let shm_tmpfs = has_mount("/opt/browser/dev/shm", "tmpfs", "size=262144k");
+        let profile_tmpfs = has_mount("/opt/browser/run/browser-profile", "tmpfs", "size=131072k");
+        let listeners = ["/proc/net/tcp", "/proc/net/tcp6"].iter().try_fold(
+            0usize,
+            |count, path| -> io::Result<usize> {
+                Ok(count
+                    + fs::read_to_string(path)?
+                        .lines()
+                        .skip(1)
+                        .filter(|l| l.split_whitespace().nth(3) == Some("0A"))
+                        .count())
+            },
+        )?;
+        let mut denial = Command::new("/init");
+        denial
+            .arg("--browser-m0-denial-canary")
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        unsafe {
+            denial.pre_exec(move || restrict_agent(cap_last_cap));
+        }
+        let denial = denial.output()?;
+        if !denial.status.success()
+            || !shm_tmpfs
+            || !profile_tmpfs
+            || listeners != 0
+            || !read_only(c"/opt/browser")?
+        {
+            return Err(io::Error::other(
+                "browser mount/listener/active denial evidence failed",
+            ));
+        }
+        let denial: Value = serde_json::from_slice(&denial.stdout).map_err(io::Error::other)?;
+        Ok(
+            json!({"chromium":version["product"],"renderers":renderer_evidence,"fonts":fonts,"root_read_only":true,"swap_empty":check_swap().is_ok(),"profile_tmpfs":profile_tmpfs,"shm_tmpfs":shm_tmpfs,"tcp_listeners":listeners,"active_denials":denial}),
+        )
+    })();
+    if let Ok(report) = &measured {
+        if !deny_userns {
+            write_frame(
+                &mut TimedSocket::new(socket, Duration::from_secs(5)),
+                generation,
+                &GuestToHost::BrowserM0Result {
+                    report: report.clone(),
+                },
+            )?;
+            std::thread::sleep(Duration::from_secs(35));
+        }
+    }
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    child.wait()?;
+    CHILD.store(0, Ordering::SeqCst);
+    stop_writers()?;
+    let report = match measured {
+        Ok(report) if !deny_userns => report,
+        Ok(_) => return Err(io::Error::other("browser started with UserNS disabled")),
+        Err(error) if deny_userns => {
+            let log = fs::read_to_string("/run/browser-stderr")?;
+            let sandbox_failure = log.contains("No usable sandbox")
+                || log.contains("Failed to move to new namespace")
+                || log.contains("Failed to unshare")
+                || log.contains("zygote") && log.contains("Operation not permitted");
+            if !sandbox_failure {
+                return Err(io::Error::other(
+                    "UserNS negative failed without Chromium sandbox diagnostic",
+                ));
+            }
+            json!({"denied_userns":true,"chromium_sandbox_diagnostic":sandbox_failure,"readiness_emitted":false,"failure":error.to_string()})
+        }
+        Err(error) => {
+            let _log = fs::read_to_string("/run/browser-stderr")?;
+            return write_frame(
+                &mut TimedSocket::new(socket, Duration::from_secs(5)),
+                generation,
+                &GuestToHost::BrowserM0Result {
+                    report: json!({"failure":error.to_string()}),
+                },
+            );
+        }
+    };
+    if !deny_userns {
+        return write_frame(
+            &mut TimedSocket::new(socket, Duration::from_secs(5)),
+            generation,
+            &GuestToHost::Exit { status: 0 },
+        );
+    }
+    write_frame(
+        &mut TimedSocket::new(socket, Duration::from_secs(5)),
+        generation,
+        &GuestToHost::BrowserM0Result { report },
+    )
+}
+
 fn serve(
     socket: fs::File,
     config: &BootConfig,
@@ -593,6 +1037,13 @@ fn serve(
         &mut TimedSocket::new(&socket, Duration::from_secs(5)),
         config.generation,
     )?;
+    if let HostToGuest::BrowserM0 { deny_userns } = request {
+        if storage || config.browser_m0.is_none() {
+            return Err(io::Error::other("browser fixture unavailable"));
+        }
+        let _guard = state.lock().expect("workspace lock");
+        return browser_m0(&socket, config.generation, deny_userns);
+    }
     if storage && request == HostToGuest::Quiesce && config.mode == VmMode::Run {
         // RunExec owns the waitpid/state lock. Fence future spawns before interrupting it.
         QUIESCING.store(true, Ordering::SeqCst);
@@ -1099,6 +1550,9 @@ fn network_canary(nonce: &str) -> io::Result<()> {
 }
 
 pub fn main_entry() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--browser-m0-denial-canary") {
+        return browser_m0_denial_canary();
+    }
     if std::env::args_os()
         .next()
         .as_deref()
@@ -1365,7 +1819,67 @@ pub fn main_entry() -> io::Result<()> {
         return Err(io::Error::other("root is writable"));
     }
     busybox(&["ip", "link", "set", "lo", "up"])?;
-    if config.mode == VmMode::Run {
+    if let Some(index) = config.browser_m0 {
+        let device = format!("/dev/vd{}", char::from(b'a' + index));
+        busybox(&[
+            "mount",
+            "-t",
+            "squashfs",
+            "-o",
+            "ro,nodev,nosuid",
+            &device,
+            "/opt/browser",
+        ])?;
+        for (kind, path, options) in [
+            ("proc", "proc", "nosuid,nodev,noexec"),
+            ("devtmpfs", "dev", "nosuid"),
+            ("tmpfs", "tmp", "size=128m,nodev,nosuid,mode=1777"),
+            ("tmpfs", "run", "size=160m,nodev,nosuid"),
+            ("tmpfs", "home", "size=16m,nodev,nosuid"),
+        ] {
+            busybox(&[
+                "mount",
+                "-t",
+                kind,
+                "-o",
+                options,
+                kind,
+                &format!("/opt/browser/{path}"),
+            ])?;
+        }
+        fs::create_dir_all("/opt/browser/dev/shm")?;
+        busybox(&[
+            "mount",
+            "-t",
+            "tmpfs",
+            "-o",
+            "size=256m,rw,nosuid,nodev,noexec,mode=1777",
+            "tmpfs",
+            "/opt/browser/dev/shm",
+        ])?;
+        fs::create_dir_all("/opt/browser/run/browser-profile")?;
+        busybox(&[
+            "mount",
+            "-t",
+            "tmpfs",
+            "-o",
+            "size=128m,rw,nosuid,nodev,noexec,uid=1000,gid=1000,mode=0700",
+            "tmpfs",
+            "/opt/browser/run/browser-profile",
+        ])?;
+        for profile in ["active", "negative"] {
+            let target = format!("/opt/browser/run/browser-profile/{profile}");
+            fs::create_dir_all(format!("{target}/Default"))?;
+            for name in ["First Run", "Default/Preferences"] {
+                let source = format!("/opt/browser/opt/atomium/seed-profile/{name}");
+                fs::copy(source, format!("{target}/{name}"))?;
+            }
+            busybox(&["chown", "-R", "1000:1000", &target])?;
+            busybox(&["chmod", "-R", "700", &target])?;
+        }
+        fs::create_dir_all("/opt/browser/home/agent")?;
+        busybox(&["chown", "1000:1000", "/opt/browser/home/agent"])?;
+    } else if config.mode == VmMode::Run {
         bridges()?;
     }
     unsafe {

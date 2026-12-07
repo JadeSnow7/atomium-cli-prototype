@@ -21,6 +21,7 @@ public enum VmConfiguration {
               spec.disks.first?.role == "workspace",
               Set(spec.disks.map(\.role)).count == spec.disks.count,
               Set(spec.disks.map(\.path)).count == spec.disks.count else { throw VmFailure.configuration }
+        guard spec.profile != .browserThin || (spec.mode == .run && spec.disks.filter({ $0.role == "rootfs" }).count == 1 && !spec.disks.contains(where: { $0.role == "tools" })) else { throw VmFailure.configuration }
         let kernel = try store.seal(spec.kernel, name: "kernel", cancelled: cancelled)
         let initrd = try store.seal(spec.initrd, name: "initrd", cancelled: cancelled)
         var urls: [URL] = []
@@ -59,9 +60,12 @@ public enum VmConfiguration {
         } else {
             boot.commandLine = command
         }
+        if spec.profile == .browserThin, let index = spec.disks.firstIndex(where: { $0.role == "rootfs" }) {
+            boot.commandLine += " atomium.browser_m0=\(index)"
+        }
         config.bootLoader = boot
-        config.cpuCount = 1
-        config.memorySize = 512 << 20
+        config.cpuCount = spec.profile == .browserThin ? 2 : 1
+        config.memorySize = (spec.profile == .browserThin ? 2048 : 512) << 20
         config.networkDevices = []
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
@@ -106,6 +110,7 @@ public enum VmConfiguration {
     /// Review the constructed objects, including their bindings, before framework validation.
     public static func validate(_ bound: BoundConfiguration, spec: VmSpec) throws {
         let c = bound.configuration
+        guard spec.profile != .browserThin || (spec.mode == .run && spec.disks.filter({ $0.role == "rootfs" }).count == 1 && !spec.disks.contains(where: { $0.role == "tools" })) else { throw VmFailure.configuration }
         guard c.networkDevices.isEmpty, c.directorySharingDevices.isEmpty,
               c.audioDevices.isEmpty, c.consoleDevices.isEmpty, c.serialPorts.isEmpty,
               c.memoryBalloonDevices.isEmpty, c.graphicsDevices.isEmpty,
@@ -113,7 +118,8 @@ public enum VmConfiguration {
               c.platform is VZGenericPlatformConfiguration,
               c.socketDevices.count == 1, c.socketDevices[0] is VZVirtioSocketDeviceConfiguration,
               c.entropyDevices.count == 1, c.entropyDevices[0] is VZVirtioEntropyDeviceConfiguration,
-              c.cpuCount == 1, c.memorySize == 512 << 20,
+              c.cpuCount == (spec.profile == .browserThin ? 2 : 1),
+              c.memorySize == (spec.profile == .browserThin ? 2048 : 512) << 20,
               let boot = c.bootLoader as? VZLinuxBootLoader,
               boot.kernelURL == bound.kernel, boot.initialRamdiskURL == bound.initrd,
               boot.commandLine == bound.commandLine,

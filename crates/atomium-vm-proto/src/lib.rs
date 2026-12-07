@@ -37,6 +37,12 @@ pub enum VmMode {
     Run,
     ReadOnlyExtract,
 }
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VmProfile {
+    BrowserThin,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskRole {
@@ -66,6 +72,8 @@ pub struct DiskAttachmentSpec {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VmSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<VmProfile>,
     pub mode: VmMode,
     pub generation: u64,
     pub kernel: ImageSpec,
@@ -128,6 +136,9 @@ pub enum CanaryKind {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostToGuest {
+    BrowserM0 {
+        deny_userns: bool,
+    },
     Ping,
     SyncClock {
         unix_seconds: i64,
@@ -160,6 +171,10 @@ pub enum HostToGuest {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GuestToHost {
+    BrowserM0Ready,
+    BrowserM0Result {
+        report: serde_json::Value,
+    },
     Pong,
     Ok,
     StorageReady {
@@ -368,6 +383,12 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::io::BufReader;
+
+    #[test]
+    fn browser_profile_rejects_unknown_variants() {
+        assert!(serde_json::from_str::<VmProfile>("\"browser_thin\"").is_ok());
+        assert!(serde_json::from_str::<VmProfile>("\"unknown\"").is_err());
+    }
 
     #[test]
     fn exec_validation_matches_run_start_limits_and_64k_frame_bound() {

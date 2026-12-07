@@ -14,12 +14,17 @@ public struct DiskSpec: Codable, Sendable {
     public let sha256: String?
     enum CodingKeys: String, CodingKey { case role, path, readOnly = "read_only", generation, initialize, sha256 }
 }
+public enum VmProfile: String, Codable, Sendable { case browserThin = "browser_thin" }
 public struct VmSpec: Codable, Sendable {
+    public let profile: VmProfile?
     public let mode: VmMode
     public let generation: UInt64
     public let kernel: ArtifactSpec
     public let initrd: ArtifactSpec
     public let disks: [DiskSpec]
+    public init(mode: VmMode, generation: UInt64, kernel: ArtifactSpec, initrd: ArtifactSpec, disks: [DiskSpec], profile: VmProfile? = nil) {
+        self.mode = mode; self.generation = generation; self.kernel = kernel; self.initrd = initrd; self.disks = disks; self.profile = profile
+    }
 }
 public struct HostMessage: Decodable, Sendable {
     public let type: String
@@ -74,7 +79,7 @@ public final class ControlWire: @unchecked Sendable {
         switch type {
         case "boot":
             _ = try object(message, required: ["type", "spec"])
-            let spec = try object(message["spec"], required: ["mode", "generation", "kernel", "initrd", "disks"])
+            let spec = try object(message["spec"], required: ["mode", "generation", "kernel", "initrd", "disks"], optional: ["profile"])
             _ = try object(spec["kernel"], required: ["path", "sha256"])
             _ = try object(spec["initrd"], required: ["path", "sha256"])
             guard let disks = spec["disks"] as? [Any], disks.count <= 5 else { throw VmFailure.protocolViolation }

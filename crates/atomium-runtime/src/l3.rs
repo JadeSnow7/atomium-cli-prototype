@@ -236,6 +236,7 @@ impl L3VmConfig {
                 helper,
                 pins,
                 spec: VmSpec {
+                    profile: None,
                     mode: VmMode::ReadOnlyExtract,
                     generation,
                     kernel,
@@ -291,6 +292,7 @@ impl L3VmConfig {
         Ok(L3Media {
             helper,
             spec: VmSpec {
+                profile: None,
                 mode: VmMode::Run,
                 generation,
                 kernel,
