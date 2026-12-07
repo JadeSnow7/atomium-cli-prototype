@@ -123,7 +123,8 @@ impl Host {
         let (socket, child_fd) = UnixStream::pair()?;
         let raw = child_fd.as_raw_fd();
         let mut cmd = Command::new(env_path("L3_HELPER"));
-        cmd.env_clear()
+        cmd.process_group(0)
+            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -257,6 +258,18 @@ impl Host {
         if !until(Duration::from_secs(5), || self.child.try_wait())?.success() {
             return Err(error("helper exit failed"));
         }
+        let group = self.child.id() as i32;
+        until(Duration::from_secs(5), || {
+            let result = unsafe { libc::kill(-group, 0) };
+            if result < 0 {
+                let errno = io::Error::last_os_error().raw_os_error();
+                if errno == Some(libc::ESRCH) {
+                    return Ok(Some(()));
+                }
+                return Err(io::Error::last_os_error());
+            }
+            Ok(None)
+        })?;
         until(Duration::from_secs(5), || {
             Ok((xpcs()? == *baseline).then_some(()))
         })?;
@@ -550,6 +563,16 @@ fn parent_exit(spec: &VmSpec, baseline: &BTreeSet<u32>) -> io::Result<()> {
 #[test]
 #[ignore = "requires signed helper and locked browser image on physical Apple Silicon"]
 fn browser_m0_cold_start_and_sandbox() -> io::Result<()> {
+    measure_browser_m0(10)
+}
+
+#[test]
+#[ignore = "requires signed helper and locked browser image on physical Apple Silicon"]
+fn browser_m0_smoke() -> io::Result<()> {
+    measure_browser_m0(1)
+}
+
+fn measure_browser_m0(expected_samples: usize) -> io::Result<()> {
     use serde_json::json;
     let root = env_path("L3_FIXTURE");
     let browser_path = env_path("L3_BROWSER_ROOTFS");
@@ -557,7 +580,8 @@ fn browser_m0_cold_start_and_sandbox() -> io::Result<()> {
     let baseline = xpcs()?;
     let mut rounds = Vec::new();
     let mut failure = None;
-    for round in 0..10 {
+    let mut debug_stages = Vec::new();
+    for round in 0..expected_samples {
         let measured = (|| -> io::Result<serde_json::Value> {
             let private = root.join(format!("browser-round-{round}"));
             new_private(&private)?;
@@ -606,8 +630,11 @@ fn browser_m0_cold_start_and_sandbox() -> io::Result<()> {
                     },
                 ],
             };
+            let sealed_ms = start.elapsed().as_secs_f64() * 1000.0;
             let mut host = Host::spawn(DISK_GEN)?;
             host.ready(spec)?;
+            let vm_ready_ms = start.elapsed().as_secs_f64() * 1000.0;
+            debug_stages.push(json!({"round":round+1,"host_sealed_ms":sealed_ms,"vm_ready_ms":vm_ready_ms,"cdp_ready_ms":null}));
             let (mut stream, id) = host.open(Purpose::Control)?;
             stream.set_read_timeout(Some(Duration::from_secs(50)))?;
             write_frame(
@@ -625,24 +652,31 @@ fn browser_m0_cold_start_and_sandbox() -> io::Result<()> {
                 _ => return Err(error("unexpected Chromium readiness frame")),
             }
             let cold_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let mut png = String::new();
-            let sandbox = loop {
-                match read_frame::<GuestToHost>(&mut stream, DISK_GEN)? {
-                    GuestToHost::Output { line, .. } if line.starts_with("png:") => {
-                        png.push_str(&line[4..])
+            debug_stages.last_mut().expect("round stage exists")["cdp_ready_ms"] = json!(cold_ms);
+            match read_frame::<GuestToHost>(&mut stream, DISK_GEN)? {
+                GuestToHost::BrowserM0Result { report }
+                    if report["phase"] == "idle_ready" && report["page_url"] == "about:blank" => {}
+                GuestToHost::BrowserM0Result { report } => {
+                    return Err(io::Error::other(format!(
+                        "blank-page idle setup failed: {report}"
+                    )))
+                }
+                _ => return Err(error("blank-page idle setup response missing")),
+            }
+            let observe = |stream: &mut UnixStream| -> io::Result<serde_json::Value> {
+                write_frame(stream, DISK_GEN, &HostToGuest::BrowserM0Observe)?;
+                match read_frame::<GuestToHost>(stream, DISK_GEN)? {
+                    GuestToHost::BrowserM0Result { report }
+                        if report["browser_alive"] == true
+                            && report["renderer_count"].as_u64().unwrap_or(0) > 0
+                            && report["page_url"] == "about:blank" =>
+                    {
+                        Ok(report)
                     }
-                    GuestToHost::BrowserM0Result { report } => break report,
-                    other => {
-                        return Err(io::Error::other(format!(
-                            "unexpected browser observation: {other:?}"
-                        )))
-                    }
+                    _ => Err(error("browser/renderer liveness observation failed")),
                 }
             };
-            if sandbox.get("failure").is_some() {
-                return Err(io::Error::other(sandbox.to_string()));
-            }
-            // The ready timestamp is captured before the independent sandbox/font work.
+            let before_idle = observe(&mut stream)?;
             thread::sleep(Duration::from_secs(30));
             let live = xpcs()?;
             let added = live.difference(&baseline).copied().collect::<Vec<_>>();
@@ -673,25 +707,62 @@ fn browser_m0_cold_start_and_sandbox() -> io::Result<()> {
                 .ok_or_else(|| error("XPC RSS missing"))?
                 .parse()
                 .map_err(io::Error::other)?;
-            let end = read_frame::<GuestToHost>(&mut stream, DISK_GEN)?;
-            if end != (GuestToHost::Exit { status: 0 }) {
-                return Err(error("browser probe cleanup failed"));
-            }
-            host.release(stream, id)?;
-            if round == 0 {
-                let negative = host.guest(HostToGuest::BrowserM0 { deny_userns: true })?;
-                if !matches!(negative,GuestToHost::BrowserM0Result {ref report} if report["denied_userns"]==true && report["chromium_sandbox_diagnostic"]==true && report["readiness_emitted"]==false)
-                {
-                    return Err(error("UserNS negative control failed"));
+            let after_idle = observe(&mut stream)?;
+            debug_stages.last_mut().expect("round stage exists")["about_blank_idle_rss_kib"] =
+                json!(rss_kib);
+            write_frame(&mut stream, DISK_GEN, &HostToGuest::BrowserM0MeasureFonts)?;
+            let mut png = String::new();
+            let sandbox = loop {
+                match read_frame::<GuestToHost>(&mut stream, DISK_GEN)? {
+                    GuestToHost::Output { line, .. } if line.starts_with("png:") => {
+                        png.push_str(&line[4..])
+                    }
+                    GuestToHost::BrowserM0Result { report } => break report,
+                    other => {
+                        return Err(io::Error::other(format!(
+                            "unexpected browser observation: {other:?}"
+                        )))
+                    }
                 }
+            };
+            if sandbox.get("failure").is_some() {
+                return Err(io::Error::other(sandbox.to_string()));
             }
-            host.stop(&baseline, round % 2 == 1)?;
+            let mut userns_negative = None;
+            if round % 2 == 0 {
+                write_frame(&mut stream, DISK_GEN, &HostToGuest::BrowserM0Finish)?;
+                if read_frame::<GuestToHost>(&mut stream, DISK_GEN)?
+                    != (GuestToHost::Exit { status: 0 })
+                {
+                    return Err(error("browser probe cleanup failed"));
+                }
+                host.release(stream, id)?;
+                if round == 0 {
+                    let negative = host.guest(HostToGuest::BrowserM0 { deny_userns: true })?;
+                    match negative {
+                        GuestToHost::BrowserM0Result { report }
+                            if report["denied_userns"] == true
+                                && report["chromium_sandbox_diagnostic"] == true
+                                && report["readiness_emitted"] == false
+                                && report["self_exited"] == true =>
+                        {
+                            userns_negative = Some(report)
+                        }
+                        _ => return Err(error("UserNS negative control failed")),
+                    }
+                }
+                host.stop(&baseline, false)?;
+            } else {
+                // Last handshake proves the browser tree is live when helper IPC is lost.
+                host.stop(&baseline, true)?;
+                drop(stream);
+            }
             fs::write(
                 report_path.with_file_name(format!("font-round-{round}.png.base64")),
                 png,
             )?;
             Ok(
-                json!({"round":round+1,"cold_ms":cold_ms,"idle_rss_kib":rss_kib,"sandbox":sandbox,"normal_stop":round%2==0,"helper_and_vz_stopped":true}),
+                json!({"round":round+1,"cold_ms":cold_ms,"idle_rss_kib":rss_kib,"idle_page":"about:blank","sandbox":sandbox,"before_idle":before_idle,"after_idle":after_idle,"userns_negative":userns_negative,"stages_ms":{"host_sealed":sealed_ms,"vm_ready":vm_ready_ms,"cdp_ready":cold_ms},"normal_stop":round%2==0,"helper_group_empty":true,"helper_and_vz_stopped":true}),
             )
         })();
         match measured {
@@ -715,16 +786,125 @@ fn browser_m0_cold_start_and_sandbox() -> io::Result<()> {
         .iter()
         .filter_map(|s| s["idle_rss_kib"].as_u64())
         .max();
-    let pass = rounds.len() == 10
+    let smoke = expected_samples == 1;
+    let pass = rounds.len() == expected_samples
         && failure.is_none()
-        && p95.is_some_and(|x| x <= 2200.0)
-        && rss.is_some_and(|x| x <= 450 * 1024);
-    let report = json!({"schema_version":1,"rounds":rounds,"sample_count":times.len(),"cold_start_p95_ms":p95,"max_idle_rss_kib":rss,"failure":failure,"pass":pass,"cache_condition":"fresh VM/profile; host filesystem cache retained","build_profile":"release","image_sha256":env::var("L3_BROWSER_SHA256").map_err(io::Error::other)?,"kernel_sha256":env::var("L3_KERNEL_SHA256").map_err(io::Error::other)?,"initrd_sha256":env::var("L3_INITRD_SHA256").map_err(io::Error::other)?,"helper_sha256":env::var("L3_HELPER_SHA256").map_err(io::Error::other)?,"os_build":env::var("L3_OS_BUILD").map_err(io::Error::other)?,"arch":env::consts::ARCH,"source_commit":env::var("L3_SOURCE_COMMIT").map_err(io::Error::other)?,"source_dirty":env::var("L3_SOURCE_DIRTY").map_err(io::Error::other)?});
+        && (smoke || p95.is_some_and(|x| x <= 2200.0) && rss.is_some_and(|x| x <= 450 * 1024));
+    let report = json!({"schema_version":1,"kind":if smoke {"smoke"}else{"full"},"thresholds_verified":!smoke,"expected_samples":expected_samples,"rounds":rounds,"debug_stages":debug_stages,"sample_count":times.len(),"cold_start_p95_ms":p95,"max_idle_rss_kib":rss,"failure":failure,"pass":pass,"cache_condition":"fresh VM/profile; host filesystem cache retained","build_profile":"release","image_sha256":env::var("L3_BROWSER_SHA256").map_err(io::Error::other)?,"kernel_sha256":env::var("L3_KERNEL_SHA256").map_err(io::Error::other)?,"initrd_sha256":env::var("L3_INITRD_SHA256").map_err(io::Error::other)?,"helper_sha256":env::var("L3_HELPER_SHA256").map_err(io::Error::other)?,"os_build":env::var("L3_OS_BUILD").map_err(io::Error::other)?,"arch":env::consts::ARCH,"source_commit":env::var("L3_SOURCE_COMMIT").map_err(io::Error::other)?,"source_dirty":env::var("L3_SOURCE_DIRTY").map_err(io::Error::other)?});
     fs::write(
         report_path,
         serde_json::to_vec_pretty(&report).map_err(io::Error::other)?,
     )?;
     println!("browser_m0_report={report}");
     assert!(pass, "browser M0 acceptance thresholds or evidence failed");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires signed helper and locked browser image on physical Apple Silicon"]
+fn browser_m0_rejects_untrusted_media_and_profiles() -> io::Result<()> {
+    let root = env_path("L3_FIXTURE");
+    let private = root.join("browser-rejections");
+    new_private(&private)?;
+    let (kernel, _kernel_pin) = stage("Image", "L3_KERNEL_SHA256", &root, &private)?;
+    let (initrd, _initrd_pin) = stage("initrd.gz", "L3_INITRD_SHA256", &root, &private)?;
+    let disk = private.join("workspace.ext4");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&disk)?
+        .set_len(64 << 20)?;
+    let unchanged = digest(&disk)?;
+    let sha = env::var("L3_BROWSER_SHA256").map_err(io::Error::other)?;
+    let mut browser = verify_opened_artifact(
+        &env_path("L3_BROWSER_ROOTFS"),
+        hex::decode(&sha)
+            .map_err(io::Error::other)?
+            .try_into()
+            .map_err(|_| error("invalid browser digest"))?,
+        240 << 20,
+    )?;
+    let rootfs = browser.seal(&private, std::ffi::OsStr::new("browser-rootfs.img"))?;
+    let spec = VmSpec {
+        profile: Some(VmProfile::BrowserThin),
+        mode: VmMode::Run,
+        generation: DISK_GEN,
+        kernel,
+        initrd,
+        disks: vec![
+            DiskAttachmentSpec {
+                role: DiskRole::Workspace,
+                path: disk.clone(),
+                read_only: false,
+                generation: DISK_GEN,
+                initialize: false,
+                sha256: None,
+            },
+            DiskAttachmentSpec {
+                role: DiskRole::Rootfs,
+                path: rootfs.path().into(),
+                read_only: true,
+                generation: DISK_GEN,
+                initialize: false,
+                sha256: Some(sha),
+            },
+        ],
+    };
+    let mut wrong_hash = spec.clone();
+    wrong_hash.disks[1].sha256 = Some("00".repeat(32));
+    let mut writable = spec.clone();
+    writable.disks[1].read_only = false;
+    let mut reordered = spec.clone();
+    reordered.disks.swap(0, 1);
+    let mut duplicated = spec.clone();
+    duplicated.disks.push(spec.disks[0].clone());
+    let mut extraction = spec.clone();
+    extraction.mode = VmMode::ReadOnlyExtract;
+    let baseline = xpcs()?;
+    for (name, bad) in [
+        ("rootfs_digest", wrong_hash),
+        ("writable_rootfs", writable),
+        ("role_order", reordered),
+        ("duplicate_role", duplicated),
+        ("browser_extract", extraction),
+    ] {
+        let mut host = Host::spawn(DISK_GEN)?;
+        if host.request(HostToHelper::Boot { spec: bad })?.0 != HelperToHost::Rejected {
+            return Err(error("invalid browser media accepted"));
+        }
+        drop(host);
+        if xpcs()? != baseline || digest(&disk)? != unchanged {
+            return Err(error("rejected boot mutated workspace or left VM"));
+        }
+        println!("browser_m0_rejection={name}");
+    }
+    let mut host = Host::spawn(DISK_GEN)?;
+    let mut unknown = serde_json::to_value(&spec).map_err(io::Error::other)?;
+    unknown["profile"] = serde_json::json!("unknown");
+    write_frame(
+        &mut host.socket,
+        DISK_GEN,
+        &serde_json::json!({"type":"boot","spec":unknown}),
+    )?;
+    wait_read(&host.socket)?;
+    match receive::<HelperToHost>(&mut host.socket, DISK_GEN) {
+        Ok((HelperToHost::Rejected, None)) => (),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) => {}
+        _ => return Err(error("unknown browser profile accepted")),
+    }
+    drop(host);
+    if xpcs()? != baseline || digest(&disk)? != unchanged {
+        return Err(error("unknown profile mutated workspace or left VM"));
+    }
+    println!("browser_m0_rejection=unknown_profile");
+    fs::write(
+        root.join("browser-rejections.json"),
+        b"{\"passed\":6,\"workspace_unchanged\":true,\"no_vm_started\":true}",
+    )?;
     Ok(())
 }

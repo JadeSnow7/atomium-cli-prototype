@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -264,6 +265,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--browser-m0", action="store_true", help="run ten real Chromium sandbox and memory measurements")
+    mode.add_argument("--browser-m0-smoke", action="store_true", help="run one diagnostic browser round without a P95 claim")
     parser.add_argument("--browser-rootfs", type=Path)
     mode.add_argument("--lifecycle", action="store_true", help="run the daemon lifecycle acceptance suite")
     mode.add_argument("--admission", action="store_true", help="require twelve live passes before the multi-session RPC acceptance")
@@ -272,6 +274,8 @@ def main():
                         help="private fixture volume with room for the eight logical disk reservations")
     parser.add_argument("cache", type=Path, nargs="?")
     args = parser.parse_args()
+    browser_smoke=args.browser_m0_smoke
+    args.browser_m0=args.browser_m0 or browser_smoke
     cache = args.cache.resolve() if args.cache else None
     browser_manifest = None
     if args.browser_m0:
@@ -279,6 +283,8 @@ def main():
             parser.error("--browser-m0 requires --browser-rootfs")
         args.browser_rootfs = args.browser_rootfs.resolve()
         browser_manifest = json.loads(args.browser_rootfs.with_name("manifest.json").read_text())
+        if platform.system() != "Darwin" or platform.machine() != "arm64":
+            raise ValueError("browser M0 live measurements require an Apple Silicon Mac")
         if browser_manifest["arch"] != "arm64" or browser_manifest["sha256"] != sha(args.browser_rootfs):
             raise ValueError("browser image architecture or digest mismatch")
     env = dict(os.environ, TMPDIR="/tmp")
@@ -311,6 +317,16 @@ def main():
         subprocess.run(["codesign", "-d", "--entitlements", "-", helper], check=True)
         print("kernel", KERNEL, "initrd", initrd, "guestd", sha(guestd), "helper", sha(helper), flush=True)
         if args.browser_m0:
+            input_rejections = root / "browser-input-rejections"
+            input_rejections.mkdir()
+            bad_image = input_rejections / "browser-rootfs.img"
+            bad_image.write_bytes(b"synthetic browser boundary fixture")
+            for invalid in ({"arch": "amd64", "sha256": sha(bad_image)}, {"arch": "arm64", "sha256": "00" * 32}):
+                bad_image.with_name("manifest.json").write_text(json.dumps(invalid))
+                refused = subprocess.run([sys.executable, __file__, "--browser-m0", "--browser-rootfs", str(bad_image)], cwd=REPO,
+                                         env=env, capture_output=True, text=True, timeout=10)
+                if refused.returncode == 0 or "browser image architecture or digest mismatch" not in refused.stderr:
+                    raise RuntimeError("browser image boundary refusal missing")
             report = root / "runtime-report.json"
             env.update(L3_FIXTURE=str(root), L3_HELPER=str(helper), L3_KERNEL_SHA256=KERNEL, L3_INITRD_SHA256=initrd,
                        L3_BROWSER_ROOTFS=str(args.browser_rootfs), L3_BROWSER_SHA256=browser_manifest["sha256"],
@@ -318,12 +334,19 @@ def main():
                        L3_OS_BUILD=subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip(),
                        L3_SOURCE_COMMIT=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip(),
                        L3_SOURCE_DIRTY=str(bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=REPO))).lower())
+            rejection = subprocess.run(["cargo", "test", "--release", "--locked", "-p", "atomium-vm-proto", "--test", "macos_live", "browser_m0_rejects_untrusted_media_and_profiles", "--", "--exact", "--ignored", "--nocapture"], cwd=REPO, env=env, timeout=300)
+            rejection_report = root / "browser-rejections.json"
+            if rejection.returncode or not rejection_report.exists() or json.loads(rejection_report.read_text())["passed"] != 6:
+                raise RuntimeError("browser M0 refusal checks failed")
             result = subprocess.run(["cargo", "test", "--release", "--locked", "-p", "atomium-vm-proto", "--test", "macos_live",
-                                     "browser_m0_cold_start_and_sandbox", "--", "--exact", "--ignored", "--nocapture"],
+                                     "browser_m0_smoke" if browser_smoke else "browser_m0_cold_start_and_sandbox", "--", "--exact", "--ignored", "--nocapture"],
                                     cwd=REPO, env=env, timeout=1200)
             if not report.exists():
                 raise RuntimeError("fresh browser runtime report missing")
             measurements = json.loads(report.read_text())
+            measurements["media_rejections"] = json.loads(rejection_report.read_text())
+            measurements["input_rejections"] = {"architecture_mismatch": True, "digest_mismatch": True}
+            report.write_text(json.dumps(measurements, indent=2) + "\n")
             destination = args.browser_rootfs.with_name("runtime-report.json")
             temporary = destination.with_suffix(".json.tmp")
             temporary.write_bytes(report.read_bytes())
@@ -331,7 +354,7 @@ def main():
             for encoded in report.parent.glob("font-round-*.png.base64"):
                 png = args.browser_rootfs.parent / encoded.with_suffix("").name
                 png.write_bytes(base64.b64decode(encoded.read_bytes(), validate=True))
-            if result.returncode or measurements["sample_count"] != 10 or not measurements["pass"]:
+            if result.returncode or measurements["sample_count"] != (1 if browser_smoke else 10) or measurements["kind"] != ("smoke" if browser_smoke else "full") or not measurements["pass"]:
                 raise RuntimeError("browser M0 measured acceptance failed; see runtime-report.json")
             return
         if args.lifecycle or args.live_probes or args.admission:

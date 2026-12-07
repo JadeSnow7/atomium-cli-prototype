@@ -139,6 +139,9 @@ pub enum HostToGuest {
     BrowserM0 {
         deny_userns: bool,
     },
+    BrowserM0Observe,
+    BrowserM0MeasureFonts,
+    BrowserM0Finish,
     Ping,
     SyncClock {
         unix_seconds: i64,
