@@ -16,6 +16,12 @@ from check_tools import verify_tools
 EPOCH = 1735689600
 MAX_IMAGE = 240 << 20
 EMOJI = "😀😊🚀✅🎉🔒"
+# The arm64 boot probe is sensitive to decompression cost. Keep its measured
+# Zstandard profile separate from the existing amd64 XZ artifact profile.
+COMPRESSION = {
+    "arm64": {"codec": "zstd", "block_bytes": 1048576, "options": ["-Xcompression-level", "19"]},
+    "amd64": {"codec": "xz", "block_bytes": 1048576, "options": []},
+}
 
 
 def sha(path):
@@ -202,8 +208,10 @@ def build(out, arch, lock, round_number):
                 os.utime(path, (EPOCH, EPOCH))
         subprocess.run(["fc-cache", "--sysroot", root, "-r"], check=True, env={**os.environ, "SOURCE_DATE_EPOCH": str(EPOCH)})
         image = out / f"browser-rootfs-{round_number}-{root.name}.img"
+        compression = COMPRESSION[arch]
         subprocess.run(["mksquashfs", root, image, "-noappend", "-all-root", "-no-xattrs", "-no-progress",
-                        "-processors", "2", "-comp", "xz", "-b", "1048576", "-mkfs-time", str(EPOCH),
+                        "-processors", "2", "-comp", compression["codec"],
+                        "-b", str(compression["block_bytes"]), *compression["options"], "-mkfs-time", str(EPOCH),
                         "-all-time", str(EPOCH)], check=True, stdout=subprocess.DEVNULL)
         return image, font_report, elf
 
@@ -231,6 +239,7 @@ def main():
               "size_bytes": image.stat().st_size, "size_limit_bytes": MAX_IMAGE,
               "source_date_epoch": EPOCH, "chromium_version": next(p["version"] for p in lock["packages"] if p["name"] == "chromium"),
               "packages": lock["packages"], "fonts": results[0][1], "elf": results[0][2],
+              "compression": COMPRESSION[args.arch],
               "reproducible_sha256": digests, "tools": {"mksquashfs": subprocess.check_output(["mksquashfs", "-version"], text=True).splitlines()[0],
               "fonttools": __import__("fontTools").__version__}, "tool_lock": tool_lock,
               "tool_lock_sha256": sha(Path(__file__).with_name("tools-arm64.lock.json")),
