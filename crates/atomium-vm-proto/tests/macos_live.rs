@@ -27,6 +27,158 @@ use std::{
     time::{Duration, Instant},
 };
 const DISK_GEN: u64 = 41;
+const BROWSER_M0_COLD_START_P95_MAX_MS: f64 = 2200.0;
+const BROWSER_M0_CHROMIUM_PSS_MAX_KIB: u64 = 450 * 1024;
+const BROWSER_M0_HOST_IDLE_RSS_MAX_KIB: u64 = 900 * 1024;
+const CHROMIUM_REQUIRED_GROUPS: [&str; 5] = ["browser", "renderer", "gpu", "utility", "zygote"];
+
+fn extract_chromium_pss_kib(after_idle: &serde_json::Value) -> io::Result<u64> {
+    let memory = after_idle
+        .get("memory")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| error("after_idle.memory missing"))?;
+    let denied = memory
+        .get("smaps_permission_denied_by_errno")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| error("smaps_permission_denied_by_errno missing"))?;
+    if !denied.is_empty() {
+        return Err(error("Guest smaps_rollup permission denied"));
+    }
+    let meminfo = memory
+        .get("meminfo_kib")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| error("after_idle.memory.meminfo_kib missing"))?;
+    if meminfo
+        .get("SwapCached")
+        .and_then(serde_json::Value::as_u64)
+        != Some(0)
+    {
+        return Err(error("Guest SwapCached nonzero or missing"));
+    }
+    let vmstat = memory
+        .get("vmstat")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| error("after_idle.memory.vmstat missing"))?;
+    for key in ["pswpin", "pswpout"] {
+        if vmstat.get(key).and_then(serde_json::Value::as_u64) != Some(0) {
+            return Err(error("Guest vmstat swap counter nonzero or missing"));
+        }
+    }
+    let groups = memory
+        .get("process_groups_kib")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| error("after_idle.memory.process_groups_kib missing"))?;
+    for (name, group) in groups {
+        if !CHROMIUM_REQUIRED_GROUPS.contains(&name.as_str())
+            && !matches!(name.as_str(), "browser_other" | "guest_other")
+        {
+            return Err(error("unexpected process group in after_idle.memory"));
+        }
+        let counters = group
+            .as_object()
+            .ok_or_else(|| error("process group counters must be an object"))?;
+        if counters.get("Swap").and_then(serde_json::Value::as_u64) != Some(0)
+            || counters.get("SwapPss").and_then(serde_json::Value::as_u64) != Some(0)
+        {
+            return Err(error("Guest process swap nonzero or missing"));
+        }
+    }
+    let mut total_pss_kib = 0u64;
+    for name in CHROMIUM_REQUIRED_GROUPS {
+        let counters = groups
+            .get(name)
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| error("required Chromium process group missing"))?;
+        let count = counters
+            .get("process_count")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| error("Chromium process_count missing"))?;
+        if count == 0 {
+            return Err(error("Chromium process group has zero processes"));
+        }
+        let pss = counters
+            .get("Pss")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| error("Chromium group Pss missing"))?;
+        total_pss_kib = total_pss_kib
+            .checked_add(pss)
+            .ok_or_else(|| error("Chromium PSS sum overflow"))?;
+    }
+    if let Some(other) = groups.get("browser_other") {
+        let counters = other
+            .as_object()
+            .ok_or_else(|| error("browser_other counters must be an object"))?;
+        let pss = counters
+            .get("Pss")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| error("browser_other Pss missing"))?;
+        total_pss_kib = total_pss_kib
+            .checked_add(pss)
+            .ok_or_else(|| error("Chromium PSS sum overflow"))?;
+    }
+    if total_pss_kib == 0 {
+        return Err(error("Chromium total PSS must be positive"));
+    }
+    Ok(total_pss_kib)
+}
+
+#[derive(Debug, PartialEq)]
+struct BrowserM0Evaluation {
+    sample_count: usize,
+    cold_start_p95_ms: Option<f64>,
+    max_chromium_pss_kib: Option<u64>,
+    max_idle_rss_kib: Option<u64>,
+    pass: bool,
+}
+
+fn evaluate_browser_m0(
+    expected_samples: usize,
+    smoke: bool,
+    rounds: &[serde_json::Value],
+    failure: Option<&str>,
+) -> BrowserM0Evaluation {
+    let mut times = rounds
+        .iter()
+        .filter_map(|s| s["cold_ms"].as_f64())
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .collect::<Vec<_>>();
+    times.sort_by(f64::total_cmp);
+    let cold_start_p95_ms =
+        (!smoke && expected_samples == 10 && times.len() == 10).then(|| times[9]);
+    let pss_samples = rounds
+        .iter()
+        .filter_map(|s| s["chromium_pss_kib"].as_u64())
+        .filter(|&x| x > 0)
+        .collect::<Vec<_>>();
+    let max_chromium_pss_kib = (pss_samples.len() == rounds.len())
+        .then(|| pss_samples.iter().copied().max())
+        .flatten();
+    let rss_samples = rounds
+        .iter()
+        .filter_map(|s| s["idle_rss_kib"].as_u64())
+        .filter(|&x| x > 0)
+        .collect::<Vec<_>>();
+    let max_idle_rss_kib = (rss_samples.len() == rounds.len())
+        .then(|| rss_samples.iter().copied().max())
+        .flatten();
+    let complete = rounds.len() == expected_samples
+        && failure.is_none()
+        && times.len() == expected_samples
+        && pss_samples.len() == expected_samples
+        && rss_samples.len() == expected_samples;
+    let pass = complete
+        && (smoke
+            || cold_start_p95_ms.is_some_and(|x| x <= BROWSER_M0_COLD_START_P95_MAX_MS)
+                && max_chromium_pss_kib.is_some_and(|x| x <= BROWSER_M0_CHROMIUM_PSS_MAX_KIB)
+                && max_idle_rss_kib.is_some_and(|x| x <= BROWSER_M0_HOST_IDLE_RSS_MAX_KIB));
+    BrowserM0Evaluation {
+        sample_count: times.len(),
+        cold_start_p95_ms,
+        max_chromium_pss_kib,
+        max_idle_rss_kib,
+        pass,
+    }
+}
 fn error(msg: &'static str) -> io::Error {
     io::Error::other(msg)
 }
@@ -777,8 +929,10 @@ fn measure_browser_m0(expected_samples: usize) -> io::Result<()> {
                 .parse()
                 .map_err(io::Error::other)?;
             let after_idle = observe(&mut stream)?;
-            debug_stages.last_mut().expect("round stage exists")["about_blank_idle_rss_kib"] =
-                json!(rss_kib);
+            let chromium_pss_kib = extract_chromium_pss_kib(&after_idle)?;
+            let stage_entry = debug_stages.last_mut().expect("round stage exists");
+            stage_entry["about_blank_idle_rss_kib"] = json!(rss_kib);
+            stage_entry["about_blank_chromium_pss_kib"] = json!(chromium_pss_kib);
             write_frame(&mut stream, DISK_GEN, &HostToGuest::BrowserM0MeasureFonts)?;
             let mut png = String::new();
             let sandbox = loop {
@@ -831,7 +985,7 @@ fn measure_browser_m0(expected_samples: usize) -> io::Result<()> {
                 png,
             )?;
             Ok(
-                json!({"round":round+1,"cold_ms":cold_ms,"idle_rss_kib":rss_kib,"idle_page":"about:blank","artifact_timings_ms":artifact_timings,"smoke_boot_xpc":boot_xpc.map(|(_, rss)| json!({"rss_kib":rss,"cold_start_includes_diagnostic_latency":true})),"sandbox":sandbox,"before_idle":before_idle,"after_idle":after_idle,"userns_negative":userns_negative,"stages_ms":{"host_sealed":sealed_ms,"vm_ready":vm_ready_ms,"cdp_ready":cold_ms},"normal_stop":round%2==0,"helper_group_empty":true,"helper_and_vz_stopped":true}),
+                json!({"round":round+1,"cold_ms":cold_ms,"chromium_pss_kib":chromium_pss_kib,"idle_rss_kib":rss_kib,"idle_page":"about:blank","artifact_timings_ms":artifact_timings,"smoke_boot_xpc":boot_xpc.map(|(_, rss)| json!({"rss_kib":rss,"cold_start_includes_diagnostic_latency":true})),"sandbox":sandbox,"before_idle":before_idle,"after_idle":after_idle,"userns_negative":userns_negative,"stages_ms":{"host_sealed":sealed_ms,"vm_ready":vm_ready_ms,"cdp_ready":cold_ms},"normal_stop":round%2==0,"helper_group_empty":true,"helper_and_vz_stopped":true}),
             )
         })();
         match measured {
@@ -845,26 +999,17 @@ fn measure_browser_m0(expected_samples: usize) -> io::Result<()> {
             }
         }
     }
-    let mut times = rounds
-        .iter()
-        .filter_map(|s| s["cold_ms"].as_f64())
-        .collect::<Vec<_>>();
-    times.sort_by(f64::total_cmp);
-    let p95 = (times.len() == 10).then(|| times[9]);
-    let rss = rounds
-        .iter()
-        .filter_map(|s| s["idle_rss_kib"].as_u64())
-        .max();
-    let pass = rounds.len() == expected_samples
-        && failure.is_none()
-        && (smoke || p95.is_some_and(|x| x <= 2200.0) && rss.is_some_and(|x| x <= 450 * 1024));
-    let report = json!({"schema_version":1,"kind":if smoke {"smoke"}else{"full"},"thresholds_verified":!smoke,"expected_samples":expected_samples,"rounds":rounds,"debug_stages":debug_stages,"sample_count":times.len(),"cold_start_p95_ms":p95,"max_idle_rss_kib":rss,"failure":failure,"pass":pass,"cache_condition":"fresh VM/profile; host filesystem cache retained","build_profile":"release","image_sha256":env::var("L3_BROWSER_SHA256").map_err(io::Error::other)?,"kernel_sha256":env::var("L3_KERNEL_SHA256").map_err(io::Error::other)?,"initrd_sha256":env::var("L3_INITRD_SHA256").map_err(io::Error::other)?,"helper_sha256":env::var("L3_HELPER_SHA256").map_err(io::Error::other)?,"os_build":env::var("L3_OS_BUILD").map_err(io::Error::other)?,"arch":env::consts::ARCH,"source_commit":env::var("L3_SOURCE_COMMIT").map_err(io::Error::other)?,"source_dirty":env::var("L3_SOURCE_DIRTY").map_err(io::Error::other)?});
+    let eval = evaluate_browser_m0(expected_samples, smoke, &rounds, failure.as_deref());
+    let report = json!({"schema_version":1,"kind":if smoke {"smoke"}else{"full"},"thresholds_verified":!smoke,"expected_samples":expected_samples,"rounds":rounds,"debug_stages":debug_stages,"sample_count":eval.sample_count,"cold_start_p95_ms":eval.cold_start_p95_ms,"max_chromium_pss_kib":eval.max_chromium_pss_kib,"max_idle_rss_kib":eval.max_idle_rss_kib,"thresholds":{"cold_start_p95_ms_max":BROWSER_M0_COLD_START_P95_MAX_MS,"chromium_pss_kib_max":BROWSER_M0_CHROMIUM_PSS_MAX_KIB,"idle_rss_kib_max":BROWSER_M0_HOST_IDLE_RSS_MAX_KIB},"failure":failure,"pass":eval.pass,"cache_condition":"fresh VM/profile; host filesystem cache retained","build_profile":"release","image_sha256":env::var("L3_BROWSER_SHA256").map_err(io::Error::other)?,"kernel_sha256":env::var("L3_KERNEL_SHA256").map_err(io::Error::other)?,"initrd_sha256":env::var("L3_INITRD_SHA256").map_err(io::Error::other)?,"helper_sha256":env::var("L3_HELPER_SHA256").map_err(io::Error::other)?,"os_build":env::var("L3_OS_BUILD").map_err(io::Error::other)?,"arch":env::consts::ARCH,"source_commit":env::var("L3_SOURCE_COMMIT").map_err(io::Error::other)?,"source_dirty":env::var("L3_SOURCE_DIRTY").map_err(io::Error::other)?});
     fs::write(
         report_path,
         serde_json::to_vec_pretty(&report).map_err(io::Error::other)?,
     )?;
     println!("browser_m0_report={report}");
-    assert!(pass, "browser M0 acceptance thresholds or evidence failed");
+    assert!(
+        eval.pass,
+        "browser M0 acceptance thresholds or evidence failed"
+    );
     Ok(())
 }
 
@@ -975,4 +1120,136 @@ fn browser_m0_rejects_untrusted_media_and_profiles() -> io::Result<()> {
         b"{\"passed\":6,\"workspace_unchanged\":true,\"no_vm_started\":true}",
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod browser_m0_threshold_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_after_idle() -> serde_json::Value {
+        json!({
+            "memory": {
+                "smaps_permission_denied_by_errno": {},
+                "meminfo_kib": { "SwapCached": 0 },
+                "vmstat": { "pswpin": 0, "pswpout": 0 },
+                "process_groups_kib": {
+                    "browser": { "process_count": 1, "Pss": 136_000, "Swap": 0, "SwapPss": 0 },
+                    "renderer": { "process_count": 3, "Pss": 134_000, "Swap": 0, "SwapPss": 0 },
+                    "gpu": { "process_count": 1, "Pss": 52_000, "Swap": 0, "SwapPss": 0 },
+                    "utility": { "process_count": 2, "Pss": 43_000, "Swap": 0, "SwapPss": 0 },
+                    "zygote": { "process_count": 3, "Pss": 37_000, "Swap": 0, "SwapPss": 0 },
+                    "guest_other": { "process_count": 3, "Pss": 99_999, "Swap": 0, "SwapPss": 0 }
+                }
+            }
+        })
+    }
+
+    fn ten_rounds(
+        cold_ms: f64,
+        chromium_pss_kib: u64,
+        idle_rss_kib: u64,
+    ) -> Vec<serde_json::Value> {
+        (0..10)
+            .map(|i| {
+                json!({
+                    "round": i + 1,
+                    "cold_ms": cold_ms,
+                    "chromium_pss_kib": chromium_pss_kib,
+                    "idle_rss_kib": idle_rss_kib,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn extract_chromium_pss_sums_required_groups_and_excludes_guest_other() {
+        let after_idle = sample_after_idle();
+        assert_eq!(
+            extract_chromium_pss_kib(&after_idle).unwrap(),
+            136_000 + 134_000 + 52_000 + 43_000 + 37_000
+        );
+
+        let mut with_other = sample_after_idle();
+        with_other["memory"]["process_groups_kib"]["browser_other"] =
+            json!({ "process_count": 1, "Pss": 1_024, "Swap": 0, "SwapPss": 0 });
+        assert_eq!(
+            extract_chromium_pss_kib(&with_other).unwrap(),
+            136_000 + 134_000 + 52_000 + 43_000 + 37_000 + 1_024
+        );
+    }
+
+    #[test]
+    fn extract_chromium_pss_rejects_permission_denied_swap_and_missing_groups() {
+        let mut denied = sample_after_idle();
+        denied["memory"]["smaps_permission_denied_by_errno"]["13"] = json!(1);
+        assert!(extract_chromium_pss_kib(&denied).is_err());
+
+        let mut swap_cached = sample_after_idle();
+        swap_cached["memory"]["meminfo_kib"]["SwapCached"] = json!(4);
+        assert!(extract_chromium_pss_kib(&swap_cached).is_err());
+
+        let mut pswpout = sample_after_idle();
+        pswpout["memory"]["vmstat"]["pswpout"] = json!(1);
+        assert!(extract_chromium_pss_kib(&pswpout).is_err());
+
+        let mut group_swap = sample_after_idle();
+        group_swap["memory"]["process_groups_kib"]["renderer"]["SwapPss"] = json!(4);
+        assert!(extract_chromium_pss_kib(&group_swap).is_err());
+
+        let mut missing_group = sample_after_idle();
+        missing_group["memory"]["process_groups_kib"]
+            .as_object_mut()
+            .unwrap()
+            .remove("renderer");
+        assert!(extract_chromium_pss_kib(&missing_group).is_err());
+
+        let mut zero_count = sample_after_idle();
+        zero_count["memory"]["process_groups_kib"]["gpu"]["process_count"] = json!(0);
+        assert!(extract_chromium_pss_kib(&zero_count).is_err());
+
+        let mut unknown_group = sample_after_idle();
+        unknown_group["memory"]["process_groups_kib"]["mystery"] =
+            json!({ "process_count": 1, "Pss": 100, "Swap": 0, "SwapPss": 0 });
+        assert!(extract_chromium_pss_kib(&unknown_group).is_err());
+    }
+
+    #[test]
+    fn evaluate_browser_m0_accepts_exact_boundaries_and_rejects_overflows() {
+        let exact = ten_rounds(
+            BROWSER_M0_COLD_START_P95_MAX_MS,
+            BROWSER_M0_CHROMIUM_PSS_MAX_KIB,
+            BROWSER_M0_HOST_IDLE_RSS_MAX_KIB,
+        );
+        let eval = evaluate_browser_m0(10, false, &exact, None);
+        assert!(eval.pass);
+        assert_eq!(eval.sample_count, 10);
+        assert_eq!(eval.cold_start_p95_ms, Some(2200.0));
+        assert_eq!(eval.max_chromium_pss_kib, Some(450 * 1024));
+        assert_eq!(eval.max_idle_rss_kib, Some(900 * 1024));
+
+        // Orthogonal threshold breaches: each axis independently fails acceptance.
+        let mut slow = exact.clone();
+        slow[9]["cold_ms"] = json!(2200.01);
+        assert!(!evaluate_browser_m0(10, false, &slow, None).pass);
+
+        let mut high_pss = exact.clone();
+        high_pss[4]["chromium_pss_kib"] = json!(BROWSER_M0_CHROMIUM_PSS_MAX_KIB + 1);
+        assert!(!evaluate_browser_m0(10, false, &high_pss, None).pass);
+
+        let mut high_rss = exact.clone();
+        high_rss[2]["idle_rss_kib"] = json!(BROWSER_M0_HOST_IDLE_RSS_MAX_KIB + 1);
+        assert!(!evaluate_browser_m0(10, false, &high_rss, None).pass);
+
+        // Missing sample or recorded failure must fail.
+        assert!(!evaluate_browser_m0(10, false, &exact[..9], None).pass);
+        assert!(!evaluate_browser_m0(10, false, &exact, Some("probe error")).pass);
+
+        // Smoke mode records metrics without asserting full-suite P95 thresholds.
+        let smoke = evaluate_browser_m0(1, true, &exact[..1], None);
+        assert!(smoke.pass);
+        assert_eq!(smoke.cold_start_p95_ms, None);
+        assert_eq!(smoke.max_chromium_pss_kib, Some(450 * 1024));
+        assert_eq!(smoke.max_idle_rss_kib, Some(900 * 1024));
+    }
 }

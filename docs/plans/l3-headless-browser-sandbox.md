@@ -568,7 +568,7 @@ Linux 宿主机下 `Ctrl` 直接保持 `Ctrl`，仅对 `Ctrl+V` / `Ctrl+C` 应�
 本卡交付离线镜像构建、受信 BrowserThin 规格与物理 Mac 探测夹具。M0 使用固定动作驱动 CDP；`browserd` 产品实现从 M1 开始。验收细节、写范围和证据模板以 [M0 任务卡](../collab/tasks/browser-m0-thin-image.md) 为准。
 
 - 两个架构分别验证锁定 SHA-256、ELF 架构、运行库闭包、字体样本和镜像 ≤240 MiB。
-- 在 Apple Silicon 签名 helper 上串行启动十个全新 VM 与易失 Profile，宿主从启动请求（含制品校验、封存、引导）计到收到 `about:blank` 目标存在且 `Browser.getVersion` 成功的即时回执。按最近秩统计，P95 即第十项，须 ≤2.2 s。每轮再空闲 30 s 采样 VZ XPC RSS，十轮最大值 ≤450 MiB。
+- 在 Apple Silicon 签名 helper 上串行启动十个全新 VM 与易失 Profile，宿主从启动请求（含制品校验、封存、引导）计到收到 `about:blank` 目标存在且 `Browser.getVersion` 成功的即时回执。按最近秩统计，P95 即第十项，须 ≤ 2200 ms。每轮再空闲 30 s 后，按两项正交硬阈值验收空闲内存（Owner 方案 A）：（1）Guest 内 Chromium 进程组总 PSS（`after_idle.memory.process_groups_kib` 汇总 `browser` + `renderer` + `gpu` + `utility` + `zygote`，含可能出现的 `browser_other`，且零 `smaps_rollup` 权限拒绝、零 Guest swap）十轮最大值 ≤ 450 MiB；（2）健康无压宿主机（`kern.memorystatus_vm_pressure_level == 1`）未压缩 VZ XPC 空闲 RSS（`max_idle_rss_kib`）十轮最大值 ≤ 900 MiB。
 - 由 PID 1 观察器核验 §6 P13 的 renderer 和外层对照，另跑文件系统及 AF_VSOCK 拒绝反例、UserNS 不可用与介质篡改反例。amd64 构建只作为制品证据，运行结果标注对应硬件。
 
 现有回归入口为 `cargo test --locked -p atomium-vm-proto -p atomium-runtime -p atomium-guestd` 和 `swift test --disable-sandbox --package-path native-helpers/macos-vm-host`。以下三个命令是 M0 待交付的验收入口，构建机分别生成两套制品，物理机驱动验证输入镜像同目录的锁清单；失败、样本不足或误跳过必须非零退出。
