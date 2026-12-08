@@ -13,8 +13,11 @@ auth:
   a3_dependencies: []
 context_refs: [ADR_0002, "BROWSER_SPEC#§3,§6,§7", ADR_0001, L3_1, L3_5, "RES_GOV#§1,§3", CHARTER, TASK_TPL]
 write_scope:
+  - Cargo.lock
   - scripts/build_browser_rootfs.py
   - scripts/browser_rootfs/**
+  - crates/atomium-vm-proto/Cargo.toml
+  - crates/atomium-vm-proto/src/artifact.rs
   - crates/atomium-vm-proto/src/lib.rs
   - crates/atomium-vm-proto/tests/macos_live.rs
   - crates/atomium-vm-proto/tests/macos/verify.py
@@ -22,10 +25,14 @@ write_scope:
   - crates/atomium-guestd/src/lib.rs
   - crates/atomium-guestd/src/linux.rs
   - crates/atomium-guestd/examples/browser_m0.rs
+  - crates/atomiumd/src/l3/resources.rs
   - native-helpers/macos-vm-host/Sources/AtomiumVmCore/Protocol.swift
   - native-helpers/macos-vm-host/Sources/AtomiumVmCore/Configuration.swift
   - native-helpers/macos-vm-host/Tests/AtomiumVmCoreTests/CoreTests.swift
   - docs/plans/l3-headless-browser-sandbox.md
+  - docs/collab/INDEX.md
+  - docs/collab/adr/0002-l3-headless-browser-sandbox.md
+  - docs/collab/tasks/browser-m0-performance.md
   - docs/collab/tasks/browser-m0-thin-image.md
 updated_at: "2026-12-08T11:22:00+08:00"
 ---
@@ -40,7 +47,7 @@ updated_at: "2026-12-08T11:22:00+08:00"
 | --- | --- |
 | F1 · 双架构镜像 | 对 Debian `arm64`、`amd64` 分别锁定 Chromium、依赖包、字体及构建工具版本与摘要。各架构在两个干净目录重建，SHA-256 相同。每份 SquashFS 文件 ≤ 251658240 字节，保留分发所需许可。核对 ELF 架构、解释器、递归依赖及 ICU、pak、证书、字体缓存、无身份数据的种子 Profile。两个架构分别给出构建结果。 |
 | F2 · 真实引导 | 受信夹具选择 2 vCPU / 2048 MiB；helper 校验最终 VZ 配置为 Zero-NIC。Guest PID 1 为浏览器子进程准备只读运行根，使加载器、动态库和字体在该进程内按镜像绝对路径可见；工作盘仍为第 0 盘。验证只读 SquashFS、256 MiB `/dev/shm`、128 MiB Profile tmpfs、Guest 无活动 swap。缺省 CLI 配置仍为 1 vCPU / 512 MiB。只读提取走原有单工作盘路径。 |
-| F3 · 冷启动与内存 | 在有签名 helper 的 Apple Silicon 物理机串行运行 10 轮，每轮使用全新 VM 和易失 Profile。宿主用单调时钟从发出本轮启动请求（含本轮制品校验、封存、VM 引导）计时，到收到 `about:blank` 目标存在且 CDP `Browser.getVersion` 成功的即时回执为止。记录全部样本并注明宿主文件缓存条件。最近秩 P95 即排序第 10 项，须 ≤ 2200 ms。每轮另等空闲 30 s 后按该 VM 身份取宿主 VZ XPC RSS 与 Guest `after_idle.memory`，按 Owner 批准的方案 A 以两项正交硬阈值判定：（1）Guest Chromium 进程组总 PSS（`browser` + `renderer` + `gpu` + `utility` + `zygote`，含可能出现的 `browser_other`；要求零 `smaps_rollup` 权限拒绝、零 Guest swap）最大值 ≤ 450 MiB；（2）健康无压宿主机（`kern.memorystatus_vm_pressure_level == 1`）未压缩宿主 VZ XPC 空闲 RSS 最大值 ≤ 900 MiB。缺样本、超时或关联不到 XPC 时该轮失败。 |
+| F3 · 冷启动与内存 | 在有签名 helper 的 Apple Silicon 物理机串行运行 10 轮，每轮使用全新 VM 和易失 Profile。宿主用单调时钟从发出本轮启动请求（含本轮制品校验、封存、VM 引导）计时，到收到 `about:blank` 目标存在且 CDP `Browser.getVersion` 成功的即时回执为止。记录全部样本并注明宿主文件缓存条件。最近秩 P95 即排序第 10 项，须 ≤ 2200 ms。每轮另等空闲 30 s 后按该 VM 身份取宿主 VZ XPC RSS 与 Guest `after_idle.memory`，按 Owner 批准的方案 A 以两项正交硬阈值判定：（1）Guest Chromium 进程组总 PSS（`browser` + `renderer` + `gpu` + `utility` + `zygote`，含可能出现的 `browser_other`；要求零 `smaps_rollup` 权限拒绝、零 `vanished_processes`、renderer 组计数与 CDP `renderer_count` 一致、零 Guest swap）最大值 ≤ 450 MiB；（2）健康无压宿主机（每轮空闲前与 RSS 采样点均由测试程序化读取并强制断言 `kern.memorystatus_vm_pressure_level == 1`，非 1 或缺失即失败）未压缩宿主 VZ XPC 空闲 RSS 最大值 ≤ 900 MiB。缺样本、超时或关联不到 XPC 时该轮失败。 |
 | F4 · 字体与回收 | 以合成离线页覆盖常用 GB2312 汉字、Regular/Bold、中英混排和约定的 Emoji 序列；核对测试字符覆盖、实际选用字体和渲染样张，缺字数为 0。关闭及异常终止各验一次，检查 Guest 后代退出、宿主 helper 进程组为空与 VZ 停止。 |
 | R1 · 镜像与档位拒绝 | 错误摘要、架构不匹配、可写 Rootfs、角色错位或重复、未知 profile、在只读提取模式选择 BrowserThin 均须失败。测试证明拒绝发生在启动 Chromium 前，已有工作盘未被格式化或改写。 |
 | R2 · 真实渲染器沙盒 | Guest PID 1 的夹具观察器在本轮 Chromium 后代中识别实际 renderer，仅回传判定与计数。核验 NNP=1、有效 capabilities=0，和经 `restrict_agent` 的对照进程比较 UserNS 标识/映射及额外 seccomp 过滤层或等价的 Chromium 内部沙盒证据。另由同一外层限制下的测试子进程分别验证 AF_VSOCK 被拒、写只读挂载返回 EROFS。配对夹具禁用 UserNS 后须拒绝浏览器就绪。零 `--no-sandbox`、零公开调试端口。 |
@@ -48,6 +55,8 @@ updated_at: "2026-12-08T11:22:00+08:00"
 ### 2. 可行性确认与偏差
 
 构建需要锁定的 Linux 打包环境和两种架构的包。真机需要 arm64 macOS、Virtualization.framework、现有 virtualization entitlement 的测试 helper、Apple SDK 和 `aarch64-unknown-linux-musl` 工具链。开工先用小镜像验证浏览器子树的运行根与 UserNS，再计入完整字体和 Profile；只增补锁定内核实际所需的 SquashFS 模块依赖。实施者在目标机记录工具版本、磁盘水位及真机可用性。使用无账户的本地夹具即可完成本卡；如需授予新的系统权限，由 Owner 执行该 A3 步骤。
+
+- **已批准的 A1 集成范围偏差（RG-3 语义统一与性能优化合并）**：PR #11 合并 `main`（含 PR #10 RG-1..3）时同步纳入 `crates/atomiumd/src/l3/resources.rs`（`VmRole::BrowserThin` 记账、2 台浏览器软限、Yellow 水位限 1 台及 256 MiB 救援预留，仅作与 RG-3 `VmRole` 对齐的账本底座，当前业务入口 `L3VmConfig::prepare_media` 显式拒绝浏览器角色，不构成 M3 业务准入开放）、`crates/atomium-vm-proto/{Cargo.toml,src/artifact.rs}` 与 `Cargo.lock`（复用既有 `sha2 0.11.1` 家族的 Apple Silicon 硬件 SHA-256 加速与 APFS CoW 封存）以及 `docs/collab/{INDEX.md,adr/0002-l3-headless-browser-sandbox.md,tasks/browser-m0-performance.md}`，以上路径均已补列于本卡 `write_scope` 并经 R2 复核。
 
 ### 3. 当前事实基线
 

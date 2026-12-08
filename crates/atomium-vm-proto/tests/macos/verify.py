@@ -354,7 +354,20 @@ def main():
             for encoded in report.parent.glob("font-round-*.png.base64"):
                 png = args.browser_rootfs.parent / encoded.with_suffix("").name
                 png.write_bytes(base64.b64decode(encoded.read_bytes(), validate=True))
-            if result.returncode or measurements["sample_count"] != (1 if browser_smoke else 10) or measurements["kind"] != ("smoke" if browser_smoke else "full") or not measurements["pass"]:
+            expected_thresholds = {
+                "cold_start_p95_ms_max": 2200.0,
+                "chromium_pss_kib_max": 450 * 1024,
+                "idle_rss_kib_max": 900 * 1024,
+                "host_pressure_level_required": 1,
+            }
+            thresholds_ok = browser_smoke or (
+                measurements.get("thresholds_verified") is True
+                and measurements.get("host_pressure_healthy") is True
+                and measurements.get("thresholds") == expected_thresholds
+            )
+            if (result.returncode or measurements["sample_count"] != (1 if browser_smoke else 10)
+                    or measurements["kind"] != ("smoke" if browser_smoke else "full")
+                    or not thresholds_ok or not measurements["pass"]):
                 raise RuntimeError("browser M0 measured acceptance failed; see runtime-report.json")
             return
         if args.lifecycle or args.live_probes or args.admission:
