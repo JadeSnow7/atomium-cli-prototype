@@ -15,9 +15,17 @@ public struct DiskSpec: Codable, Sendable {
     enum CodingKeys: String, CodingKey { case role, path, readOnly = "read_only", generation, initialize, sha256 }
 }
 public enum VmRole: String, Codable, Sendable {
-    case probe, extract, standard, heavy
+    case probe, extract, standard, heavy, browserThin = "browser_thin"
+    var cpuCount: Int {
+        switch self { case .browserThin: return 2; default: return 1 }
+    }
     var memorySize: UInt64 {
-        switch self { case .probe, .extract: return 256 << 20; case .standard: return 512 << 20; case .heavy: return 1536 << 20 }
+        switch self {
+        case .probe, .extract: return 256 << 20
+        case .standard: return 512 << 20
+        case .heavy: return 1536 << 20
+        case .browserThin: return 2048 << 20
+        }
     }
 }
 public struct VmSpec: Codable, Sendable {
@@ -27,6 +35,9 @@ public struct VmSpec: Codable, Sendable {
     public let kernel: ArtifactSpec
     public let initrd: ArtifactSpec
     public let disks: [DiskSpec]
+    public init(role: VmRole, mode: VmMode, generation: UInt64, kernel: ArtifactSpec, initrd: ArtifactSpec, disks: [DiskSpec]) {
+        self.role = role; self.mode = mode; self.generation = generation; self.kernel = kernel; self.initrd = initrd; self.disks = disks
+    }
 }
 public struct HostMessage: Decodable, Sendable {
     public let type: String

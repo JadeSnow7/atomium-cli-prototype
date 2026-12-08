@@ -183,7 +183,7 @@ impl L3VmConfig {
         ensure!(identity == expected_manifest, "manifest changed");
         let parent = self.manifest.parent().expect("validated manifest parent");
         ensure!(
-            (role == VmRole::Extract) == retained.is_some(),
+            (role == VmRole::Extract) == retained.is_some() && !role.is_browser(),
             "invalid VM role"
         );
         // Reserve the full copy cost even when APFS can clone: cross-volume sealing remains supported.

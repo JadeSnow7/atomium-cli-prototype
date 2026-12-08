@@ -21,6 +21,7 @@ public enum VmConfiguration {
               spec.disks.first?.role == "workspace",
               Set(spec.disks.map(\.role)).count == spec.disks.count,
               Set(spec.disks.map(\.path)).count == spec.disks.count else { throw VmFailure.configuration }
+        guard spec.role != .browserThin || (spec.mode == .run && spec.disks.filter({ $0.role == "rootfs" }).count == 1 && !spec.disks.contains(where: { $0.role == "tools" })) else { throw VmFailure.configuration }
         let kernel = try store.seal(spec.kernel, name: "kernel", cancelled: cancelled)
         let initrd = try store.seal(spec.initrd, name: "initrd", cancelled: cancelled)
         var urls: [URL] = []
@@ -42,7 +43,7 @@ public enum VmConfiguration {
         }
         return .init(kernel: kernel, initrd: initrd, disks: urls)
     }
-    public static func build(_ spec: VmSpec, artifacts: PreparedArtifacts, store: ArtifactStore) throws -> BoundConfiguration {
+    static func assemble(_ spec: VmSpec, artifacts: PreparedArtifacts, store: ArtifactStore) throws -> BoundConfiguration {
         let kernel = artifacts.kernel
         let initrd = artifacts.initrd
         try store.verifyBinding(kernel)
@@ -59,8 +60,11 @@ public enum VmConfiguration {
         } else {
             boot.commandLine = command
         }
+        if spec.role == .browserThin, let index = spec.disks.firstIndex(where: { $0.role == "rootfs" }) {
+            boot.commandLine += " atomium.browser_m0=\(index)"
+        }
         config.bootLoader = boot
-        config.cpuCount = 1
+        config.cpuCount = spec.role.cpuCount
         config.memorySize = spec.role.memorySize
         config.networkDevices = []
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
@@ -77,7 +81,11 @@ public enum VmConfiguration {
         let bound = BoundConfiguration(configuration: config, kernel: kernel, initrd: initrd,
                                        disks: artifacts.disks, commandLine: boot.commandLine)
         try validate(bound, spec: spec)
-        try config.validate()
+        return bound
+    }
+    public static func build(_ spec: VmSpec, artifacts: PreparedArtifacts, store: ArtifactStore) throws -> BoundConfiguration {
+        let bound = try assemble(spec, artifacts: artifacts, store: store)
+        try bound.configuration.validate()
         return bound
     }
     /// Challenge copies of the exact configuration passed to VZ. No challenged device is attached.
@@ -106,14 +114,16 @@ public enum VmConfiguration {
     /// Review the constructed objects, including their bindings, before framework validation.
     public static func validate(_ bound: BoundConfiguration, spec: VmSpec) throws {
         let c = bound.configuration
-        guard (spec.role == .extract) == (spec.mode == .readOnlyExtract), c.networkDevices.isEmpty, c.directorySharingDevices.isEmpty,
+        guard (spec.role == .extract) == (spec.mode == .readOnlyExtract),
+              spec.role != .browserThin || (spec.mode == .run && spec.disks.filter({ $0.role == "rootfs" }).count == 1 && !spec.disks.contains(where: { $0.role == "tools" })),
+              c.networkDevices.isEmpty, c.directorySharingDevices.isEmpty,
               c.audioDevices.isEmpty, c.consoleDevices.isEmpty, c.serialPorts.isEmpty,
               c.memoryBalloonDevices.isEmpty, c.graphicsDevices.isEmpty,
               c.keyboards.isEmpty, c.pointingDevices.isEmpty,
               c.platform is VZGenericPlatformConfiguration,
               c.socketDevices.count == 1, c.socketDevices[0] is VZVirtioSocketDeviceConfiguration,
               c.entropyDevices.count == 1, c.entropyDevices[0] is VZVirtioEntropyDeviceConfiguration,
-              c.cpuCount == 1, c.memorySize == spec.role.memorySize,
+              c.cpuCount == spec.role.cpuCount, c.memorySize == spec.role.memorySize,
               let boot = c.bootLoader as? VZLinuxBootLoader,
               boot.kernelURL == bound.kernel, boot.initialRamdiskURL == bound.initrd,
               boot.commandLine == bound.commandLine,

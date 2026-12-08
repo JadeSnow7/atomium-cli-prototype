@@ -37,7 +37,7 @@ pub enum VmMode {
     Run,
     ReadOnlyExtract,
 }
-/// Chosen by the trusted daemon; the helper derives its exact VZ memory from this role.
+/// Chosen by the trusted daemon; the helper derives its exact VZ CPU and memory from this role.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum VmRole {
@@ -45,17 +45,28 @@ pub enum VmRole {
     Extract,
     Standard,
     Heavy,
+    BrowserThin,
 }
 impl VmRole {
+    pub const fn cpu_count(self) -> u32 {
+        match self {
+            Self::BrowserThin => 2,
+            Self::Probe | Self::Extract | Self::Standard | Self::Heavy => 1,
+        }
+    }
     pub const fn memory_mib(self) -> u64 {
         match self {
             Self::Probe | Self::Extract => 256,
             Self::Standard => 512,
             Self::Heavy => 1536,
+            Self::BrowserThin => 2048,
         }
     }
     pub const fn is_business(self) -> bool {
-        matches!(self, Self::Standard | Self::Heavy)
+        matches!(self, Self::Standard | Self::Heavy | Self::BrowserThin)
+    }
+    pub const fn is_browser(self) -> bool {
+        matches!(self, Self::BrowserThin)
     }
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -150,6 +161,12 @@ pub enum CanaryKind {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostToGuest {
+    BrowserM0 {
+        deny_userns: bool,
+    },
+    BrowserM0Observe,
+    BrowserM0MeasureFonts,
+    BrowserM0Finish,
     Ping,
     SyncClock {
         unix_seconds: i64,
@@ -182,6 +199,10 @@ pub enum HostToGuest {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GuestToHost {
+    BrowserM0Ready,
+    BrowserM0Result {
+        report: serde_json::Value,
+    },
     Pong,
     Ok,
     StorageReady {
@@ -392,19 +413,31 @@ mod tests {
     use std::io::BufReader;
 
     #[test]
-    fn private_vm_roles_are_required_and_have_fixed_memory_commitments() {
-        for (role, memory) in [
-            (VmRole::Probe, 256),
-            (VmRole::Extract, 256),
-            (VmRole::Standard, 512),
-            (VmRole::Heavy, 1536),
+    fn private_vm_roles_are_required_and_have_fixed_cpu_and_memory_commitments() {
+        for (role, cpus, memory, business, browser, wire) in [
+            (VmRole::Probe, 1, 256, false, false, "\"probe\""),
+            (VmRole::Extract, 1, 256, false, false, "\"extract\""),
+            (VmRole::Standard, 1, 512, true, false, "\"standard\""),
+            (VmRole::Heavy, 1, 1536, true, false, "\"heavy\""),
+            (VmRole::BrowserThin, 2, 2048, true, true, "\"browser_thin\""),
         ] {
+            assert_eq!(role.cpu_count(), cpus);
             assert_eq!(role.memory_mib(), memory);
+            assert_eq!(role.is_business(), business);
+            assert_eq!(role.is_browser(), browser);
+            assert_eq!(serde_json::to_string(&role).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<VmRole>(wire).unwrap(), role);
         }
+        assert!(serde_json::from_str::<VmRole>("\"unknown\"").is_err());
         let mut spec = serde_json::json!({"mode":"run","generation":1,"kernel":{"path":"kernel","sha256":"fixture"},"initrd":{"path":"initrd","sha256":"fixture"},"disks":[]});
         assert!(serde_json::from_value::<VmSpec>(spec.clone()).is_err());
-        spec["role"] = serde_json::json!("standard");
-        assert!(serde_json::from_value::<VmSpec>(spec.clone()).is_ok());
+        for role in ["standard", "heavy", "browser_thin"] {
+            spec["role"] = serde_json::json!(role);
+            assert!(serde_json::from_value::<VmSpec>(spec.clone()).is_ok());
+        }
+        spec["profile"] = serde_json::json!("browser_thin");
+        assert!(serde_json::from_value::<VmSpec>(spec.clone()).is_err());
+        spec.as_object_mut().unwrap().remove("profile");
         spec["role"] = serde_json::json!("custom");
         assert!(serde_json::from_value::<VmSpec>(spec).is_err());
     }

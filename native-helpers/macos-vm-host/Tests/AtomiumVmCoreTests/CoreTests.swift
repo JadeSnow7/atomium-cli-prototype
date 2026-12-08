@@ -37,13 +37,39 @@ final class CoreTests: XCTestCase {
         return (.init(configuration: c, kernel: kernel, initrd: initrd, disks: [], commandLine: "test"), spec)
     }
     func testMemoryRolesMatchTheExactVZConfiguration() throws {
-        for role in [VmRole.probe, .extract, .standard, .heavy] {
+        let store = try makeStore()
+        let rootfsURL = store.directory.appendingPathComponent("rootfs.img")
+        try Data(repeating: 0, count: 4096).write(to: rootfsURL)
+        XCTAssertEqual(chmod(rootfsURL.path, 0o400), 0)
+        for (role, expectedCPUs, expectedMemory) in [
+            (VmRole.probe, 1, UInt64(256 << 20)),
+            (.extract, 1, UInt64(256 << 20)),
+            (.standard, 1, UInt64(512 << 20)),
+            (.heavy, 1, UInt64(1536 << 20)),
+            (.browserThin, 2, UInt64(2048 << 20)),
+        ] {
+            XCTAssertEqual(role.cpuCount, expectedCPUs)
+            XCTAssertEqual(role.memorySize, expectedMemory)
             let mode: VmMode = role == .extract ? .readOnlyExtract : .run
-            let (bound, original) = try fixture(mode: mode)
+            let (base, original) = try fixture(mode: mode)
+            var disks = original.disks
+            var boundDisks = base.disks
+            if role == .browserThin {
+                let attachment = try VZDiskImageStorageDeviceAttachment(url: rootfsURL, readOnly: true)
+                base.configuration.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
+                disks = [DiskSpec(role: "rootfs", path: rootfsURL.path, readOnly: true, generation: 1, initialize: false, sha256: "fixture")]
+                boundDisks = [rootfsURL]
+            }
+            let bound = BoundConfiguration(configuration: base.configuration, kernel: base.kernel,
+                                           initrd: base.initrd, disks: boundDisks, commandLine: base.commandLine)
             let spec = VmSpec(role: role, mode: mode, generation: original.generation,
-                              kernel: original.kernel, initrd: original.initrd, disks: original.disks)
+                              kernel: original.kernel, initrd: original.initrd, disks: disks)
+            bound.configuration.cpuCount = role.cpuCount
             bound.configuration.memorySize = role.memorySize
             try VmConfiguration.validate(bound, spec: spec)
+            bound.configuration.cpuCount = role.cpuCount == 1 ? 2 : 1
+            XCTAssertThrowsError(try VmConfiguration.validate(bound, spec: spec))
+            bound.configuration.cpuCount = role.cpuCount
             bound.configuration.memorySize += 4 << 20
             XCTAssertThrowsError(try VmConfiguration.validate(bound, spec: spec))
             bound.configuration.memorySize = role.memorySize
@@ -379,4 +405,55 @@ final class CoreTests: XCTestCase {
         config.networkDevices = [VZVirtioNetworkDeviceConfiguration()]
         XCTAssertTrue(VmConfiguration.hasNonEmptyDeviceList(config, key: "networkDevices"))
     }
+    func testBrowserProfileRequiresReadOnlyRootfsAndRunMode() throws {
+        let (store, base) = try bootFixture(mode: .run, roles: ["workspace"], readOnly: false)
+        let missing = VmSpec(role: .browserThin, mode: .run, generation: base.generation, kernel: base.kernel,
+                             initrd: base.initrd, disks: base.disks)
+        XCTAssertThrowsError(try VmConfiguration.prepare(missing, store: store))
+        let extraction = VmSpec(role: .browserThin, mode: .readOnlyExtract, generation: base.generation, kernel: base.kernel,
+                                initrd: base.initrd, disks: base.disks)
+        XCTAssertThrowsError(try VmConfiguration.prepare(extraction, store: store))
+        var value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(missing)) as! [String: Any]
+        value["role"] = "unknown"
+        XCTAssertThrowsError(try JSONDecoder().decode(VmSpec.self, from: JSONSerialization.data(withJSONObject: value)))
+        var legacyEnvelope: [String: Any] = ["version": 1, "generation": 1, "message": ["type": "boot", "spec": [
+            "role": "browser_thin", "profile": "browser_thin", "mode": "run", "generation": 1,
+            "kernel": ["path": "/tmp/k", "sha256": "fixture"], "initrd": ["path": "/tmp/r", "sha256": "fixture"], "disks": []
+        ]]]
+        XCTAssertThrowsError(try ControlWire.validateSchema(JSONSerialization.data(withJSONObject: legacyEnvelope)))
+        legacyEnvelope["message"] = ["type": "boot", "spec": [
+            "role": "browser_thin", "mode": "run", "generation": 1,
+            "kernel": ["path": "/tmp/k", "sha256": "fixture"], "initrd": ["path": "/tmp/r", "sha256": "fixture"], "disks": []
+        ]]
+        try ControlWire.validateSchema(JSONSerialization.data(withJSONObject: legacyEnvelope))
+        let rootPath = store.directory.appendingPathComponent("rootfs")
+        let bytes = Data(repeating: 7, count: 4096)
+        try bytes.write(to: rootPath)
+        XCTAssertEqual(chmod(rootPath.path, 0o400), 0)
+        let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let writableDisk = DiskSpec(role: "rootfs", path: rootPath.path, readOnly: false,
+                                    generation: base.generation, initialize: false, sha256: hash)
+        let writable = VmSpec(role: .browserThin, mode: .run, generation: base.generation, kernel: base.kernel,
+                              initrd: base.initrd, disks: base.disks + [writableDisk])
+        XCTAssertThrowsError(try VmConfiguration.prepare(writable, store: store))
+        let readOnlyDisk = DiskSpec(role: "rootfs", path: rootPath.path, readOnly: true,
+                                    generation: base.generation, initialize: false, sha256: hash)
+        let toolsPath = store.directory.appendingPathComponent("tools")
+        try bytes.write(to: toolsPath)
+        XCTAssertEqual(chmod(toolsPath.path, 0o400), 0)
+        let toolsDisk = DiskSpec(role: "tools", path: toolsPath.path, readOnly: true,
+                                 generation: base.generation, initialize: false, sha256: hash)
+        let withTools = VmSpec(role: .browserThin, mode: .run, generation: base.generation, kernel: base.kernel,
+                               initrd: base.initrd, disks: base.disks + [readOnlyDisk, toolsDisk])
+        XCTAssertThrowsError(try VmConfiguration.prepare(withTools, store: store))
+        let (validStore, validBase) = try bootFixture(mode: .run, roles: ["workspace"], readOnly: false)
+        let validSpec = VmSpec(role: .browserThin, mode: .run, generation: validBase.generation, kernel: validBase.kernel,
+                               initrd: validBase.initrd, disks: validBase.disks + [readOnlyDisk])
+        let prepared = try VmConfiguration.prepare(validSpec, store: validStore)
+        let bound = try VmConfiguration.assemble(validSpec, artifacts: prepared, store: validStore)
+        XCTAssertEqual(bound.configuration.cpuCount, 2)
+        XCTAssertEqual(bound.configuration.memorySize, 2048 << 20)
+        XCTAssertTrue(bound.commandLine.contains("atomium.browser_m0=1"))
+    }
+
 }
