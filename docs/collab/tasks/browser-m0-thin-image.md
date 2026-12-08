@@ -6,7 +6,7 @@ assignee: Codex/browser-m0
 work_state: ready
 branch: feat/browser-m0-thin-image
 base_commit: "c5c2f1d6b2421c4e481f1e92390ca1a76de913f7"
-source_commit: "00c4915e2d31b798c15c7de357d841ebfc48b4f7"
+source_commit: "32e9727612b5791895298d75a488b367d9ee13af"
 auth:
   impl_level: A1
   approved_decisions: [Q1, Q2, Q3, Q4, Q5, L3-A, L3-B, L3-C, L3-E, L3-F]
@@ -34,7 +34,7 @@ write_scope:
   - docs/collab/adr/0002-l3-headless-browser-sandbox.md
   - docs/collab/tasks/browser-m0-performance.md
   - docs/collab/tasks/browser-m0-thin-image.md
-updated_at: "2026-12-08T11:22:00+08:00"
+updated_at: "2026-12-08T12:18:00+08:00"
 ---
 
 # BROWSER-M0 · 在 Zero-NIC VM 中启动标准无头 Chromium
@@ -68,43 +68,43 @@ updated_at: "2026-12-08T11:22:00+08:00"
 
 ### 4. 验证证据
 
-#### 最终代码提交 `00c4915`（方案 A + RG-3 集成全量验收）
+#### 最终代码提交 `32e9727`（方案 A + RG-3 集成 + R2 压力/完整性加固全量验收）
 
-**全部 5 项门禁与真机验收均在同一干净代码提交 `00c4915e2d31b798c15c7de357d841ebfc48b4f7`（`L3_SOURCE_DIRTY=false`）上通过。** 2026-12-08 在 Apple M4（Mac16,12，16 GiB）、macOS 26.7.3（25G342）健康无压宿主机（`kern.memorystatus_vm_pressure_level == 1`，系统数据卷可用 `28 GiB`，内置 NVMe `/tmp` 私有 `0700` 目录执行浏览器十轮）完成全量复验；浏览器根镜像沿用与 `31a7fe7` 逐字节一致的 arm64 制品（SHA-256 `5731c0bce1eabea2fb8ffdb112fb7bda47f29f25bce7aa54ae2625207b085c88`，236163072 字节），Guest 内核 SHA-256 `0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65`，`guestd` SHA-256 `d910c086c8d983ae83818b81807a78dc0a2efa0e9f23acbef14b262124290142`，浏览器 initrd SHA-256 `5640354afe407c695ab924ffbc84b6dbb685dc92989b6480301fa6e3515a9f00`，签名 release helper SHA-256 `41126845f570f789c7d920b03c8acbe3f9954500db429cd1471c91c31899b4b2`。
+**全部 5 项门禁与真机验收均在同一干净代码提交 `32e9727612b5791895298d75a488b367d9ee13af`（`L3_SOURCE_DIRTY=false`）上通过。** 2026-12-08 在 Apple M4（Mac16,12，16 GiB）、macOS 26.7.3（25G342）健康无压宿主机（系统数据卷可用 `26 GiB`，`swap_used = 3.64–3.80 GiB < 4 GiB`，逐轮程序化核验 `kern.memorystatus_vm_pressure_level == 1`，内置 NVMe `/tmp` 私有 `0700` 目录执行浏览器十轮）完成全量复验；浏览器根镜像沿用与 `31a7fe7` 逐字节一致的 arm64 制品（SHA-256 `5731c0bce1eabea2fb8ffdb112fb7bda47f29f25bce7aa54ae2625207b085c88`，236163072 字节），Guest 内核 SHA-256 `0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65`，`guestd` SHA-256 `d910c086c8d983ae83818b81807a78dc0a2efa0e9f23acbef14b262124290142`，浏览器 initrd SHA-256 `5640354afe407c695ab924ffbc84b6dbb685dc92989b6480301fa6e3515a9f00`，签名 release helper SHA-256 `41126845f570f789c7d920b03c8acbe3f9954500db429cd1471c91c31899b4b2`。
 
-| 验收项 | 环境 | 状态 | `00c4915` 实测观测 |
+| 验收项 | 环境 | 状态 | `32e9727` 实测观测 |
 | --- | --- | --- | --- |
-| 1. 本地完整门禁 (`pnpm run ci:local`) | macOS 默认 `TMPDIR` | pass | `fmt --check`、`clippy --workspace --all-targets -- -D warnings`、`check:protocol-sync`、`typecheck`、`build` 全绿；Rust workspace 453 passed / 0 failed（含新增 3 项方案 A 正反单测）；TS（`protocol-types` 4、`agent-drivers` 28、`atomium-client` 15、`desktop` 7、`mobile` 1）、Python 21、Shell 脚本回归及跨层 E2E（1/1）全部通过。 |
+| 1. 本地完整门禁 (`pnpm run ci:local`) | macOS 默认 `TMPDIR` | pass | `fmt --check`、`clippy --workspace --all-targets -- -D warnings`、`check:protocol-sync`、`typecheck`、`build` 全绿；Rust workspace 454 passed / 0 failed（含新增 4 项方案 A、压力 sysctl 与采样完整性正反单测）；TS（`protocol-types` 4、`agent-drivers` 28、`atomium-client` 15、`desktop` 7、`mobile` 1）、Python 21、Shell 脚本回归及跨层 E2E（1/1）全部通过。 |
 | 2. Rust 跨卷 CoW (`storage --include-ignored`) | macOS + 外置卷 | pass | `cargo test --locked -p atomium-vm-proto --test storage -- --include-ignored` 13/13 通过（含跨卷回退、防 symlink/hardlink/篡改与中断清理）。 |
 | 3. Swift helper 回归（含跨卷 CoW） | macOS + 外置卷 | pass | `swift test -j 2 --disable-sandbox --package-path native-helpers/macos-vm-host` 20/21 通过，1 项依赖外部签名夹具的 `testSignedFixtureBoot` 跳过，0 失败；`ArtifactCloneTests` 3/3（含 `testCrossVolumeFallback`）与 `VmRole::BrowserThin` 配置单测全部通过。 |
-| 4. 物理 Mac 签名 L3 `P01–P12` | M4 真机 (`pressure=1`) | pass | `verify.py --admission` 12/12 通过（`startup wait_ms=59029`，`full refresh_ms=56736`，P11 正向 8 项/拒绝 4 项）；正常 daemon 启动 `P01..P12`、隐私矩阵切换、本地 HTTPS `P05` 与合成金丝雀日志/残留检查通过（`elapsed_ms=85442`）。 |
-| 5. 物理 Mac 浏览器 M0 十轮（F2/F3/F4/R1/R2） | M4 真机内置 NVMe (`pressure=1`) | pass | `verify.py --browser-m0` 退出 0，`pass=true`，`thresholds_verified=true`，`sample_count=10`，`source_dirty=false`：冷启动最近秩 P95 **1533.07 ms**（≤ 2200 ms，中位数 1368.72 ms）；Guest Chromium 总 PSS 最大 **394.89 MiB**（`404363 KiB` ≤ 450 MiB，范围 388.27–394.89 MiB，0 权限拒绝、0 Guest swap）；健康态宿主 VZ XPC 空闲 RSS 最大 **821.17 MiB**（`840880 KiB` ≤ 900 MiB，中位数 809.85 MiB）。输入端拒绝 2/2、helper 拒绝 6/6（工作盘摘要不变、无 VM 残留）、10/10 真实 3-renderer 沙盒与首轮禁用 UserNS 负对照通过、10 份字体 PNG 缺字数为 0、5 次正常停机 + 5 次上游断连回收后 helper 进程组为空且 VZ XPC 恢复基线。 |
+| 4. 物理 Mac 签名 L3 `P01–P12` | M4 真机 (`pressure=1`) | pass | `verify.py --admission` 12/12 通过（`startup wait_ms=48135`，`full refresh_ms=45939`，P11 正向 8 项/拒绝 4 项）；正常 daemon 启动 `P01..P12`、隐私矩阵切换、本地 HTTPS `P05` 与合成金丝雀日志/残留检查通过（`elapsed_ms=132014`）。 |
+| 5. 物理 Mac 浏览器 M0 十轮（F2/F3/F4/R1/R2） | M4 真机内置 NVMe (`pressure=1/1`) | pass | `verify.py --browser-m0` 退出 0，`pass=true`，`thresholds_verified=true`，`thresholds_applied=true`，`host_pressure_healthy=true`，`max_host_pressure_level=1`，`sample_count=10`，`source_dirty=false`：冷启动最近秩 P95 **1641.23 ms**（≤ 2200 ms，中位数 1348.33 ms）；Guest Chromium 总 PSS 最大 **397.04 MiB**（`406567 KiB` ≤ 450 MiB，范围 388.98–397.04 MiB，0 权限拒绝、0 `vanished_processes`、3/3 renderer 计数一致、0 Guest swap）；健康无压态宿主 VZ XPC 空闲 RSS 最大 **823.80 MiB**（`843568 KiB` ≤ 900 MiB，全部 10 轮均在未压缩区间 808.33–823.80 MiB，中位数 812.18 MiB）。输入端拒绝 2/2、helper 拒绝 6/6（工作盘摘要不变、无 VM 残留）、10/10 真实 3-renderer 沙盒与首轮禁用 UserNS 负对照通过、10 份字体 PNG 缺字数为 0、5 次正常停机 + 5 次上游断连回收后 helper 进程组为空且 VZ XPC 恢复基线。 |
 
-##### `00c4915` 浏览器 M0 十轮逐轮样本（内置 NVMe，`pressure=1`）
+##### `32e9727` 浏览器 M0 十轮逐轮样本（内置 NVMe，逐轮程序化核验 `pressure=1/1`）
 
-| 轮次 | 宿主完成封存 ms | Guest 就绪 ms | CDP 就绪 ms | Guest Chromium 总 PSS MiB | 空页 VZ XPC RSS MiB | 结束方式 |
-| ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 1 | 274.41 | 880.15 | 1399.38 | 393.22 (`402657 KiB`) | 821.17 (`840880 KiB`) | 正常停止 |
-| 2 | 272.55 | 879.35 | 1374.36 | 388.28 (`397597 KiB`) | 808.23 (`827632 KiB`) | 上游断连 |
-| 3 | 274.44 | 878.63 | 1334.42 | 394.89 (`404363 KiB`) | 160.83 (`164688 KiB`) | 正常停止 |
-| 4 | 282.45 | 941.23 | 1533.07 | 391.72 (`401119 KiB`) | 415.47 (`425440 KiB`) | 上游断连 |
-| 5 | 295.24 | 901.71 | 1380.90 | 391.74 (`401137 KiB`) | 814.17 (`833712 KiB`) | 正常停止 |
-| 6 | 294.71 | 959.92 | 1423.82 | 394.86 (`404340 KiB`) | 817.86 (`837488 KiB`) | 上游断连 |
-| 7 | 278.46 | 858.10 | 1316.83 | 393.17 (`402607 KiB`) | 817.03 (`836640 KiB`) | 正常停止 |
-| 8 | 274.01 | 864.48 | 1344.19 | 393.37 (`402812 KiB`) | 157.48 (`161264 KiB`) | 上游断连 |
-| 9 | 278.48 | 873.22 | 1351.98 | 388.27 (`397588 KiB`) | 369.72 (`378592 KiB`) | 正常停止 |
-| 10 | 271.11 | 875.62 | 1363.07 | 388.95 (`398289 KiB`) | 811.47 (`830944 KiB`) | 上游断连 |
+| 轮次 | 宿主完成封存 ms | Guest 就绪 ms | CDP 就绪 ms | Guest Chromium 总 PSS MiB | 空页 VZ XPC RSS MiB | 宿主压力（空前/采样） | 结束方式 |
+| ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |
+| 1 | 294.09 | 970.99 | 1471.62 | 389.58 (`398927 KiB`) | 808.33 (`827728 KiB`) | `1/1` | 正常停止 |
+| 2 | 296.65 | 969.91 | 1561.12 | 392.30 (`401711 KiB`) | 823.80 (`843568 KiB`) | `1/1` | 上游断连 |
+| 3 | 266.33 | 860.42 | 1315.31 | 397.04 (`406567 KiB`) | 819.20 (`838864 KiB`) | `1/1` | 正常停止 |
+| 4 | 265.82 | 856.79 | 1338.76 | 389.47 (`398819 KiB`) | 811.03 (`830496 KiB`) | `1/1` | 上游断连 |
+| 5 | 265.53 | 843.84 | 1302.58 | 389.50 (`398851 KiB`) | 811.19 (`830656 KiB`) | `1/1` | 正常停止 |
+| 6 | 274.87 | 871.21 | 1341.08 | 388.98 (`398314 KiB`) | 809.59 (`829024 KiB`) | `1/1` | 上游断连 |
+| 7 | 278.88 | 877.89 | 1348.39 | 392.36 (`401776 KiB`) | 813.17 (`832688 KiB`) | `1/1` | 正常停止 |
+| 8 | 276.15 | 867.43 | 1348.27 | 390.46 (`399832 KiB`) | 813.53 (`833056 KiB`) | `1/1` | 上游断连 |
+| 9 | 306.96 | 933.15 | 1466.06 | 389.39 (`398736 KiB`) | 810.45 (`829904 KiB`) | `1/1` | 正常停止 |
+| 10 | 299.47 | 1011.26 | 1641.23 | 391.09 (`400478 KiB`) | 813.73 (`833264 KiB`) | `1/1` | 上游断连 |
 
-十轮分段耗时中位数：宿主准备与封存 **276.45 ms**（其中 `browser-rootfs.img` 首次校验中位数 105.97 ms、APFS CoW 封存中位数 116.82 ms，合计中位数 223.20 ms）、随后至 Guest 就绪 **605.12 ms**、Guest 就绪至 CDP 就绪 **479.45 ms**。
+十轮分段耗时中位数：宿主准备与封存 **277.51 ms**（其中 `browser-rootfs.img` 首次校验中位数 105.06 ms、APFS CoW 封存中位数 117.80 ms，合计中位数 222.58 ms）、随后至 Guest 就绪 **597.67 ms**、Guest 就绪至 CDP 就绪 **481.40 ms**。
 
 ##### 跨提交历史对照（保留 `31a7fe7` 与 `27390b4` 原实测记录）
 
-| 指标 | 历史基线 `31a7fe7`（`pressure=1`） | 性能优化 `27390b4`（`pressure=2` 压缩态，见 [性能卡](browser-m0-performance.md)） | 最终提交 `00c4915`（APFS CoW + ARM SHA-256，`pressure=1`） | 方案 A 判据 |
+| 指标 | 历史基线 `31a7fe7`（`pressure=1`） | 性能优化 `27390b4`（`pressure=2` 压缩态，见 [性能卡](browser-m0-performance.md)） | 最终提交 `32e9727`（APFS CoW + ARM SHA-256，程序化 `pressure=1/1`） | 方案 A 判据 |
 | --- | ---: | ---: | ---: | --- |
-| 冷启动最近秩 P95 | 3565.18 ms | 1700.94 ms | **1533.07 ms** | ≤ 2200 ms（pass） |
-| 宿主准备与封存中位数 | 1652.55 ms | 486.87 ms | **276.45 ms** | 描述值（APFS CoW + 硬件 SHA-256） |
-| Guest Chromium 总 PSS 最大值 | 未采集 | 398.38 MiB（范围 390.30–398.38） | **394.89 MiB**（范围 388.27–394.89） | ≤ 450 MiB，零权限拒绝、零 swap（pass） |
-| 宿主 VZ XPC 空闲 RSS 最大值 | 819.67 MiB | 436.20 MiB（宿主 `pressure=2` 内存压缩） | **821.17 MiB**（健康无压 `pressure=1`） | ≤ 900 MiB（pass） |
+| 冷启动最近秩 P95 | 3565.18 ms | 1700.94 ms | **1641.23 ms** | ≤ 2200 ms（pass） |
+| 宿主准备与封存中位数 | 1652.55 ms | 486.87 ms | **277.51 ms** | 描述值（APFS CoW + 硬件 SHA-256） |
+| Guest Chromium 总 PSS 最大值 | 未采集 | 398.38 MiB（范围 390.30–398.38） | **397.04 MiB**（范围 388.98–397.04） | ≤ 450 MiB，零权限拒绝、零 vanished、零 swap（pass） |
+| 宿主 VZ XPC 空闲 RSS 最大值 | 819.67 MiB | 436.20 MiB（宿主 `pressure=2` 内存压缩） | **823.80 MiB**（10/10 轮 `808.33–823.80`，`pressure=1/1`） | ≤ 900 MiB 且 `pressure == 1`（pass） |
 | 物理 Mac L3 `P01–P12` | 12/12 pass | P11 因 `pressure=2` 拒绝 | **12/12 pass** + 正常 daemon pass | 12/12（pass） |
 
 #### 历史基线 `31a7fe7`（保留原实测记录）
@@ -167,11 +167,12 @@ TMPDIR=/tmp pnpm run ci:local
 ### 5. 评审记录
 
 - 历史开发轮次：Codex 完成作者自检与独立只读复核；对 `4b5edb6` 的复核覆盖完整根挂载、renderer 身份、UserNS 负对照、空页采样时序、上游断连与 helper 进程组回收，随后在 `31a7fe7` 与 `27390b4` 补齐打包压缩、Guest 内存归因及 ARM SHA-256 加速。
-- 集成收口与方案 A（`00c4915`）：已完成与 `main @ c5c2f1d`（RG-1..3）的 `VmRole::BrowserThin` / `ResourceLedger` / APFS CoW 语义统一、方案 A 阈值拆分与正反单测，并在同一干净提交上通过全部 5 项全量验收。独立 R2 评审（Claude 设计一致性评审 + Gemini 关键假设核查 + Codex GitHub Review）将在 PR 评论中记录并签核。
+- PR #11 首轮独立 R2 评审（`00c4915` / `e29caba`）：Gemini 独立关键假设核查通过；Codex 与 GitHub Codex Connector 指出每轮 RSS 采样需程序化读取并强制断言 `kern.memorystatus_vm_pressure_level == 1`；Claude 设计一致性评审指出需补齐 RG-3 集成涉及文件的 `write_scope` 与 A1 范围偏差登记。
+- R2 阻断项修复与全量复验（`32e9727`）：已逐轮程序化强制校验 `host_pressure == 1`、加固 `vanished_processes == 0` 与 renderer 计数一致性、在 `verify.py` 增加阈值漂移校验并补齐任务卡 `write_scope` / A1 偏差说明；同一干净提交通过全部 5 项全量验收，待三方独立 R2 复审签核。
 
 ### 6. 交接
 
-1. 集成分支为 `feat/browser-m0-thin-image`，基线为 `c5c2f1d`（含 RG-1..3），最终受测代码提交 `C_code` 为 `00c4915e2d31b798c15c7de357d841ebfc48b4f7`（双提交证据闭环，后续仅追加本任务卡 `C_doc`）。
-2. arm64 镜像、F2–F4、R1–R2、方案 A 三项正交硬阈值（冷启动 P95 `1533.07 ms`、Guest Chromium 总 PSS 最大 `394.89 MiB`、健康态 VZ XPC 空闲 RSS 最大 `821.17 MiB`）及物理 Mac L3 `P01–P12` 12/12 均在同一 `C_code` 上实测通过。amd64 提供已核对摘要与 ELF 的制品证据，未作硬件运行声明。
+1. 集成分支为 `feat/browser-m0-thin-image`，基线为 `c5c2f1d`（含 RG-1..3），最终受测代码提交 `C_code` 为 `32e9727612b5791895298d75a488b367d9ee13af`（双提交证据闭环，后续仅追加本任务卡 `C_doc`）。
+2. arm64 镜像、F2–F4、R1–R2、方案 A 正交硬阈值（冷启动 P95 `1641.23 ms`、Guest Chromium 总 PSS 最大 `397.04 MiB`、健康态未压缩 VZ XPC 空闲 RSS 最大 `823.80 MiB` 且 10/10 轮 `pressure=1/1`）及物理 Mac L3 `P01–P12` 12/12 均在同一 `C_code` 上实测通过。amd64 提供已核对摘要与 ELF 的制品证据，未作硬件运行声明。
 3. 历史实测（`31a7fe7` 与 [browser-m0-performance.md](browser-m0-performance.md) 中的 `27390b4`）原样保留以供对照。
 4. M1 的常驻 `browserd`、`Purpose::Browser` / `ATBF` 通道与业务准入按后续任务卡实施，不在本 PR 范围。
